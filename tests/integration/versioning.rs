@@ -588,3 +588,97 @@ async fn test_delete_null_version_leaves_real_current_version_untouched() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn test_old_version_range_and_head_read_that_version() {
+    let base_url = start_server().await;
+    let bucket = "old-version-range";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    // Same length, different bytes: a read that falls back to the current object returns the wrong bytes.
+    let old_body = vec![b'1'; 4096];
+    let old_version = put_object(&base_url, bucket, "k", &old_body).await.unwrap();
+    put_object(&base_url, bucket, "k", &vec![b'2'; 4096]).await;
+
+    let range = s3_request_with_headers(
+        "GET",
+        &format!("{base_url}/{bucket}/k?versionId={old_version}"),
+        vec![],
+        vec![("range", "bytes=10-19")],
+    )
+    .await;
+    assert_eq!(range.status(), 206);
+    assert_eq!(range.headers()["content-range"], "bytes 10-19/4096");
+    assert_eq!(range.headers()["x-amz-version-id"], old_version);
+    assert_eq!(range.bytes().await.unwrap().as_ref(), &old_body[10..20]);
+
+    let head = s3_request(
+        "HEAD",
+        &format!("{base_url}/{bucket}/k?versionId={old_version}"),
+        vec![],
+    )
+    .await;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], "4096");
+    assert_eq!(head.headers()["x-amz-version-id"], old_version);
+}
+
+#[tokio::test]
+async fn test_old_multipart_version_part_number_reads_that_version() {
+    let base_url = start_server().await;
+    let bucket = "old-version-parts";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    let create = s3_request("POST", &format!("{base_url}/{bucket}/k?uploads="), vec![]).await;
+    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let part_one = vec![b'A'; 5 * 1024 * 1024];
+    let part_two = vec![b'B'; 1024 * 1024];
+    let mut completed_parts = String::new();
+    for (part_number, data) in [(1, &part_one), (2, &part_two)] {
+        let put = s3_request(
+            "PUT",
+            &format!("{base_url}/{bucket}/k?partNumber={part_number}&uploadId={upload_id}"),
+            data.clone(),
+        )
+        .await;
+        assert_eq!(put.status(), 200);
+        let etag = put.headers()["etag"].to_str().unwrap().to_string();
+        completed_parts.push_str(&format!(
+            "<Part><PartNumber>{part_number}</PartNumber><ETag>{etag}</ETag></Part>"
+        ));
+    }
+    let complete = s3_request(
+        "POST",
+        &format!("{base_url}/{bucket}/k?uploadId={upload_id}"),
+        format!("<CompleteMultipartUpload>{completed_parts}</CompleteMultipartUpload>")
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(complete.status(), 200);
+    put_object(&base_url, bucket, "k", b"replacement").await;
+
+    let listing = s3_request("GET", &format!("{base_url}/{bucket}?versions"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    let multipart_version = listed_versions(&listing, "k")
+        .into_iter()
+        .find(|listed| !listed.is_latest)
+        .unwrap()
+        .version_id;
+
+    for (part_number, expected) in [(1, &part_one), (2, &part_two)] {
+        let part = s3_request(
+            "GET",
+            &format!(
+                "{base_url}/{bucket}/k?partNumber={part_number}&versionId={multipart_version}"
+            ),
+            vec![],
+        )
+        .await;
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.headers()["x-amz-version-id"], multipart_version);
+        assert_eq!(part.bytes().await.unwrap().as_ref(), expected.as_slice());
+    }
+}

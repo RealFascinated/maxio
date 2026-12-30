@@ -512,3 +512,72 @@ async fn test_new_buckets_default_to_compression_enabled() {
         assert!(!compression_enabled(&base_url, bucket).await, "{bucket}");
     }
 }
+
+#[tokio::test]
+async fn test_put_object_wrong_content_md5_on_compressed_bucket_keeps_existing() {
+    let (handle, _storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "compressed-guard";
+    let original = compressible(64 * 1024);
+    let original_etag =
+        seed_existing_object(&base_url, bucket, "report.txt", &original, false).await;
+    enable_compression(&base_url, bucket).await;
+
+    let rejected_put = s3_request_with_headers(
+        "PUT",
+        &format!("{}/{bucket}/report.txt", base_url),
+        compressible(300 * 1024),
+        vec![("content-md5", WRONG_CONTENT_MD5)],
+    )
+    .await;
+    assert_rejected_overwrite_keeps_existing_object(
+        ExistingObject {
+            base_url: &base_url,
+            data_dir: handle.data_dir(),
+            bucket,
+            key: "report.txt",
+            original: &original,
+            etag: &original_etag,
+            versioned: false,
+        },
+        rejected_put,
+        "BadDigest",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_range_of_compressed_old_version_reads_that_version() {
+    let base_url = start_server().await;
+    let bucket = "lz4-old-range";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    enable_compression(&base_url, bucket).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+
+    let old = compressible(400_000);
+    let current: Vec<u8> = old.iter().map(|byte| byte ^ 0x5a).collect();
+    let put_old = s3_request("PUT", &format!("{base_url}/{bucket}/k"), old.clone()).await;
+    let old_version = put_old.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    s3_request("PUT", &format!("{base_url}/{bucket}/k"), current).await;
+
+    let range = s3_request_with_headers(
+        "GET",
+        &format!("{base_url}/{bucket}/k?versionId={old_version}"),
+        vec![],
+        vec![("range", "bytes=123456-234567")],
+    )
+    .await;
+    assert_eq!(range.status(), 206);
+    assert_eq!(
+        range.bytes().await.unwrap().as_ref(),
+        &old[123_456..=234_567]
+    );
+}

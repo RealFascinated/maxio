@@ -7,8 +7,12 @@ use crate::db::schema::{object_acl_grants, object_checksums, object_tags, object
 use crate::iam::Acl;
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::Utc;
+use diesel::pg::Pg;
 use diesel::prelude::*;
+use diesel::query_builder::{AstPass, QueryFragment};
+use diesel::result::QueryResult;
 use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
+use diesel_async::methods::ExecuteDsl;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
@@ -17,10 +21,10 @@ use super::{
     parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db, resolve_bucket_id,
 };
 
-fn object_has_side_tables(meta: &ObjectMeta) -> bool {
-    meta.tags.as_ref().is_some_and(|t| !t.is_empty())
-        || meta.acl.is_some()
-        || (meta.checksum_algorithm.is_some() && meta.checksum_value.is_some())
+/// Tags and ACL grants need one row per entry, so those PUTs skip the batcher. A checksum is a
+/// single row the batcher can insert itself.
+fn has_tags_or_acl(meta: &ObjectMeta) -> bool {
+    meta.tags.as_ref().is_some_and(|t| !t.is_empty()) || meta.acl.is_some()
 }
 
 pub async fn upsert_object(
@@ -38,7 +42,7 @@ pub async fn upsert_object(
         resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
     };
     let last_modified = parse_ts(&meta.last_modified)?;
-    if object_has_side_tables(meta) {
+    if has_tags_or_acl(meta) {
         let mut conn = get_conn(ctx.pool()).await?;
         do_upsert_object(&mut conn, bucket_id, meta, last_modified).await?;
     } else {
@@ -122,23 +126,42 @@ pub(super) async fn clear_object_side_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     targets: &[(Uuid, &str)],
 ) -> Result<(), diesel::result::Error> {
-    let bucket_ids: Vec<Uuid> = targets.iter().map(|(bucket_id, _)| *bucket_id).collect();
-    let keys: Vec<&str> = targets.iter().map(|(_, key)| *key).collect();
-    diesel::sql_query(CLEAR_OBJECT_SIDE_ROWS_SQL)
-        .bind::<Array<SqlUuid>, _>(bucket_ids)
-        .bind::<Array<Text>, _>(keys)
-        .execute(conn)
-        .await?;
+    ExecuteDsl::execute(
+        ClearObjectSideRows {
+            bucket_ids: targets.iter().map(|(bucket_id, _)| *bucket_id).collect(),
+            keys: targets.iter().map(|(_, key)| *key).collect(),
+        },
+        conn,
+    )
+    .await?;
     Ok(())
 }
 
-/// Joins the parallel bucket-id and key arrays to existing objects on both columns, so only the
-/// named objects are touched and no bucket/key cross product is matched.
-const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
+/// The clear as a typed fragment rather than `sql_query`: diesel never caches raw SQL as a prepared
+/// statement, so every flush would re-parse it. The static query id lets diesel-async cache it.
+#[derive(diesel::QueryId)]
+struct ClearObjectSideRows<'a> {
+    bucket_ids: Vec<Uuid>,
+    keys: Vec<&'a str>,
+}
+
+/// The SQL is split around its bind parameters: the arrays are bound, never spliced into the text.
+impl QueryFragment<Pg> for ClearObjectSideRows<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        // Joins the parallel bucket-id and key arrays to existing objects on both columns, so only
+        // the named objects are touched and no bucket/key cross product is matched.
+        pass.push_sql(
+            "
     WITH targets AS (
         SELECT objects.id
         FROM objects
-        JOIN unnest($1::uuid[], $2::text[]) AS target(bucket_id, key)
+        JOIN unnest(",
+        );
+        pass.push_bind_param::<Array<SqlUuid>, _>(&self.bucket_ids)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(
+            ") AS target(bucket_id, key)
             ON objects.bucket_id = target.bucket_id AND objects.key = target.key
     ),
     cleared_tags AS (
@@ -150,7 +173,11 @@ const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
     cleared_checksums AS (
         DELETE FROM object_checksums WHERE object_id IN (SELECT id FROM targets)
     )
-    SELECT 1";
+    SELECT 1",
+        );
+        Ok(())
+    }
+}
 
 /// Load object metadata for GET/HEAD without tags or ACL side tables.
 pub async fn get_object_for_read(
@@ -197,6 +224,28 @@ pub async fn get_object_for_read(
         .insert(bucket_name, key, meta.clone());
     crate::perf::done_detail("get_object_for_read", started, bucket_name);
     Ok(meta)
+}
+
+/// Returns the keys in `keys` that have a current row. Reads the database directly, so the read
+/// cache cannot hide a row another writer just inserted.
+pub async fn existing_object_keys(
+    ctx: &DbContext,
+    bucket_name: &str,
+    keys: &[String],
+) -> Result<Vec<String>, StorageError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq_any(keys))
+        .select(objects::key)
+        .load(&mut conn)
+        .await
+        .map_err(db_err)
 }
 
 pub async fn get_object_meta(

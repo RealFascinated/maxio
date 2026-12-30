@@ -176,12 +176,6 @@ impl ChecksumCodec for Sha256 {
     }
 }
 
-pub static CRC32: Crc32 = Crc32;
-pub static CRC32C: Crc32c = Crc32c;
-pub static CRC64_NVME: Crc64Nvme = Crc64Nvme;
-pub static SHA1: Sha1 = Sha1;
-pub static SHA256: Sha256 = Sha256;
-
 /// Stateful hasher selected by algorithm — used on the storage write path.
 pub struct ChecksumHasher {
     inner: Box<dyn IncrementalChecksum + Send>,

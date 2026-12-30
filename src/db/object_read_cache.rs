@@ -55,6 +55,12 @@ impl ObjectReadCache {
             .insert(cache_key(bucket, key), ReadCacheValue::Meta(Arc::new(meta)));
     }
 
+    /// Drops the cached entry so the next read goes to Postgres. Used after a failed write, which
+    /// may still have committed a row the cache knows nothing about.
+    pub fn remove(&self, bucket: &str, key: &str) {
+        self.map.remove(&cache_key(bucket, key));
+    }
+
     pub fn mark_absent(&self, bucket: &str, key: &str) {
         self.map
             .insert(cache_key(bucket, key), ReadCacheValue::Absent);

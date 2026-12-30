@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+use super::checksum::DeclaredDigests;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult, StorageError,
@@ -97,6 +98,7 @@ pub trait Storage: Send + Sync {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
     ) -> Result<PutResult, StorageError>;
     async fn get_object(
         &self,
@@ -195,10 +197,12 @@ pub trait Storage: Send + Sync {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError>;
     async fn complete_multipart_upload(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError>;
@@ -227,6 +231,17 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<(ByteStream, ObjectMeta), StorageError>;
+    /// Byte-range counterpart of [`Storage::get_object_version`], using pre-fetched `ObjectMeta`
+    /// as [`Storage::open_range`] does for the current object.
+    async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError>;
     async fn head_object_version(
         &self,
         bucket: &str,
@@ -255,5 +270,7 @@ pub trait Storage: Send + Sync {
 
     // Housekeeping
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64);
-    async fn lifecycle_sweep(&self) -> Result<u64, StorageError>;
+    /// Waits up to `timeout` for detached write tasks. Call after requests have stopped.
+    async fn drain_publish_tasks(&self, timeout: std::time::Duration);
+    async fn lifecycle_sweep(&self) -> Result<(u64, u64), StorageError>;
 }

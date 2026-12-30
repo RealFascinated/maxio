@@ -8,6 +8,7 @@ use futures::TryStreamExt;
 
 use crate::server::AppState;
 use crate::storage::batch_delete_keys;
+use crate::storage::checksum::DeclaredDigests;
 
 use super::access::{console_bucket_check, console_object_check};
 use super::error::{ConsoleError, storage_error_response};
@@ -69,6 +70,18 @@ pub async fn list_objects(
         }
     }
 
+    // Postgres cannot store a NUL byte, so a value carrying one is rejected before the query.
+    if [Some(prefix.as_str()), params.start_after.as_deref(), search]
+        .into_iter()
+        .flatten()
+        .any(|value| value.contains('\0'))
+    {
+        return ConsoleError::BadRequest(
+            "Listing parameters must not contain NUL characters".into(),
+        )
+        .into_response();
+    }
+
     let page = match state
         .storage
         .list_objects_delimited_page(
@@ -87,7 +100,13 @@ pub async fn list_objects(
         Err(e) => return storage_error_response(e),
     };
 
-    let files: Vec<serde_json::Value> = page.files.iter().map(console_list_file_json).collect();
+    // The open folder's own marker (key == prefix) is not an entry inside that folder.
+    let files: Vec<serde_json::Value> = page
+        .files
+        .iter()
+        .filter(|file| file.key != prefix || !prefix.ends_with('/'))
+        .map(console_list_file_json)
+        .collect();
 
     (
         StatusCode::OK,
@@ -127,7 +146,15 @@ pub async fn upload_object(
 
     match state
         .storage
-        .put_object(&bucket, &key, content_type, Box::pin(reader), None, None)
+        .put_object(
+            &bucket,
+            &key,
+            content_type,
+            Box::pin(reader),
+            None,
+            None,
+            DeclaredDigests::default(),
+        )
         .await
     {
         Ok(result) => (
@@ -319,6 +346,7 @@ pub async fn create_folder(
             Box::pin(tokio::io::empty()),
             None,
             None,
+            DeclaredDigests::default(),
         )
         .await
     {

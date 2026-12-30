@@ -15,7 +15,7 @@ use crate::metrics::MetricsRegistry;
 use crate::server::AppState;
 use crate::stats::BucketStatsCache;
 use crate::storage::blob::BlobStorage;
-use crate::storage::cache::CacheLayer;
+use crate::storage::cache::{CacheLayer, MetadataPayloadRows};
 use crate::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
 
 pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
@@ -47,6 +47,7 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
         .with_metrics(Arc::clone(&metrics));
         metrics.init_object_disk_cache(config.cache_max_size);
         let cache = Arc::new(cache);
+        cache.set_payload_rows(Arc::new(MetadataPayloadRows::new(Arc::clone(&meta))));
         cache_handle = Some(Arc::clone(&cache));
         cache.clone().spawn_scan_task();
         cache.clone().spawn_gauge_task();
