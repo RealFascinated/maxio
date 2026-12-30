@@ -97,7 +97,7 @@ impl MultipartCache {
 
     /// The upload's current revision. Read it before loading the parts from the database.
     pub fn revision(&self, upload_id: &str) -> Option<u64> {
-        self.sessions.get(upload_id).map(|session| session.revision)
+        self.sessions.get_mut(upload_id, |session| session.revision)
     }
 
     /// Caches parts loaded from the database, unless a part changed or the upload went away since

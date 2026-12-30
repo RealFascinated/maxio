@@ -192,13 +192,13 @@ pub async fn abort_multipart_upload(ctx: &DbContext, upload_id: &str) -> Result<
     let deleted =
         diesel::delete(multipart_uploads::table.filter(multipart_uploads::upload_id.eq(upload_id)))
             .execute(&mut conn)
-            .await
-            .map_err(db_err)?;
-
-    if deleted == 0 {
+            .await;
+    // Dropped whatever the outcome: a failed delete may still have committed, and an upload that
+    // is already gone must not stay cached.
+    ctx.multipart_cache().remove(upload_id);
+    if deleted.map_err(db_err)? == 0 {
         return Err(StorageError::UploadNotFound(upload_id.to_string()));
     }
-    ctx.multipart_cache().remove(upload_id);
     Ok(())
 }
 
