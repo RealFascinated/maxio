@@ -175,6 +175,18 @@ pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
 /// test can seed rows the API cannot write yet. Both handles share one connection pool.
 pub async fn start_server_with_metadata() -> (ServerHandle, Arc<dyn Storage>, Arc<dyn MetadataStore>)
 {
+    let (handle, storage, meta, _database_url) = start_server_with_database().await;
+    (handle, storage, meta)
+}
+
+/// Like `start_server_with_metadata`, and also returns the database URL, so a test can read the
+/// metadata rows directly while the server writes them.
+pub async fn start_server_with_database() -> (
+    ServerHandle,
+    Arc<dyn Storage>,
+    Arc<dyn MetadataStore>,
+    String,
+) {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
     let database_url = start_postgres().await;
@@ -188,7 +200,7 @@ pub async fn start_server_with_metadata() -> (ServerHandle, Arc<dyn Storage>, Ar
     ));
     let blobs = BlobStorage::new(&data_dir).await.unwrap();
     let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, Arc::clone(&meta)));
-    let config = test_config(data_dir.clone(), database_url, "");
+    let config = test_config(data_dir.clone(), database_url.clone(), "");
 
     let state = test_app_state(Arc::clone(&storage), Arc::new(config)).await;
 
@@ -211,12 +223,19 @@ pub async fn start_server_with_metadata() -> (ServerHandle, Arc<dyn Storage>, Ar
         data_dir,
         _keep_alive: TestKeepAlive { _dir: tmp },
     };
-    (handle, storage, meta)
+    (handle, storage, meta, database_url)
 }
 
 /// Like `start_server`, with the write-back object cache on. Returns the cache directory too,
 /// so tests can check temp payloads left in the cache as well as in the data directory.
 pub async fn start_server_with_writeback_cache() -> (ServerHandle, String) {
+    let (handle, cache_dir, _database_url) = start_server_with_writeback_database().await;
+    (handle, cache_dir)
+}
+
+/// Like `start_server_with_writeback_cache`, and also returns the database URL, so a test can read
+/// the metadata rows directly while the write-back cache is on.
+pub async fn start_server_with_writeback_database() -> (ServerHandle, String, String) {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
     let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
@@ -245,7 +264,7 @@ pub async fn start_server_with_writeback_cache() -> (ServerHandle, String) {
         .with_cache(Arc::new(cache));
     let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
 
-    let mut config = test_config(data_dir.clone(), database_url, "");
+    let mut config = test_config(data_dir.clone(), database_url.clone(), "");
     config.cache_dir = Some(cache_dir.clone());
     config.cache_writeback = true;
     let state = test_app_state(storage, Arc::new(config)).await;
@@ -267,7 +286,7 @@ pub async fn start_server_with_writeback_cache() -> (ServerHandle, String) {
         data_dir,
         _keep_alive: TestKeepAlive { _dir: tmp },
     };
-    (handle, cache_dir)
+    (handle, cache_dir, database_url)
 }
 
 pub async fn start_server_with_metrics_token() -> ServerHandle {
