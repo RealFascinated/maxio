@@ -816,3 +816,107 @@ async fn multipart_abort_racing_complete_has_one_winner() {
         );
     }
 }
+
+/// Names of the payload files kept for `KEY` in `fixture`'s data dir, sorted.
+fn version_file_names(fixture: &Fixture) -> Vec<String> {
+    let versions_dir = fixture
+        .data_dir
+        .join("buckets")
+        .join(BUCKET)
+        .join(".versions")
+        .join(KEY);
+    let mut names: Vec<String> = std::fs::read_dir(versions_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn failed_versioned_commit_keeps_old_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        let files_before = version_file_names(&fixture);
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(put(storage, KEY, b"bbbbbbbb").await.is_err());
+
+        assert_eq!(read(storage, KEY).await, b"aaaa", "writeback={writeback}");
+        assert_eq!(
+            version_file_names(&fixture),
+            files_before,
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_reply_versioned_commit_keeps_version_file() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+
+        put(storage, KEY, b"bbbbbbbb").await.unwrap();
+
+        let current = fixture.meta.get_object_meta(BUCKET, KEY).await.unwrap();
+        let file_id = current.version_id.unwrap();
+        assert_eq!(
+            std::fs::read(version_file(&fixture, &file_id)).unwrap(),
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+        assert_eq!(
+            read(storage, KEY).await,
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_keeps_the_null_version() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        put(storage, KEY, b"aaaa").await.unwrap();
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        let (upload_id, etag) = upload_first_part(storage, b"cccccccc").await;
+
+        storage
+            .complete_multipart_upload(BUCKET, KEY, &upload_id, &[(1, etag)])
+            .await
+            .unwrap();
+
+        let null_meta = fixture
+            .meta
+            .get_object_version_meta(BUCKET, KEY, "null")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(version_file(&fixture, &null_meta.version_file_id())).unwrap(),
+            b"aaaa",
+            "writeback={writeback}"
+        );
+    }
+}

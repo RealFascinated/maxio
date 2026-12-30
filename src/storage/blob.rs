@@ -1076,6 +1076,64 @@ impl BlobStorage {
         self.link_payload(bucket, data_path, &ver_data).await
     }
 
+    /// Keeps the bytes of `current`, the object's current row, under the file name its version
+    /// uses, so the flat file can be replaced without losing them. An existing file whose length
+    /// fits the row is left alone. A non-canonical key only creates a missing file, since its
+    /// version directory is shared with the canonical key. Folder keys have no payload. When the
+    /// bytes are already gone there is nothing to keep, so the caller may still replace the object.
+    pub async fn preserve_current_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return Ok(());
+        }
+        let ver_data = self.version_data_path(bucket, key, &current.version_file_id());
+        match fs::metadata(&ver_data).await {
+            Ok(existing) => {
+                if current.accepts_stored_len(existing.len()) || !is_canonical_key(key) {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        let Some(source) = self.current_payload_source(bucket, key, current).await? else {
+            tracing::warn!(
+                bucket,
+                key,
+                "current payload is missing, no version file kept"
+            );
+            return Ok(());
+        };
+        self.link_payload(bucket, &source, &ver_data).await
+    }
+
+    /// The file holding the current object's bytes: its cache file in writeback mode, else the
+    /// flat file. A write-through cache file can be partial, so it is never a source. `None` when
+    /// no file fits the row.
+    async fn current_payload_source(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<Option<PathBuf>, StorageError> {
+        if let Some(cache) = &self.cache
+            && cache.writeback()
+        {
+            let cache_path = cache.object_path(bucket, key);
+            if stored_len_matches(&cache_path, current).await? {
+                return Ok(Some(cache_path));
+            }
+        }
+        let flat_path = self.object_path(bucket, key);
+        Ok(stored_len_matches(&flat_path, current)
+            .await?
+            .then_some(flat_path))
+    }
+
     /// Removes a version's payload file. A folder key is a no-op: its version path belongs to
     /// the sibling object, so removing it would destroy that object's version.
     pub async fn unlink_version_blobs(
@@ -1343,6 +1401,15 @@ pub async fn verify_folder_marker_body(
     Ok(())
 }
 
+/// Whether the file at `path` exists with a length that `meta` accepts. A missing file is `false`.
+async fn stored_len_matches(path: &Path, meta: &ObjectMeta) -> Result<bool, StorageError> {
+    match fs::metadata(path).await {
+        Ok(file) => Ok(meta.accepts_stored_len(file.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StorageError::Io(error)),
+    }
+}
+
 /// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the
 /// bucket's `.uploads` rather than beside their final key so the sweep finds leftovers at any
 /// key depth. Pure path arithmetic: nothing is created until the caller writes the temp.
@@ -1441,7 +1508,7 @@ where
 
 /// Removes its temp file on drop unless disarmed by a publish that moved the file into place.
 pub struct TempPathGuard {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     armed: bool,
 }
 

@@ -21,11 +21,12 @@ use super::upload_locks::UploadLocks;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
-    StorageError, normalize_object_meta, validate_bucket_name,
+    StorageError, VersioningState, normalize_object_meta, validate_bucket_name,
 };
 use crate::cache::MetricsLruCache;
 use crate::db::repos::{
-    BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, LifecycleProbe, LifecycleTarget,
+    BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, KeyWrite, LifecycleProbe,
+    LifecycleTarget,
 };
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
@@ -135,6 +136,35 @@ where
                 tokio::time::sleep(LOST_REPLY_RETRY_INTERVAL).await;
             }
         }
+    }
+}
+
+/// The `last_modified` of a versioned write. A null version is named by its `last_modified`
+/// (see `ObjectMeta::version_file_id`), so the new write must come after the existing null, or
+/// the two would share one file name.
+fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
+    let now = ObjectStorage::now_ts();
+    match existing_null {
+        Some(null) if null.last_modified >= now => {
+            let bumped = chrono::DateTime::parse_from_rfc3339(&null.last_modified)
+                .expect("stored last_modified is RFC 3339")
+                + chrono::Duration::milliseconds(1);
+            bumped.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+        }
+        _ => now,
+    }
+}
+
+/// Removes the version file a write created for `object_meta`, when it has one. Called only for
+/// a write that did not commit, so the file is unreferenced; a failed removal only leaks it.
+async fn discard_uncommitted_version(
+    blobs: &BlobStorage,
+    bucket: &str,
+    key: &str,
+    object_meta: &ObjectMeta,
+) {
+    if let Some(version_id) = object_meta.version_id.as_deref() {
+        let _ = blobs.unlink_version_blobs(bucket, key, version_id).await;
     }
 }
 
@@ -293,19 +323,19 @@ impl ObjectStorage {
 
     /// Publishes a written payload and records its row, keeping the previous file until the row is
     /// written. Runs in its own task so a dropped request cannot stop the swap between the rename
-    /// and the row write, nor leave the previous file unrestored.
+    /// and the row write, nor leave the previous file unrestored. The version id and
+    /// `last_modified` are assigned here under the key lock, because they must match the bucket
+    /// state and the null version the write replaces.
     async fn finalize_written_object(
         &self,
         bucket: &str,
         key: &str,
         mut object_meta: ObjectMeta,
         written: super::blob::WrittenPayload,
-        versioned: bool,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: PutBucketContext,
     ) -> Result<PutResult, StorageError> {
         let backup_path = self.blobs.new_object_backup_path(bucket)?;
         let size = written.compressed_size.unwrap_or(written.size);
-        let put_ctx = put_ctx.cloned();
         let blobs = Arc::clone(&self.blobs);
         let meta = Arc::clone(&self.meta);
         let key_locks = Arc::clone(&self.key_locks);
@@ -317,34 +347,119 @@ impl ObjectStorage {
             .spawn(async move {
                 let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
                 // Pinned until the end of this task: the cache file must survive the row write and
-                // the version archive, which both read it.
+                // the preserved-payload copy, which both read it.
                 let _pin = blobs.pin_cached_object(&bucket_owned, &key_owned);
-                let started = crate::perf::start();
+                // Removes the temp payload on any early return.
+                let payload = TempPathGuard::new(written.tmp_path);
+                let versioning = meta.get_versioning_state(&bucket_owned).await?;
+                // An unversioned write replaces the object outright, so it skips both lookups.
+                let (existing_null, current) = if versioning == VersioningState::Unversioned {
+                    (None, None)
+                } else {
+                    let existing_null = match meta
+                        .get_object_version_meta(&bucket_owned, &key_owned, "null")
+                        .await
+                    {
+                        Ok(null) => Some(null),
+                        Err(StorageError::VersionNotFound(_) | StorageError::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    let current = match meta.get_object_meta(&bucket_owned, &key_owned).await {
+                        Ok(current) => Some(current),
+                        Err(StorageError::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    };
+                    (existing_null, current)
+                };
+                object_meta.last_modified = versioned_last_modified(existing_null.as_ref());
+                object_meta.version_id =
+                    (versioning == VersioningState::Enabled).then(BlobStorage::generate_version_id);
+
+                // Keeps the bytes the write is about to replace, before anything changes. A
+                // suspended write replaces the current null without keeping it.
+                if let Some(current) = current.as_ref()
+                    && (versioning == VersioningState::Enabled || current.version_id.is_some())
+                {
+                    blobs
+                        .preserve_current_payload(&bucket_owned, &key_owned, current)
+                        .await?;
+                }
+                // The new version's file links to the temp payload, which the swap below then moves
+                // into place, so both names share one inode and nothing is written in place.
+                if let Some(version_id) = object_meta.version_id.as_deref() {
+                    blobs
+                        .archive_version(&bucket_owned, &key_owned, version_id, &payload.path)
+                        .await?;
+                }
+
                 blobs.discard_cached_object(&bucket_owned, &key_owned).await;
-                let published = publish_file_over_previous(
-                    TempPathGuard::new(written.tmp_path),
+                let started = crate::perf::start();
+                let published = match publish_file_over_previous(
+                    payload,
                     written.final_path.clone(),
                     backup_path,
                 )
-                .await?;
+                .await
+                {
+                    Ok(published) => published,
+                    Err(error) => {
+                        discard_uncommitted_version(
+                            &blobs,
+                            &bucket_owned,
+                            &key_owned,
+                            &object_meta,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
                 if let Some(ref m) = metrics {
                     m.record_drive_write_op();
                 }
-                if let Err(error) = meta
-                    .upsert_object(&bucket_owned, &object_meta, put_ctx.as_ref())
-                    .await
-                {
-                    meta.invalidate_object(&bucket_owned, &key_owned).await;
-                    settle_failed_write("upsert_object", error, || {
-                    let meta = Arc::clone(&meta);
-                    let bucket = bucket_owned.clone();
-                    let key = key_owned.clone();
-                    let written = object_meta.clone();
-                    async move {
-                        is_same_write(meta.get_object_meta(&bucket, &key).await, &written)
+                let commit_result = match versioning {
+                    VersioningState::Unversioned => {
+                        meta.upsert_object(&bucket_owned, &object_meta, Some(&put_ctx))
+                            .await
                     }
-                })
-                .await?;
+                    VersioningState::Enabled => meta
+                        .commit_key_write(&bucket_owned, KeyWrite::Version(&object_meta))
+                        .await
+                        .map(|_| ()),
+                    VersioningState::Suspended => meta
+                        .commit_key_write(&bucket_owned, KeyWrite::NullObject(&object_meta))
+                        .await
+                        .map(|_| ()),
+                };
+                if let Err(error) = commit_result {
+                    meta.invalidate_object(&bucket_owned, &key_owned).await;
+                    let settled =
+                        settle_failed_write("write_object", error, || {
+                            let meta = Arc::clone(&meta);
+                            let bucket = bucket_owned.clone();
+                            let key = key_owned.clone();
+                            let written = object_meta.clone();
+                            async move {
+                                is_same_write(meta.get_object_meta(&bucket, &key).await, &written)
+                            }
+                        })
+                        .await;
+                    if let Err(error) = settled {
+                        // Only a row that is definitely absent means the new version file is
+                        // unreferenced. If the row cannot be read, the file stays.
+                        if let Ok(false) = is_same_write(
+                            meta.get_object_meta(&bucket_owned, &key_owned).await,
+                            &object_meta,
+                        ) {
+                            discard_uncommitted_version(
+                                &blobs,
+                                &bucket_owned,
+                                &key_owned,
+                                &object_meta,
+                            )
+                            .await;
+                        }
+                        return Err(error);
+                    }
                 }
                 published.commit(&publish_tasks);
                 blobs
@@ -352,16 +467,20 @@ impl ObjectStorage {
                     .await;
                 crate::perf::done_detail("storage_publish_object", started, &bucket_owned);
 
-                if versioned {
-                    meta.insert_version(&bucket_owned, &object_meta).await?;
-                    blobs
-                        .archive_version(
+                // The replaced null's file is no longer referenced once a suspended write
+                // overwrites it. A non-canonical key shares its version directory with the
+                // canonical key, so its files are never removed.
+                if let Some(old_null) = existing_null.as_ref()
+                    && versioning == VersioningState::Suspended
+                    && is_canonical_key(&key_owned)
+                {
+                    let _ = blobs
+                        .unlink_version_blobs(
                             &bucket_owned,
                             &key_owned,
-                            object_meta.version_id.as_ref().unwrap(),
-                            &written.final_path,
+                            &old_null.version_file_id(),
                         )
-                        .await?;
+                        .await;
                 }
 
                 Ok(PutResult {
@@ -474,12 +593,13 @@ impl ObjectStorage {
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
+            let last_modified = Self::now_ts();
             let mut meta = ObjectMeta {
                 key: key.to_string(),
                 size: 0,
                 etag: etag.clone(),
                 content_type: "application/x-directory".to_string(),
-                last_modified: Self::now_ts(),
+                last_modified: last_modified.clone(),
                 owner_id: prep.owner_id.clone(),
                 owner_display_name: prep.owner_display_name.clone(),
                 acl: None,
@@ -492,24 +612,33 @@ impl ObjectStorage {
                 compressed_size: None,
             };
             normalize_object_meta(&mut meta, &prep.owner_id, &prep.owner_display_name);
-            self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+            let version_id = if prep.versioning == VersioningState::Unversioned {
+                self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+                None
+            } else {
+                // Under the key lock, so the row replaces the key's current entry without a
+                // concurrent write slipping in between.
+                let _key_guard = self.key_locks.lock(bucket, key).await;
+                meta.version_id = (prep.versioning == VersioningState::Enabled)
+                    .then(BlobStorage::generate_version_id);
+                let write = match meta.version_id {
+                    Some(_) => KeyWrite::Version(&meta),
+                    None => KeyWrite::NullObject(&meta),
+                };
+                self.meta.commit_key_write(bucket, write).await?;
+                meta.version_id.clone()
+            };
             return Ok(PutResult {
                 size: 0,
                 etag,
-                last_modified: Self::now_ts(),
-                version_id: None,
+                last_modified,
+                version_id,
                 checksum_algorithm: None,
                 checksum_value: None,
             });
         }
 
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
-        let version_id = if prep.versioning {
-            Some(BlobStorage::generate_version_id())
-        } else {
-            None
-        };
-
         let written = self
             .blobs
             .write_flat_object_temp(
@@ -523,16 +652,17 @@ impl ObjectStorage {
             )
             .await?;
 
+        // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
         let mut object_meta = ObjectMeta {
             key: key.to_string(),
             size: written.size,
             etag: written.etag.clone(),
             content_type: content_type.to_string(),
-            last_modified: Self::now_ts(),
+            last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
             acl: None,
-            version_id: version_id.clone(),
+            version_id: None,
             is_delete_marker: false,
             checksum_algorithm: written.checksum_algorithm,
             checksum_value: written.checksum_value.clone(),
@@ -544,15 +674,8 @@ impl ObjectStorage {
         let owner_name = object_meta.owner_display_name.clone();
         normalize_object_meta(&mut object_meta, &owner_id, &owner_name);
 
-        self.finalize_written_object(
-            bucket,
-            key,
-            object_meta,
-            written,
-            prep.versioning,
-            Some(&prep),
-        )
-        .await
+        self.finalize_written_object(bucket, key, object_meta, written, prep)
+            .await
     }
 
     async fn delete_object_inner(
@@ -636,7 +759,7 @@ impl ObjectStorage {
             .cloned()
             .partition(|obj| obj.version_id.is_some());
 
-        if !prep.versioning && version_objects.is_empty() {
+        if prep.versioning != VersioningState::Enabled && version_objects.is_empty() {
             let _key_guards = self
                 .key_locks
                 .lock_many(bucket, objects.iter().map(|object| object.key.as_str()))
@@ -668,7 +791,11 @@ impl ObjectStorage {
                 .lock_many(bucket, key_chunk.iter().copied())
                 .await;
             for (object, outcome) in self
-                .delete_objects_batch_locked(bucket, prep.versioning, &chunk_objects)
+                .delete_objects_batch_locked(
+                    bucket,
+                    prep.versioning == VersioningState::Enabled,
+                    &chunk_objects,
+                )
                 .await?
             {
                 results.insert((object.key, object.version_id), outcome);
@@ -978,12 +1105,6 @@ impl ObjectStorage {
         }
 
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
-        let version_id = if prep.versioning {
-            Some(BlobStorage::generate_version_id())
-        } else {
-            None
-        };
-
         let mut written = self
             .blobs
             .assemble_multipart_temp(
@@ -1009,16 +1130,17 @@ impl ObjectStorage {
         written.checksum_value = checksum_value.clone();
 
         let part_sizes: Vec<u64> = selected.iter().map(|p| p.size).collect();
+        // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
         let object_meta = ObjectMeta {
             key: upload_meta.key.clone(),
             size: written.size,
             etag: written.etag.clone(),
             content_type: upload_meta.content_type,
-            last_modified: Self::now_ts(),
+            last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
             acl: None,
-            version_id: version_id.clone(),
+            version_id: None,
             is_delete_marker: false,
             checksum_algorithm,
             checksum_value: checksum_value.clone(),
@@ -1028,14 +1150,7 @@ impl ObjectStorage {
         };
 
         let result = self
-            .finalize_written_object(
-                bucket,
-                &upload_meta.key,
-                object_meta,
-                written,
-                prep.versioning,
-                Some(&prep),
-            )
+            .finalize_written_object(bucket, &upload_meta.key, object_meta, written, prep)
             .await?;
 
         self.completed_uploads.insert(
@@ -1154,7 +1269,8 @@ impl ObjectStorage {
             .meta
             .filter_still_due_current_objects(task.entry.bucket_id, task.cutoff, keys)
             .await?;
-        let versioning = self.meta.fetch_put_bucket_context(bucket).await?.versioning;
+        let versioning = self.meta.fetch_put_bucket_context(bucket).await?.versioning
+            == VersioningState::Enabled;
         let objects: Vec<BatchDeleteObject> = due_keys
             .into_iter()
             .map(|key| BatchDeleteObject {

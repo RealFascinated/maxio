@@ -56,13 +56,13 @@ pub struct FaultyMetadataStore {
 }
 
 /// Runs `write` under `fault`. A lost reply still performs the write, so the row is committed.
-async fn apply_write_fault<Write, WriteFuture>(
+async fn apply_write_fault<Output, Write, WriteFuture>(
     fault: Option<WriteFault>,
     write: Write,
-) -> Result<(), StorageError>
+) -> Result<Output, StorageError>
 where
     Write: FnOnce() -> WriteFuture,
-    WriteFuture: Future<Output = Result<(), StorageError>>,
+    WriteFuture: Future<Output = Result<Output, StorageError>>,
 {
     match fault {
         None => write().await,
@@ -519,7 +519,13 @@ impl MetadataStore for FaultyMetadataStore {
         bucket: &str,
         write: maxio::db::repos::KeyWrite<'_>,
     ) -> Result<maxio::db::repos::CommitOutcome, StorageError> {
-        self.inner.commit_key_write(bucket, write).await
+        let fault = self.plan.object_upsert.lock().unwrap().take();
+        let target = if matches!(fault, Some(WriteFault::LoseReply)) {
+            &self.writer
+        } else {
+            &self.inner
+        };
+        apply_write_fault(fault, || target.commit_key_write(bucket, write)).await
     }
 
     async fn list_object_versions(
