@@ -51,6 +51,8 @@ impl FaultPlan {
 pub struct FaultyMetadataStore {
     pub inner: Arc<dyn MetadataStore>,
     pub plan: Arc<FaultPlan>,
+    /// Same database, separate in-process caches: a lost reply commits through this one.
+    pub writer: Arc<dyn MetadataStore>,
 }
 
 /// Runs `write` under `fault`. A lost reply still performs the write, so the row is committed.
@@ -89,12 +91,22 @@ impl MetadataStore for FaultyMetadataStore {
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<(), StorageError> {
         let fault = self.plan.object_upsert.lock().unwrap().take();
-        apply_write_fault(fault, || self.inner.upsert_object(bucket, meta, put_ctx)).await
+        let target = if matches!(fault, Some(WriteFault::LoseReply)) {
+            &self.writer
+        } else {
+            &self.inner
+        };
+        apply_write_fault(fault, || target.upsert_object(bucket, meta, put_ctx)).await
     }
 
     async fn upsert_part(&self, upload_id: &str, part: &PartMeta) -> Result<(), StorageError> {
         let fault = self.plan.part_upsert.lock().unwrap().take();
-        apply_write_fault(fault, || self.inner.upsert_part(upload_id, part)).await
+        let target = if matches!(fault, Some(WriteFault::LoseReply)) {
+            &self.writer
+        } else {
+            &self.inner
+        };
+        apply_write_fault(fault, || target.upsert_part(upload_id, part)).await
     }
 
     async fn create_bucket(&self, meta: &BucketMeta) -> Result<bool, StorageError> {
@@ -311,6 +323,14 @@ impl MetadataStore for FaultyMetadataStore {
         bucket: &str,
     ) -> Result<maxio::db::repos::BucketAuthSnapshot, StorageError> {
         self.inner.fetch_bucket_auth_context(bucket).await
+    }
+
+    async fn invalidate_object(&self, bucket: &str, key: &str) {
+        self.inner.invalidate_object(bucket, key).await
+    }
+
+    async fn invalidate_part(&self, upload_id: &str, part_number: u32) {
+        self.inner.invalidate_part(upload_id, part_number).await
     }
 
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {

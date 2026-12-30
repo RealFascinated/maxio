@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio_util::task::TaskTracker;
 
 pub const IO_BUFFER_SIZE: usize = 256 * 1024;
 pub(crate) const SMALL_OBJECT_THRESHOLD: u64 = 256 * 1024;
@@ -1238,6 +1239,34 @@ where
     }
 }
 
+/// Blocking twin of `retry_after_creating_dir`, for code that runs under a std lock or inside
+/// `spawn_blocking`.
+pub(crate) fn retry_after_creating_dir_blocking<T>(
+    directory: &Path,
+    source: Option<&Path>,
+    operation: impl Fn() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempts_left = DIR_CREATE_ATTEMPTS;
+    loop {
+        let error = match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let source_present = match source {
+            Some(path) => path.try_exists().unwrap_or(false),
+            None => true,
+        };
+        if error.kind() != std::io::ErrorKind::NotFound || attempts_left == 0 || !source_present {
+            return Err(error);
+        }
+        attempts_left -= 1;
+        match std::fs::create_dir_all(directory) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+}
+
 /// Runs `operation` on `temp_path`. The bucket's `.uploads` is created and the operation retried
 /// once only when the first attempt reports it missing (new bucket, or pruned), so the common
 /// case is a single filesystem call. Callers arm a `TempPathGuard` on `temp_path` beforehand.
@@ -1302,9 +1331,17 @@ pub struct PublishedFile {
 }
 
 impl PublishedFile {
-    /// Keeps the new bytes. Call only after the row describing them has been recorded.
-    pub fn commit(mut self) {
+    /// Keeps the new bytes. Call only after the row describing them has been recorded. The
+    /// previous file's backup is removed on `tasks`; the caller does not wait for that removal.
+    pub fn commit(mut self, tasks: &TaskTracker) {
         self.committed = true;
+        if let Some(mut backup) = self.previous.take() {
+            let backup_path = backup.path.clone();
+            backup.disarm();
+            tasks.spawn_blocking(move || {
+                let _ = std::fs::remove_file(backup_path);
+            });
+        }
     }
 }
 
@@ -1345,19 +1382,32 @@ impl Drop for PublishedFile {
 /// Swaps `temp` in over `final_path`, keeping the previous file at `backup_path` until the
 /// returned `PublishedFile` is committed. A new file is hard-linked into place, which leaves the
 /// rename-over path (and its flush cost) to overwrites. An overwrite first moves the previous file
-/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedFile`
-/// can put it back. `backup_path` must be on the same filesystem as `final_path`. Must run under
+/// aside (a hard link, or a copy where hard links are unavailable) so an uncommitted `PublishedFile`
+/// can put it back. `backup_path` should be on the same filesystem as `final_path`. Must run under
 /// the key's or upload's lock.
 pub async fn publish_file_over_previous(
+    temp: TempPathGuard,
+    final_path: PathBuf,
+    backup_path: PathBuf,
+) -> Result<PublishedFile, StorageError> {
+    // The swap is a handful of metadata calls, so it runs as one blocking call instead of one
+    // async hop per step. If the caller is cancelled, the returned `PublishedFile` is dropped with
+    // the join handle and restores the previous file just as it would have.
+    tokio::task::spawn_blocking(move || swap_over_previous(temp, final_path, backup_path))
+        .await
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
+}
+
+/// Blocking body of `publish_file_over_previous`.
+fn swap_over_previous(
     mut temp: TempPathGuard,
     final_path: PathBuf,
     backup_path: PathBuf,
 ) -> Result<PublishedFile, StorageError> {
     let final_dir = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let linked = retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
-        fs::hard_link(&temp.path, &final_path)
-    })
-    .await;
+    let linked = retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+        std::fs::hard_link(&temp.path, &final_path)
+    });
     if linked.is_ok() {
         return Ok(PublishedFile {
             final_path,
@@ -1365,7 +1415,7 @@ pub async fn publish_file_over_previous(
             committed: false,
         });
     }
-    let existing = match fs::symlink_metadata(&final_path).await {
+    let existing = match std::fs::symlink_metadata(&final_path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(StorageError::Io(error)),
@@ -1377,10 +1427,9 @@ pub async fn publish_file_over_previous(
         )));
     }
     if existing.is_none() {
-        retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
-            fs::rename(&temp.path, &final_path)
+        retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+            std::fs::rename(&temp.path, &final_path)
         })
-        .await
         .map_err(StorageError::Io)?;
         temp.disarm();
         return Ok(PublishedFile {
@@ -1389,40 +1438,54 @@ pub async fn publish_file_over_previous(
             committed: false,
         });
     }
-    let previous = move_previous_aside(&final_path, backup_path).await?;
+    let previous = move_previous_aside(&final_path, backup_path)?;
     let published = PublishedFile {
         final_path: final_path.clone(),
         previous,
         committed: false,
     };
-    retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
-        fs::rename(&temp.path, &final_path)
+    retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+        std::fs::rename(&temp.path, &final_path)
     })
-    .await
     .map_err(StorageError::Io)?;
     temp.disarm();
     Ok(published)
 }
 
-/// Moves the current file to `backup_path` so a rename over `final_path` can be undone. Returns
-/// `None` when the file vanished, since there is nothing to restore.
-async fn move_previous_aside(
+/// Keeps a copy of the current file at `backup_path` so an uncommitted publish can restore it. A
+/// hard link is tried first. Where that fails (no hard links, or a different filesystem) the file
+/// is copied instead, never renamed, so `final_path` keeps its bytes until the new file replaces
+/// them. Returns `None` when the file vanished, since there is nothing to restore.
+fn move_previous_aside(
     final_path: &Path,
     backup_path: PathBuf,
 ) -> Result<Option<TempPathGuard>, StorageError> {
-    match fs::hard_link(final_path, &backup_path).await {
+    match std::fs::hard_link(final_path, &backup_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => fs::rename(final_path, &backup_path).await?,
+        Err(_) => match std::fs::copy(final_path, &backup_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(StorageError::Io(error));
+            }
+        },
     }
+    let backup = TempPathGuard::new(backup_path);
     // The temp sweep removes stale temp files by mtime. A hard-linked backup shares the previous
-    // file's inode, whose mtime is old, so stamp it now while the backup is in use.
-    fs::File::open(&backup_path)
-        .await?
-        .into_std()
-        .await
-        .set_modified(std::time::SystemTime::now())?;
-    Ok(Some(TempPathGuard::new(backup_path)))
+    // file's inode, whose mtime is old, so stamp it now while the backup is in use. A failure
+    // here must not fail the publish: the previous file is still in place and restorable.
+    if let Err(error) = std::fs::File::open(&backup.path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+    {
+        tracing::warn!(
+            "failed to stamp backup {} as recent: {}",
+            backup.path.display(),
+            error
+        );
+    }
+    Ok(Some(backup))
 }
 
 /// Copy `reader` into `writer` using a fixed-size buffer (never the whole object).

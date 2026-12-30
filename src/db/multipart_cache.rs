@@ -50,6 +50,14 @@ impl MultipartCache {
         });
     }
 
+    /// Drops one cached part so the next listing reloads it. Used after a failed part write, which
+    /// may still have committed the row.
+    pub fn remove_part(&self, upload_id: &str, part_number: u32) {
+        self.sessions.get_mut(upload_id, |session| {
+            session.parts.remove(&part_number);
+        });
+    }
+
     pub fn list_parts(&self, upload_id: &str) -> Option<Vec<PartMeta>> {
         self.sessions.get(upload_id).and_then(|session| {
             if session.parts.is_empty() {

@@ -677,11 +677,6 @@ impl DiskCacheState {
 }
 
 enum StateOp {
-    MarkDirty {
-        bucket: String,
-        key: String,
-        size: u64,
-    },
     RecordHit {
         bucket: String,
         key: String,
@@ -705,14 +700,6 @@ impl CacheStateHandle {
         let handle = Self { op_tx };
         tokio::spawn(run_state_worker(state, op_rx));
         handle
-    }
-
-    pub fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
-        let _ = self.op_tx.send(StateOp::MarkDirty {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size,
-        });
     }
 
     pub fn record_hit(&self, bucket: &str, key: &str, size: u64) {
@@ -755,7 +742,6 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                     }
                     Some(op) => {
                         let key = match &op {
-                            StateOp::MarkDirty { bucket, key, .. } => (bucket.clone(), key.clone()),
                             StateOp::RecordHit { bucket, key, .. } => (bucket.clone(), key.clone()),
                             StateOp::Remove { bucket, key } => (bucket.clone(), key.clone()),
                             StateOp::Drain(_) => unreachable!(),
@@ -783,7 +769,6 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
 fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateOp>) {
     for (_, op) in pending.drain() {
         match op {
-            StateOp::MarkDirty { bucket, key, size } => state.mark_dirty_sync(&bucket, &key, size),
             StateOp::RecordHit { bucket, key, size } => state.record_hit_sync(&bucket, &key, size),
             StateOp::Remove { bucket, key } => {
                 let _ = state.remove_sync(&bucket, &key);

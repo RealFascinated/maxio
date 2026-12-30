@@ -36,6 +36,13 @@ async fn fixture(writeback: bool) -> Fixture {
         .await
         .unwrap();
     let plan = Arc::new(FaultPlan::default());
+    let writer_pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let writer: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(writer_pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
     let real: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
         Arc::new(pool),
         maxio::config::MemoryCacheLimits::default(),
@@ -43,6 +50,7 @@ async fn fixture(writeback: bool) -> Fixture {
     let meta: Arc<dyn MetadataStore> = Arc::new(FaultyMetadataStore {
         inner: real,
         plan: Arc::clone(&plan),
+        writer,
     });
     let cache = Arc::new(
         CacheLayer::new(
@@ -368,4 +376,48 @@ async fn drain_publish_tasks_waits_for_running_publish() {
     );
     assert!(put_task.is_finished());
     assert_eq!(read(&storage, KEY).await, b"bbbbbbbb");
+}
+
+#[tokio::test]
+async fn lost_reply_leaves_read_cache_stale() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        assert_eq!(read(&fixture.storage, KEY).await, b"aaaa");
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+        put(&fixture.storage, KEY, b"bbbbbbbb").await.unwrap();
+        assert_eq!(
+            read(&fixture.storage, KEY).await,
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_reply_on_part_breaks_complete() {
+    let fixture = fixture(false).await;
+    let upload = fixture
+        .storage
+        .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+        .await
+        .unwrap();
+    let part = |bytes: &'static [u8]| {
+        fixture.storage.upload_part(
+            BUCKET,
+            &upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(bytes.to_vec())),
+            None,
+            Default::default(),
+        )
+    };
+    part(b"aaaa").await.unwrap();
+    fixture.plan.fail_next_part_write(WriteFault::LoseReply);
+    let second = part(b"bbbbbbbb").await.unwrap();
+    let done = fixture
+        .storage
+        .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, second.etag.clone())])
+        .await;
+    assert!(done.is_ok(), "complete failed: {:?}", done.err());
 }

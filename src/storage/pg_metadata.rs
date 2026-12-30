@@ -397,10 +397,21 @@ impl MetadataStore for PgMetadataStore {
         meta: &ObjectMeta,
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<(), StorageError> {
-        meta_op!(self, "upsert_object", {
-            repos::upsert_object(&self.ctx, bucket, meta, put_ctx).await?;
-            Ok(())
-        })
+        meta_op!(
+            self,
+            "upsert_object",
+            repos::upsert_object(&self.ctx, bucket, meta, put_ctx).await
+        )
+    }
+
+    async fn invalidate_object(&self, bucket: &str, key: &str) {
+        self.ctx.object_read_cache().remove(bucket, key);
+    }
+
+    async fn invalidate_part(&self, upload_id: &str, part_number: u32) {
+        self.ctx
+            .multipart_cache()
+            .remove_part(upload_id, part_number);
     }
 
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {

@@ -37,6 +37,9 @@ pub struct CacheLayer {
     /// Objects with a read-miss fill running, so concurrent misses don't copy the same file twice.
     in_flight_fills: std::sync::Mutex<HashSet<ObjectKey>>,
     write_tracker: std::sync::Mutex<WriteTracker>,
+    /// Runs one flush at a time. Two overlapping flushes could copy the same key and race their
+    /// renames onto the data disk, leaving an older copy in place.
+    flush_lock: tokio::sync::Mutex<()>,
 }
 
 /// Publish pins and flush bookkeeping, behind one lock so a flush's "unchanged since the copy"
@@ -112,6 +115,7 @@ impl CacheLayer {
             metrics: None,
             in_flight_fills: std::sync::Mutex::new(HashSet::new()),
             write_tracker: std::sync::Mutex::new(WriteTracker::default()),
+            flush_lock: tokio::sync::Mutex::new(()),
         };
         if let Some((entries, dirty)) = layer.load_index().await? {
             // Trust the on-disk index for eviction sizing and dirty writeback state;
@@ -437,8 +441,10 @@ impl CacheLayer {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => tracing::warn!(bucket, key, "cache: failed to remove stale file: {e}"),
             }
+            // Removed under the lock, not queued: a queued removal could land after a publish's
+            // dirty mark and drop the entry that now guards its only copy.
+            self.state.remove_sync(bucket, key);
         }
-        self.state_handle.remove(bucket, key).await;
         true
     }
 
@@ -463,8 +469,14 @@ impl CacheLayer {
         self.state_handle.remove(bucket, key).await;
     }
 
+    /// Marks the entry dirty before returning. Callers do this while still pinned, so a
+    /// discard that runs right after the pin is released sees the dirty mark.
     pub async fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
-        self.state_handle.mark_dirty(bucket, key, size);
+        self.state_handle.drain().await;
+        // Under the tracker lock, so an eviction that is restoring a held pinned entry cannot
+        // re-mark it clean after this dirty mark.
+        let _tracker = self.write_tracker.lock().unwrap();
+        self.state.mark_dirty_sync(bucket, key, size);
     }
 
     pub async fn mark_clean(&self, bucket: &str, key: &str, size: u64) {
@@ -486,7 +498,7 @@ impl CacheLayer {
             if self.state.total_size() + needed <= self.max_size {
                 break;
             }
-            let Some((key, size)) = self.pop_evictable_clean() else {
+            let Some(path) = self.remove_victim()? else {
                 if self.writeback && !flushed && self.state.dirty_count() > 0 {
                     flushed = true;
                     self.flush_dirty().await?;
@@ -497,16 +509,6 @@ impl CacheLayer {
                     "cache full and no clean entries to evict".into(),
                 ));
             };
-            if let Some(m) = &self.metrics {
-                m.record_cache_eviction(cache_name::OBJECT_DISK);
-            }
-            let path = self.object_path(&key.0, &key.1);
-            match fs::remove_file(&path).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Io(e)),
-            }
-            let _ = size;
             evicted.push(path);
         }
         Ok(evicted)
@@ -626,33 +628,51 @@ impl CacheLayer {
         Ok(())
     }
 
-    fn pin_sequence_of(&self, bucket: &str, key: &str) -> Option<u64> {
-        self.write_tracker
-            .lock()
-            .unwrap()
-            .pin_sequence
-            .get(&(bucket.to_string(), key.to_string()))
-            .copied()
+    /// Reads the key's pin sequence before a flush copy starts, or returns `None` when the key is
+    /// publishing. Both checks run under one lock: a publish that pins the key before the copy
+    /// must be seen here, or the copy could predate its rename and be marked clean.
+    fn flush_pin_sequence(&self, bucket: &str, key: &str) -> Option<Option<u64>> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key) {
+            return None;
+        }
+        Some(tracker.pin_sequence.get(&object_key).copied())
     }
 
-    /// Marks a flushed entry clean unless the key was pinned during the copy. A pinned copy may
-    /// hold uncommitted bytes, so the entry stays dirty and the next flush copies it again.
-    fn mark_flushed_clean(&self, bucket: &str, key: &str, size: u64, pin_sequence: Option<u64>) {
+    /// Renames a copied temp file over the data path and marks the entry clean, under the tracker
+    /// lock. A pinned key is skipped: its cache file may hold uncommitted bytes, and the publish
+    /// that pinned it marks the key dirty again. Returns `false` when skipped.
+    fn install_flushed_copy(
+        &self,
+        bucket: &str,
+        key: &str,
+        temp_path: &Path,
+        data_path: &Path,
+        size: u64,
+        pin_sequence: Option<u64>,
+    ) -> io::Result<bool> {
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
         if tracker.publishing.contains(&object_key)
             || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
         {
-            return;
+            return Ok(false);
         }
+        let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
+        super::blob::retry_after_creating_dir_blocking(data_dir, Some(temp_path), || {
+            std::fs::rename(temp_path, data_path)
+        })?;
         tracker.pin_sequence.remove(&object_key);
         self.state.mark_clean_sync(bucket, key, size);
+        Ok(true)
     }
 
     pub async fn flush_dirty(&self) -> Result<(), StorageError> {
         if !self.writeback {
             return Ok(());
         }
+        let _flush_guard = self.flush_lock.lock().await;
         self.wait_until_scan_complete().await;
         self.wait_until_dirty_scan_complete().await;
         self.state_handle.drain().await;
@@ -674,10 +694,9 @@ impl CacheLayer {
         let mut flushed_objects = 0u64;
         for (bucket, key) in dirty_keys {
             // A publishing key's cache file may be uncommitted; its commit marks it dirty again.
-            if self.is_publishing(&bucket, &key) {
+            let Some(pin_sequence) = self.flush_pin_sequence(&bucket, &key) else {
                 continue;
-            }
-            let pin_sequence = self.pin_sequence_of(&bucket, &key);
+            };
             let cache_path = self.object_path(&bucket, &key);
             let data_path = super::blob::object_path_in(&self.data_buckets_dir, &bucket, &key);
             let size = match fs::metadata(&cache_path).await {
@@ -688,33 +707,37 @@ impl CacheLayer {
                 }
                 Err(e) => return Err(StorageError::Io(e)),
             };
-            // Copy into a temp file on the data disk and rename it into place, so a crash never
-            // leaves a partial object at the final path.
-            let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
+            // Copy into a temp file on the data disk first, so a crash never leaves a partial
+            // object at the final path. The rename is done under the tracker lock.
             let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, &bucket);
-            let copy_outcome = async {
-                super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
+            let installed =
+                match super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
                     fs::copy(&cache_path, path)
                 })
-                .await?;
-                super::blob::retry_after_creating_dir(data_dir, Some(&temp_path), || {
-                    fs::rename(&temp_path, &data_path)
-                })
                 .await
-            }
-            .await;
-            if copy_outcome.is_err() {
+                {
+                    Ok(_) => self.install_flushed_copy(
+                        &bucket,
+                        &key,
+                        &temp_path,
+                        &data_path,
+                        size,
+                        pin_sequence,
+                    ),
+                    Err(error) => Err(error),
+                };
+            if !matches!(installed, Ok(true)) {
                 let _ = fs::remove_file(&temp_path).await;
             }
-            match copy_outcome {
-                Ok(()) => {
+            match installed {
+                Ok(true) => {
                     flushed_bytes += size;
                     flushed_objects += 1;
                     if let Some(m) = &self.metrics {
                         m.record_drive_write_op();
                     }
-                    self.mark_flushed_clean(&bucket, &key, size, pin_sequence);
                 }
+                Ok(false) => {}
                 Err(e) => {
                     tracing::error!(
                         bucket,
@@ -843,34 +866,38 @@ impl CacheLayer {
 
     async fn evict_one_clean(&self) -> Result<bool, StorageError> {
         self.state_handle.drain().await;
-        let Some((key, _size)) = self.pop_evictable_clean() else {
-            return Ok(false);
-        };
-        if let Some(m) = &self.metrics {
-            m.record_cache_eviction(cache_name::OBJECT_DISK);
-        }
-        let path = self.object_path(&key.0, &key.1);
-        match fs::remove_file(&path).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(StorageError::Io(e)),
-        }
+        Ok(self.remove_victim()?.is_some())
     }
 
-    /// Pops the least recently used clean entry that no publish holds. Held entries are put back
-    /// untouched, so a pinned key is skipped rather than evicted.
-    fn pop_evictable_clean(&self) -> Option<(ObjectKey, u64)> {
+    /// Pops the least recently used clean entry that no publish holds and removes its cache file.
+    /// The tracker lock covers the pin check and the removal, so a publish cannot pin the key
+    /// between them and have its new file deleted. Pinned entries are put back untouched.
+    /// Returns the removed path, or `None` when no victim exists.
+    fn remove_victim(&self) -> Result<Option<PathBuf>, StorageError> {
+        let tracker = self.write_tracker.lock().unwrap();
         let mut held = Vec::new();
         let victim = loop {
             match self.state.pop_clean_lru() {
-                Some((key, size)) if self.is_publishing(&key.0, &key.1) => held.push((key, size)),
+                Some((key, size)) if tracker.publishing.contains(&key) => held.push((key, size)),
                 other => break other,
             }
         };
         for (key, size) in held {
             self.state.mark_clean_sync(&key.0, &key.1, size);
         }
-        victim
+        let Some((key, _size)) = victim else {
+            return Ok(None);
+        };
+        if let Some(m) = &self.metrics {
+            m.record_cache_eviction(cache_name::OBJECT_DISK);
+        }
+        let path = self.object_path(&key.0, &key.1);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
+        }
+        Ok(Some(path))
     }
 
     /// Periodically persists the LRU index so restarts re-discover fewer files.

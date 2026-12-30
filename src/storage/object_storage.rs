@@ -214,6 +214,7 @@ impl ObjectStorage {
         let meta = Arc::clone(&self.meta);
         let key_locks = Arc::clone(&self.key_locks);
         let metrics = self.metrics.clone();
+        let publish_tasks = self.publish_tasks.clone();
         let bucket_owned = bucket.to_string();
         let key_owned = key.to_string();
         self.publish_tasks
@@ -237,6 +238,7 @@ impl ObjectStorage {
                     .upsert_object(&bucket_owned, &object_meta, put_ctx.as_ref())
                     .await
                 {
+                    meta.invalidate_object(&bucket_owned, &key_owned).await;
                     settle_failed_write("upsert_object", error, || {
                     let meta = Arc::clone(&meta);
                     let bucket = bucket_owned.clone();
@@ -248,7 +250,7 @@ impl ObjectStorage {
                 })
                 .await?;
                 }
-                published.commit();
+                published.commit(&publish_tasks);
                 blobs
                     .complete_object_write(&bucket_owned, &key_owned, &written.final_path, size)
                     .await;
@@ -689,6 +691,7 @@ impl ObjectStorage {
         let upload_id_owned = upload_id.to_string();
         let part_key = format!("{upload_id}/{part_number}");
         let committed_part = part.clone();
+        let publish_tasks = self.publish_tasks.clone();
         // Runs in its own task so a dropped request cannot stop the swap between the rename and
         // the row write.
         self.publish_tasks
@@ -699,6 +702,8 @@ impl ObjectStorage {
                 let published =
                     publish_file_over_previous(staged.temp, part_path, backup_path).await?;
                 if let Err(error) = meta.upsert_part(&upload_id_owned, &committed_part).await {
+                    meta.invalidate_part(&upload_id_owned, committed_part.part_number)
+                        .await;
                     settle_failed_write("upsert_part", error, || {
                         let meta = Arc::clone(&meta);
                         let upload_id = upload_id_owned.clone();
@@ -718,7 +723,7 @@ impl ObjectStorage {
                     })
                     .await?;
                 }
-                published.commit();
+                published.commit(&publish_tasks);
                 Ok::<(), StorageError>(())
             })
             .await

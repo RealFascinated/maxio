@@ -129,6 +129,9 @@ pub trait MetadataStore: Send + Sync {
         meta: &ObjectMeta,
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<(), StorageError>;
+    /// Drops the cached copy of an object row. Called after an `upsert_object` error, because the
+    /// row may still have been written, so the next read must go to the database.
+    async fn invalidate_object(&self, bucket: &str, key: &str);
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError>;
     async fn get_object_for_read(
         &self,
@@ -240,6 +243,9 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(MultipartUploadMeta, Vec<PartMeta>), StorageError>;
     async fn abort_multipart_upload(&self, upload_id: &str) -> Result<(), StorageError>;
     async fn upsert_part(&self, upload_id: &str, part: &PartMeta) -> Result<(), StorageError>;
+    /// Drops the cached copy of a part row. Called after an `upsert_part` error, because the row
+    /// may still have been written, so the next read must go to the database.
+    async fn invalidate_part(&self, upload_id: &str, part_number: u32);
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError>;
     /// Reads one part row without the session cache, so a failed write can be checked against
     /// what the database actually holds.

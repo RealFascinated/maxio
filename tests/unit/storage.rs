@@ -35,7 +35,7 @@ async fn write_test_part(
     publish_file_over_previous(staged.temp, part_path, blobs.new_temp_path(bucket))
         .await
         .unwrap()
-        .commit();
+        .commit(&tokio_util::task::TaskTracker::new());
     result
 }
 
@@ -1369,4 +1369,154 @@ async fn publish_stamps_backup_mtime_so_temp_sweep_keeps_it() {
         backup_age < Duration::from_secs(60),
         "backup age {backup_age:?}"
     );
+}
+
+/// Replaces the cache file the way a writeback publish does (pin, swap, mark dirty, unpin).
+async fn publish_round(layer: &Arc<CacheLayer>, round: u64) {
+    let pin = layer.pin_publishing("bucket-a", "obj");
+    let path = layer.object_path("bucket-a", "obj");
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    let temp = path.with_extension("new");
+    tokio::fs::write(&temp, format!("{round:060}"))
+        .await
+        .unwrap();
+    tokio::fs::rename(&temp, &path).await.unwrap();
+    layer.mark_dirty("bucket-a", "obj", 60).await;
+    drop(pin);
+}
+
+async fn newest_bytes(layer: &Arc<CacheLayer>, data: &TempDir) -> String {
+    match tokio::fs::read_to_string(layer.object_path("bucket-a", "obj")).await {
+        Ok(text) => text,
+        Err(_) => tokio::fs::read_to_string(data.path().join("buckets/bucket-a/obj"))
+            .await
+            .unwrap_or_else(|error| format!("MISSING: {error}")),
+    }
+}
+
+async fn run_publish_race(kind: &str) {
+    let (layer, _cache_root, data_root) = publish_test_cache(100).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    for _ in 0..if kind == "stale" { 1 } else { 3 } {
+        let (layer, stop, kind) = (layer.clone(), stop.clone(), kind.to_string());
+        tasks.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                match kind.as_str() {
+                    "evict" => drop(layer.reserve_space(90).await),
+                    "stale" => {
+                        layer.discard_stale_entry("bucket-a", "obj").await;
+                    }
+                    _ => layer.flush_dirty().await.unwrap(),
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    let mut lost = Vec::new();
+    for round in 0..20_000u64 {
+        publish_round(&layer, round).await;
+        if kind == "stale" || kind == "evict" {
+            // Clean the entry again so the next round starts from a flushed object; an evictor
+            // can only remove clean entries.
+            layer.flush_dirty().await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_micros(round % 1500)).await;
+        let seen = newest_bytes(&layer, &data_root).await;
+        if seen != format!("{round:060}") {
+            lost.push((round, seen));
+            break;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert!(lost.is_empty(), "{kind}: newest bytes lost: {lost:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_eviction_keeps_newest_publish() {
+    run_publish_race("evict").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_flush_keeps_newest_publish() {
+    run_publish_race("flush").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn stale_discard_keeps_newest_publish() {
+    run_publish_race("stale").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn overlapping_flushes_keep_newest_publish() {
+    let (layer, _cache_root, data_root) = publish_test_cache(100).await;
+    for round in 0..4_000u64 {
+        publish_round(&layer, round * 2).await;
+        layer.reserve_space(0).await.unwrap();
+        let first = tokio::spawn({
+            let layer = layer.clone();
+            async move { layer.flush_dirty().await }
+        });
+        tokio::time::sleep(Duration::from_micros(round % 300)).await;
+        publish_round(&layer, round * 2 + 1).await;
+        layer.reserve_space(0).await.unwrap();
+        let second = tokio::spawn({
+            let layer = layer.clone();
+            async move { layer.flush_dirty().await }
+        });
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        layer.flush_dirty().await.unwrap();
+        let data = tokio::fs::read_to_string(data_root.path().join("buckets/bucket-a/obj"))
+            .await
+            .unwrap();
+        assert_eq!(
+            data,
+            format!("{:060}", round * 2 + 1),
+            "data disk stale after flush"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_copies_previous_when_hard_links_fail() {
+    // A backup on another filesystem makes the hard link fail with EXDEV, as it would on a
+    // filesystem without hard links. The previous file must be copied, not renamed away.
+    let root = TempDir::new().unwrap();
+    let backup_path =
+        std::path::PathBuf::from("/dev/shm").join(format!("maxio-backup-{}", uuid::Uuid::new_v4()));
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root_device = std::fs::metadata(root.path()).unwrap().dev();
+        let shm_device = std::fs::metadata("/dev/shm").unwrap().dev();
+        assert_ne!(
+            root_device, shm_device,
+            "test needs /dev/shm on another filesystem"
+        );
+    }
+    let final_path = root.path().join("obj.txt");
+    let temp_path = root.path().join(".maxio-tmp-new");
+    tokio::fs::write(&final_path, b"old").await.unwrap();
+    tokio::fs::write(&temp_path, b"new").await.unwrap();
+
+    let published = publish_file_over_previous(
+        maxio::storage::blob::TempPathGuard::new(temp_path),
+        final_path.clone(),
+        backup_path.clone(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
+    assert_eq!(tokio::fs::read(&backup_path).await.unwrap(), b"old");
+    let tasks = tokio_util::task::TaskTracker::new();
+    published.commit(&tasks);
+    tasks.close();
+    tasks.wait().await;
+    assert!(!backup_path.exists(), "committed backup should be removed");
 }
