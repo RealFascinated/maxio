@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use diesel_async::RunQueryDsl;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
 use maxio::storage::compression::Compression;
@@ -1088,4 +1089,47 @@ async fn aborting_compression_at_its_second_read_removes_the_temp_file() {
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
     assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+/// A row stored as `dir//obj.txt` before such keys were refused shares its file with
+/// `dir/obj.txt`, whose writes the job cannot see, so the job must leave the file alone.
+#[tokio::test]
+async fn compression_job_skips_rows_with_a_non_canonical_key() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    storage
+        .put_object(
+            BUCKET,
+            "dir/obj.txt",
+            "application/octet-stream",
+            Box::pin(std::io::Cursor::new(payload(1))),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let port = fixture._postgres.get_host_port_ipv4(5432).await.unwrap();
+    let pool = maxio::db::create_pool(
+        &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut connection = pool.get().await.unwrap();
+    let renamed =
+        diesel::sql_query("UPDATE objects SET key = 'dir//obj.txt' WHERE key = 'dir/obj.txt'")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    assert_eq!(renamed, 1);
+
+    assert_eq!(
+        storage
+            .compress_object(BUCKET, "dir//obj.txt")
+            .await
+            .unwrap(),
+        CompressOutcome::Skipped
+    );
 }

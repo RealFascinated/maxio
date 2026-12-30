@@ -89,7 +89,7 @@ impl CompressionEstimate {
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
 
-use super::blob::{BlobStorage, TempPathGuard};
+use super::blob::{BlobStorage, TempPathGuard, is_canonical_key};
 use super::compression;
 use super::object_storage::ObjectStorage;
 use super::{ObjectMeta, StorageError, validate_bucket_name};
@@ -99,8 +99,11 @@ const ESTIMATE_BYTES_PER_OBJECT: u64 = 1024 * 1024;
 const ESTIMATE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const ESTIMATE_CONCURRENCY: usize = 8;
 
+/// Rows with a non-canonical key (`a//b`, from before such keys were refused) are left alone: they
+/// share their file with the canonical key, whose writes neither change this row nor take its lock.
 fn is_rewritable(meta: &ObjectMeta) -> bool {
     !meta.is_delete_marker
+        && is_canonical_key(&meta.key)
         && meta.compressed_size.is_none()
         && meta.size >= MIN_REWRITE_SIZE as u64
         && !meta.key.ends_with('/')
