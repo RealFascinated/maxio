@@ -850,6 +850,7 @@ async fn write_key(storage: Arc<dyn Storage>, bytes: Vec<u8>) -> Result<PutResul
             None,
             None,
             Default::default(),
+            Default::default(),
         )
         .await
 }
@@ -1216,6 +1217,7 @@ async fn compression_job_skips_rows_with_a_non_canonical_key() {
             Box::pin(std::io::Cursor::new(payload(1))),
             None,
             None,
+            Default::default(),
             Default::default(),
         )
         .await
