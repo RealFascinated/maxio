@@ -12,9 +12,10 @@ use crate::auth::signature_v4;
 use crate::server::AppState;
 
 use super::access::session_capabilities;
+use super::error::error_response;
 use super::session::{
-    ConsoleSession, TOKEN_MAX_AGE_SECS, cookies_require_https, extract_client_ip, extract_cookie,
-    generate_token, make_cookie, resolve_session_access_key, session_from_access_key,
+    ConsoleSession, TOKEN_MAX_AGE_SECS, cookies_require_https, extract_cookie, generate_token,
+    make_cookie, resolve_session, session_from_access_key,
 };
 
 pub(crate) async fn console_auth_middleware(
@@ -23,19 +24,12 @@ pub(crate) async fn console_auth_middleware(
     next: Next,
 ) -> Response {
     let session = match extract_cookie(request.headers()) {
-        Some(token) => match resolve_session_access_key(&token, &state).await {
-            Some(access_key_id) => session_from_access_key(&state, &access_key_id).await,
-            None => None,
-        },
+        Some(token) => resolve_session(&token, &state).await,
         None => None,
     };
 
     let Some(session) = session else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Not authenticated"})),
-        )
-            .into_response();
+        return error_response(StatusCode::UNAUTHORIZED, "Not authenticated");
     };
 
     request.extensions_mut().insert(session);
@@ -52,16 +46,19 @@ pub struct LoginRequest {
 pub async fn login(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> impl IntoResponse {
-    let ip = extract_client_ip(&headers, &addr);
+    // Public console: do not trust spoofable X-Forwarded-For unless/until a
+    // trusted-proxy allowlist is configured. Use the connected peer IP.
+    let ip = addr.ip().to_string();
 
     if let Some(retry_after) = state.login_rate_limiter.check_and_increment(&ip) {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
-            Json(serde_json::json!({"error": "Too many login attempts. Try again later."})),
+            error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many login attempts. Try again later.",
+            ),
         )
             .into_response();
     }
@@ -85,11 +82,7 @@ pub async fn login(
     {
         body.access_key.clone()
     } else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Invalid credentials"})),
-        )
-            .into_response();
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials");
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -100,22 +93,13 @@ pub async fn login(
     resp_headers.insert("Set-Cookie", cookie.parse().unwrap());
 
     let Some(session) = session_from_access_key(&state, &access_key_id).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Invalid credentials"})),
-        )
-            .into_response();
+        return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials");
     };
 
     (
         StatusCode::OK,
         resp_headers,
-        Json(serde_json::json!({
-            "ok": true,
-            "username": session.username,
-            "isRoot": session.is_root,
-            "capabilities": session_capabilities(&state, &session).await,
-        })),
+        Json(session_response_body(&state, &session).await),
     )
         .into_response()
 }
@@ -126,36 +110,29 @@ pub async fn auth_config(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+/// The session summary login and check return, so the console can render its shell from it.
+async fn session_response_body(state: &AppState, session: &ConsoleSession) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "username": session.username,
+        "isRoot": session.is_root,
+        "capabilities": session_capabilities(state, session).await,
+    })
+}
+
 pub async fn check(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let authenticated = match extract_cookie(&headers) {
-        Some(token) => resolve_session_access_key(&token, &state).await,
+    let session = match extract_cookie(&headers) {
+        Some(token) => resolve_session(&token, &state).await,
         None => None,
     };
 
-    let Some(access_key_id) = authenticated else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Not authenticated"})),
-        )
-            .into_response();
-    };
-
-    let Some(session) = session_from_access_key(&state, &access_key_id).await else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Not authenticated"})),
-        )
-            .into_response();
+    let Some(session) = session else {
+        return error_response(StatusCode::UNAUTHORIZED, "Not authenticated");
     };
 
     (
         StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "username": session.username,
-            "isRoot": session.is_root,
-            "capabilities": session_capabilities(&state, &session).await,
-        })),
+        Json(session_response_body(&state, &session).await),
     )
         .into_response()
 }
@@ -200,11 +177,7 @@ pub(crate) async fn console_csrf_middleware(
         if let Some(origin) = origin {
             if !same_origin_host(origin, host) && !dev_loopback_origin_allowed(&state, origin, host)
             {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({"error": "CSRF origin check failed"})),
-                )
-                    .into_response();
+                return error_response(StatusCode::FORBIDDEN, "CSRF origin check failed");
             }
         }
     }
@@ -259,11 +232,7 @@ pub(crate) async fn require_root_middleware(request: Request, next: Next) -> Res
         .map(|s| s.is_root)
         .unwrap_or(false);
     if !authorized {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Admin access required"})),
-        )
-            .into_response();
+        return error_response(StatusCode::FORBIDDEN, "Admin access required");
     }
     next.run(request).await
 }

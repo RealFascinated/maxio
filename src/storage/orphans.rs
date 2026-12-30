@@ -90,8 +90,7 @@ pub async fn delete_orphaned_meta(
         }
         match &entry.source {
             MetaBlobSource::Current => {
-                meta.delete_object_meta(&entry.bucket, &entry.key).await?;
-                meta.update_current_after_delete(&entry.bucket, &entry.key)
+                meta.remove_current_object_meta(&entry.bucket, &entry.key)
                     .await?;
                 removed += 1;
             }

@@ -815,6 +815,200 @@ async fn test_list_buckets_cold_cache_matches_per_bucket_loads() {
 }
 
 #[tokio::test]
+async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "lc-marker-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    storage
+        .put_bucket_lifecycle(
+            "lc-marker-bucket",
+            vec![maxio::storage::LifecycleRule {
+                id: "nc-expire".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![
+                    maxio::storage::LifecycleAction::NoncurrentVersionExpiration {
+                        noncurrent_days: 1,
+                    },
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+
+    let put_v1: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v1".to_vec()));
+    let r1 = storage
+        .put_object(
+            "lc-marker-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v1,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let vid1 = r1.version_id.unwrap();
+
+    let put_v2: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
+    storage
+        .put_object(
+            "lc-marker-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v2,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    storage
+        .delete_object("lc-marker-bucket", "obj.txt")
+        .await
+        .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    sql_query(
+        "UPDATE object_versions SET noncurrent_since = NOW() - INTERVAL '2 days' \
+         WHERE key = 'obj.txt' AND version_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(vid1.clone())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let deleted = storage.lifecycle_sweep().await.unwrap();
+    assert!(deleted >= 1);
+
+    assert!(
+        storage
+            .head_object_version("lc-marker-bucket", "obj.txt", &vid1)
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .head_object("lc-marker-bucket", "obj.txt")
+            .await
+            .is_err()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_batch_rollback_keeps_read_cache_consistent() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "rollback-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let mut current_versions = Vec::new();
+    for key in ["a", "b"] {
+        for body in ["first", "second"] {
+            let stream: maxio::storage::ByteStream =
+                Box::pin(std::io::Cursor::new(body.as_bytes().to_vec()));
+            let result = storage
+                .put_object("rollback-bucket", key, "text/plain", stream, None, None)
+                .await
+                .unwrap();
+            if body == "second" {
+                current_versions.push(result.version_id.unwrap());
+            }
+        }
+    }
+
+    // Warms the read cache with the current versions before the failing batch.
+    for key in ["a", "b"] {
+        let meta = storage.head_object("rollback-bucket", key).await.unwrap();
+        assert_eq!(
+            meta.version_id.as_deref(),
+            Some(current_versions[usize::from(key == "b")].as_str())
+        );
+    }
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    sql_query(
+        "CREATE FUNCTION fail_key_b() RETURNS trigger AS $$ \
+         BEGIN IF NEW.key = 'b' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$ \
+         LANGUAGE plpgsql",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sql_query(
+        "CREATE TRIGGER fail_key_b BEFORE INSERT OR UPDATE ON objects \
+         FOR EACH ROW EXECUTE FUNCTION fail_key_b()",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let targets = vec![
+        maxio::storage::BatchDeleteObject {
+            key: "a".to_string(),
+            version_id: Some(current_versions[0].clone()),
+        },
+        maxio::storage::BatchDeleteObject {
+            key: "b".to_string(),
+            version_id: Some(current_versions[1].clone()),
+        },
+    ];
+    let _ = storage
+        .delete_objects_batch("rollback-bucket", &targets)
+        .await;
+
+    for (key, expected) in [("a", &current_versions[0]), ("b", &current_versions[1])] {
+        let meta = storage.head_object("rollback-bucket", key).await.unwrap();
+        assert_eq!(meta.version_id.as_deref(), Some(expected.as_str()));
+    }
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
 async fn test_lifecycle_sweep_expires_valid_keys_past_invalid_key() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();

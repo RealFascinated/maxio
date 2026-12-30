@@ -5,13 +5,14 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::api::authz::BucketAuthContext;
+use crate::db::repos::BucketAuthSnapshot;
 use crate::server::AppState;
 
 use super::access::{
     console_bucket_check, console_check, console_listed_bucket_can,
     console_listed_bucket_can_manage_settings,
 };
+use super::error::error_response;
 use super::session::ConsoleSession;
 
 pub async fn list_buckets(
@@ -29,17 +30,13 @@ pub async fn list_buckets(
             {
                 Ok(buckets) => buckets,
                 Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "error": e.to_string() })),
-                    )
-                        .into_response();
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
                 }
             };
             let mut list = Vec::with_capacity(buckets.len());
             for b in buckets {
                 let public_read = crate::iam::policy::policy_has_public_read(b.policy.as_deref());
-                let auth = BucketAuthContext {
+                let auth = BucketAuthSnapshot {
                     policy: b.policy,
                     acl: b.acl,
                     owner_id: b.owner_id,
@@ -66,11 +63,7 @@ pub async fn list_buckets(
             }
             (StatusCode::OK, Json(serde_json::json!({ "buckets": list }))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -89,8 +82,6 @@ pub async fn create_bucket(
         &session,
         "s3:CreateBucket",
         &crate::iam::authz::bucket_arn(&body.name),
-        None,
-        None,
     )
     .await
     {
@@ -98,35 +89,18 @@ pub async fn create_bucket(
     }
 
     if crate::storage::validate_bucket_name(&body.name).is_err() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Invalid bucket name"})),
-        )
-            .into_response();
+        return error_response(StatusCode::BAD_REQUEST, "Invalid bucket name");
     }
-    let (owner_id, owner_display_name) = if session.is_root {
-        (
-            crate::iam::ROOT_CANONICAL_ID.to_string(),
-            crate::iam::ROOT_DISPLAY_NAME.to_string(),
-        )
-    } else {
-        (session.user_id.clone(), session.username.clone())
-    };
-    let meta =
-        crate::storage::BucketMeta::new_for_owner(body.name.clone(), owner_id, owner_display_name);
+    let meta = crate::storage::BucketMeta::new_for_owner(
+        body.name.clone(),
+        session.user_id.clone(),
+        session.username.clone(),
+    );
 
     match state.storage.create_bucket(&meta).await {
         Ok(true) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Ok(false) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Bucket already exists"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(false) => error_response(StatusCode::CONFLICT, "Bucket already exists"),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -141,20 +115,11 @@ pub async fn delete_bucket_api(
 
     match state.storage.delete_bucket(&bucket).await {
         Ok(true) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Bucket not found"})),
-        )
-            .into_response(),
-        Err(crate::storage::StorageError::BucketNotEmpty) => (
+        Ok(false) => error_response(StatusCode::NOT_FOUND, "Bucket not found"),
+        Err(crate::storage::StorageError::BucketNotEmpty) => error_response(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Bucket is not empty: delete its objects and old versions first"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+            "Bucket is not empty: delete its objects and old versions first",
+        ),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
