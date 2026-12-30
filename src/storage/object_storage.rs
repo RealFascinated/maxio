@@ -1696,6 +1696,7 @@ impl Storage for ObjectStorage {
         destination_key: &str,
         content_type: Option<&str>,
         requested_checksum: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<Option<PutResult>, StorageError> {
         let t = std::time::Instant::now();
         let result = self
@@ -1707,6 +1708,7 @@ impl Storage for ObjectStorage {
                 destination_key,
                 content_type,
                 requested_checksum,
+                side_rows,
             )
             .await;
         if let Ok(Some(put)) = &result {
@@ -1837,6 +1839,24 @@ impl Storage for ObjectStorage {
     ) -> Result<HashMap<String, String>, StorageError> {
         validate_key(key)?;
         self.meta.get_object_tags(bucket, key).await
+    }
+
+    async fn get_object_version_tagging(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<HashMap<String, String>, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        let meta = self
+            .meta
+            .get_object_version_meta(bucket, key, version_id)
+            .await?;
+        if meta.is_delete_marker {
+            return Err(StorageError::NotFound(key.to_string()));
+        }
+        Ok(meta.tags.unwrap_or_default())
     }
 
     async fn put_object_tagging(

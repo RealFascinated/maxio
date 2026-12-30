@@ -21,6 +21,7 @@ use crate::xml::{
 
 use super::get::{head_requested_object, open_requested_range};
 use super::object_error;
+use super::tagging::parse_amz_tagging_header;
 
 use crate::storage::checksum::{DeclaredDigests, extract_upload_checksum};
 
@@ -215,6 +216,8 @@ pub(super) async fn copy_object(
     check_object_access(&state, &principal, src_bucket, src_key, "s3:GetObject").await?;
     check_object_access(&state, &principal, &bucket, &key, "s3:PutObject").await?;
 
+    let side_rows = copy_side_rows(&state, &headers, &source).await?;
+
     // The stored file is copied when the directive and checksum header are ones we understand.
     // Anything else takes the normal path below, which keeps its error order.
     let requested_checksum = match headers.get("x-amz-checksum-algorithm") {
@@ -245,6 +248,7 @@ pub(super) async fn copy_object(
                 &key,
                 replacement.as_deref(),
                 requested,
+                side_rows.clone(),
             )
             .await
             .map_err(|error| copy_write_error(&bucket, error))?;
@@ -294,12 +298,51 @@ pub(super) async fn copy_object(
             checksum,
             None,
             DeclaredDigests::default(),
-            ObjectSideRows::default(),
+            side_rows,
         )
         .await
         .map_err(|error| copy_write_error(&bucket, error))?;
 
     copy_response(result, &source)
+}
+
+/// The tags a copy stores with the destination, per `x-amz-tagging-directive`: `COPY` (the
+/// default) keeps the source version's tags, `REPLACE` takes them from `x-amz-tagging`. The
+/// source's ACL is never copied.
+async fn copy_side_rows(
+    state: &AppState,
+    headers: &HeaderMap,
+    source: &CopySource,
+) -> Result<ObjectSideRows, S3Error> {
+    let tags = match headers
+        .get("x-amz-tagging-directive")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("COPY")
+    {
+        "COPY" => {
+            let source_tags = match source.version_id.as_deref() {
+                Some(version_id) => {
+                    state
+                        .storage
+                        .get_object_version_tagging(&source.bucket, &source.key, version_id)
+                        .await
+                }
+                None => {
+                    state
+                        .storage
+                        .get_object_tagging(&source.bucket, &source.key)
+                        .await
+                }
+            }
+            .map_err(|error| object_error(error, &source.key, source.version_id.as_deref()))?;
+            Some(source_tags)
+        }
+        "REPLACE" => parse_amz_tagging_header(headers)?,
+        _ => {
+            return Err(S3Error::invalid_argument("invalid x-amz-tagging-directive"));
+        }
+    };
+    Ok(ObjectSideRows { tags, acl: None })
 }
 
 /// The content type a REPLACE copy stores: the request's `content-type`, else the S3 default.
