@@ -16,7 +16,8 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
 use crate::storage::checksum::{
-    decode_request_body, extract_upload_checksum, stored_checksum_matches_trailer,
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_malformed_body,
+    is_truncated_body,
 };
 
 pub async fn put_object(
@@ -29,8 +30,7 @@ pub async fn put_object(
     let headers = req.headers().clone();
     let body = req.into_body();
     if params.contains_key("acl") {
-        return acl::handle_object_put_acl(state, bucket, key, params, headers, body, principal)
-            .await;
+        return acl::handle_object_put_acl(state, bucket, key, headers, body, principal).await;
     }
     if params.contains_key("uploadId") && headers.contains_key("x-amz-copy-source") {
         return upload_part_copy(
@@ -82,12 +82,9 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream");
 
-    let decoded = decode_request_body(&headers, body).await?;
+    let decoded = decode_request_body(&headers, body);
 
-    let content_md5 = headers
-        .get("content-md5")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let declared = DeclaredDigests::from_request(&headers, &decoded);
 
     let checksum = extract_upload_checksum(&headers);
     let inline_tags = parse_amz_tagging_header(&headers)?;
@@ -97,7 +94,6 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok());
 
-    let trailer_handle = decoded.trailer_lines_handle();
     let result = state
         .storage
         .put_object(
@@ -107,36 +103,20 @@ pub async fn put_object(
             decoded.reader,
             checksum,
             content_length,
+            declared,
         )
         .await
         .map_err(|e| match e {
             StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
             StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
             StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
+            StorageError::DigestMismatch(_) => S3Error::bad_digest(),
+            StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
+            StorageError::Io(error) if is_malformed_body(&error) => {
+                S3Error::invalid_request("The aws-chunked request body is malformed.")
+            }
             _ => S3Error::internal(e),
         })?;
-
-    if let Some(handle) = trailer_handle {
-        let mismatch = {
-            let lines = handle.lock().unwrap();
-            !stored_checksum_matches_trailer(&lines, result.checksum_value.as_deref())
-        };
-        if mismatch {
-            let _ = state.storage.delete_object(&bucket, &key).await;
-            return Err(S3Error::bad_checksum("x-amz-checksum"));
-        }
-    }
-
-    if let Some(ref expected_md5) = content_md5 {
-        use base64::Engine;
-        let etag_hex = result.etag.trim_matches('"');
-        let md5_bytes = hex::decode(etag_hex).map_err(S3Error::internal)?;
-        let computed_md5 = base64::engine::general_purpose::STANDARD.encode(md5_bytes);
-        if computed_md5 != *expected_md5 {
-            let _ = state.storage.delete_object(&bucket, &key).await;
-            return Err(S3Error::bad_digest());
-        }
-    }
 
     if let Some(tags) = inline_tags {
         put_object_tags(&state, &bucket, &key, tags).await?;
@@ -147,24 +127,13 @@ pub async fn put_object(
             .keys()
             .any(|k| k.as_str().starts_with("x-amz-grant-"));
     if has_acl_header {
-        let (owner_id, owner_display_name) = if principal.is_root {
-            (
-                crate::iam::ROOT_CANONICAL_ID.to_string(),
-                crate::iam::ROOT_DISPLAY_NAME.to_string(),
-            )
-        } else {
-            (
-                principal.canonical_id.clone(),
-                principal.display_name.clone(),
-            )
-        };
         acl::apply_put_object_acl(
             &state,
             &bucket,
             &key,
             &headers,
-            &owner_id,
-            &owner_display_name,
+            &principal.canonical_id,
+            &principal.display_name,
         )
         .await?;
     }

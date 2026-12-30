@@ -447,13 +447,57 @@ impl DiskCacheState {
         );
     }
 
+    pub fn is_dirty_sync(&self, bucket: &str, key: &str) -> bool {
+        let key = (bucket.to_string(), key.to_string());
+        self.shards[shard_index(&key)]
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.dirty)
+    }
+
     pub fn record_hit_sync(&self, bucket: &str, key: &str, size: u64) {
         let key = (bucket.to_string(), key.to_string());
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
         let is_new = !shard.entries.contains_key(&key);
+        // A dirty entry's size is counted in dirty_bytes, so a resize moves that total too.
+        let dirty_bytes_delta = match shard.entries.get(&key) {
+            Some(entry) if entry.dirty => size as i64 - entry.size as i64,
+            _ => 0,
+        };
         let size_delta = shard.record_hit(key, size);
         drop(shard);
-        self.apply_shard_deltas(size_delta, if is_new { 1 } else { 0 }, 0, 0);
+        self.apply_shard_deltas(size_delta, if is_new { 1 } else { 0 }, 0, dirty_bytes_delta);
+    }
+
+    /// Marks an existing entry dirty at its recorded size. Returns `false` when the entry is gone.
+    pub fn mark_existing_dirty_sync(&self, bucket: &str, key: &str) -> bool {
+        let key = (bucket.to_string(), key.to_string());
+        let mut shard = self.shards[shard_index(&key)].lock().unwrap();
+        let Some((size, was_dirty)) = shard.entries.get(&key).map(|e| (e.size, e.dirty)) else {
+            return false;
+        };
+        let (size_delta, dirty_delta) = shard.mark_dirty(key, size);
+        drop(shard);
+        let dirty_bytes_delta = if was_dirty { 0 } else { size as i64 };
+        self.apply_shard_deltas(size_delta, 0, dirty_delta, dirty_bytes_delta);
+        true
+    }
+
+    /// Removes an entry unless it is dirty. The check and the removal share one shard lock, so a
+    /// concurrent dirty mark cannot be lost. Returns whether the entry was removed.
+    fn remove_clean_sync(&self, key: &ObjectKey) -> bool {
+        let mut shard = self.shards[shard_index(key)].lock().unwrap();
+        if shard.entries.get(key).is_none_or(|entry| entry.dirty) {
+            return false;
+        }
+        let removed = shard.remove(key);
+        drop(shard);
+        if let Some((size, _)) = removed {
+            self.apply_shard_deltas(-(size as i64), -1, 0, 0);
+        }
+        removed.is_some()
     }
 
     pub fn remove_sync(&self, bucket: &str, key: &str) -> Option<u64> {
@@ -610,7 +654,8 @@ impl DiskCacheState {
             if on_disk.contains_key(key) {
                 continue;
             }
-            if self.remove_sync(&key.0, &key.1).is_some() {
+            // A dirty entry holds the only copy of its bytes, so a missing cache file keeps it.
+            if self.remove_clean_sync(key) {
                 removed += 1;
             }
         }
@@ -629,7 +674,7 @@ impl DiskCacheState {
         (removed, added)
     }
 
-    fn contains_key(&self, key: &ObjectKey) -> bool {
+    pub fn contains_key(&self, key: &ObjectKey) -> bool {
         self.shards[shard_index(key)]
             .lock()
             .unwrap()
@@ -667,11 +712,6 @@ impl DiskCacheState {
 }
 
 enum StateOp {
-    MarkDirty {
-        bucket: String,
-        key: String,
-        size: u64,
-    },
     RecordHit {
         bucket: String,
         key: String,
@@ -695,14 +735,6 @@ impl CacheStateHandle {
         let handle = Self { op_tx };
         tokio::spawn(run_state_worker(state, op_rx));
         handle
-    }
-
-    pub fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
-        let _ = self.op_tx.send(StateOp::MarkDirty {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size,
-        });
     }
 
     pub fn record_hit(&self, bucket: &str, key: &str, size: u64) {
@@ -744,13 +776,19 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                         let _ = done.send(());
                     }
                     Some(op) => {
-                        let key = match &op {
-                            StateOp::MarkDirty { bucket, key, .. } => (bucket.clone(), key.clone()),
-                            StateOp::RecordHit { bucket, key, .. } => (bucket.clone(), key.clone()),
-                            StateOp::Remove { bucket, key } => (bucket.clone(), key.clone()),
+                        let (key, is_hit) = match &op {
+                            StateOp::RecordHit { bucket, key, .. } => {
+                                ((bucket.clone(), key.clone()), true)
+                            }
+                            StateOp::Remove { bucket, key } => ((bucket.clone(), key.clone()), false),
                             StateOp::Drain(_) => unreachable!(),
                         };
-                        pending.insert(key, op);
+                        // A hit queued after a remove must not revive the entry; the remove wins.
+                        if is_hit {
+                            pending.entry(key).or_insert(op);
+                        } else {
+                            pending.insert(key, op);
+                        }
                         if pending.len() >= BATCH_MAX_OPS {
                             apply_pending(&state, &mut pending);
                         }
@@ -773,7 +811,6 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
 fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateOp>) {
     for (_, op) in pending.drain() {
         match op {
-            StateOp::MarkDirty { bucket, key, size } => state.mark_dirty_sync(&bucket, &key, size),
             StateOp::RecordHit { bucket, key, size } => state.record_hit_sync(&bucket, &key, size),
             StateOp::Remove { bucket, key } => {
                 let _ = state.remove_sync(&bucket, &key);
@@ -842,6 +879,33 @@ mod tests {
             .collect();
         let expected: Vec<String> = keys[250..].iter().chain(&keys[..250]).cloned().collect();
         assert_eq!(evicted, expected);
+    }
+
+    #[tokio::test]
+    async fn state_worker_keeps_pending_remove_over_later_hit() {
+        let state = Arc::new(DiskCacheState::new());
+        state.mark_dirty_sync("bucket-a", "k", 10);
+        let (op_tx, op_rx) = mpsc::unbounded_channel();
+        op_tx
+            .send(StateOp::Remove {
+                bucket: "bucket-a".to_string(),
+                key: "k".to_string(),
+            })
+            .unwrap();
+        op_tx
+            .send(StateOp::RecordHit {
+                bucket: "bucket-a".to_string(),
+                key: "k".to_string(),
+                size: 10,
+            })
+            .unwrap();
+        let (drained_tx, drained_rx) = oneshot::channel();
+        op_tx.send(StateOp::Drain(drained_tx)).unwrap();
+
+        tokio::spawn(run_state_worker(Arc::clone(&state), op_rx));
+        drained_rx.await.unwrap();
+
+        assert_eq!(state.entry_count(), 0);
     }
 
     #[test]

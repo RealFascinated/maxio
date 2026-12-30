@@ -1,4 +1,9 @@
-use axum::{body::Body, extract::Request, middleware::Next, response::Response};
+use axum::{
+    body::Body,
+    extract::Request,
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 
 use crate::{server::AppState, storage::CorsRule};
@@ -60,35 +65,41 @@ pub fn find_matching_rule<'a>(
     })
 }
 
+/// Sets `name` to `value`, skipping it when the value is not a valid header value.
+fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(header_value) = HeaderValue::from_str(value) {
+        headers.insert(name, header_value);
+    }
+}
+
 /// Append CORS headers to a response header map based on a matched rule.
 fn apply_cors_headers(headers: &mut HeaderMap, rule: &CorsRule, origin: &str) {
-    if let Ok(val) = HeaderValue::from_str(origin) {
-        headers.insert("access-control-allow-origin", val);
-    }
+    insert_header(headers, "access-control-allow-origin", origin);
     headers.insert("vary", HeaderValue::from_static("Origin"));
 
     if !rule.allowed_methods.is_empty() {
-        let methods = rule.allowed_methods.join(", ");
-        if let Ok(val) = HeaderValue::from_str(&methods) {
-            headers.insert("access-control-allow-methods", val);
-        }
+        insert_header(
+            headers,
+            "access-control-allow-methods",
+            &rule.allowed_methods.join(", "),
+        );
     }
     if !rule.allowed_headers.is_empty() {
-        let hdrs = rule.allowed_headers.join(", ");
-        if let Ok(val) = HeaderValue::from_str(&hdrs) {
-            headers.insert("access-control-allow-headers", val);
-        }
+        insert_header(
+            headers,
+            "access-control-allow-headers",
+            &rule.allowed_headers.join(", "),
+        );
     }
     if !rule.expose_headers.is_empty() {
-        let hdrs = rule.expose_headers.join(", ");
-        if let Ok(val) = HeaderValue::from_str(&hdrs) {
-            headers.insert("access-control-expose-headers", val);
-        }
+        insert_header(
+            headers,
+            "access-control-expose-headers",
+            &rule.expose_headers.join(", "),
+        );
     }
     if let Some(max_age) = rule.max_age_seconds {
-        if let Ok(val) = HeaderValue::from_str(&max_age.to_string()) {
-            headers.insert("access-control-max-age", val);
-        }
+        insert_header(headers, "access-control-max-age", &max_age.to_string());
     }
 }
 
@@ -119,10 +130,7 @@ pub async fn cors_middleware(
         _ => {
             // No CORS config or storage error — deny preflight, pass through for normal requests.
             if request.method() == Method::OPTIONS {
-                return Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(Body::empty())
-                    .unwrap();
+                return StatusCode::FORBIDDEN.into_response();
             }
             return next.run(request).await;
         }
@@ -160,20 +168,16 @@ pub async fn cors_middleware(
             }
         }
 
-        return Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(Body::empty())
-            .unwrap();
+        return StatusCode::FORBIDDEN.into_response();
     }
 
     // Normal request: find matching rule for actual method.
-    let method_str = request.method().as_str().to_string();
-    let rule_match = find_matching_rule(&rules, &origin, &method_str).cloned();
+    let rule_match = find_matching_rule(&rules, &origin, request.method().as_str());
 
     let mut response = next.run(request).await;
 
     if let Some(rule) = rule_match {
-        apply_cors_headers(response.headers_mut(), &rule, &origin);
+        apply_cors_headers(response.headers_mut(), rule, &origin);
     }
 
     response

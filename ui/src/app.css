@@ -62,10 +62,7 @@
 
   --shadow-pop: 0 8px 24px -6px rgb(15 20 30 / 0.18), 0 0 0 1px var(--border);
 
-  /* Control heights */
-  --control-xs: 1.5rem;
-  --control-md: 1.75rem;
-  --control-lg: 2rem;
+  /* Table row height */
   --row-h: 2rem;
 }
 
@@ -130,7 +127,6 @@
 
   --color-border: var(--border);
   --color-border-strong: var(--border-strong);
-  --color-ring: var(--accent);
 
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
@@ -146,45 +142,14 @@
   --color-danger-soft: var(--danger-soft);
   --color-info-soft: var(--info-soft);
 
-  --color-chart-1: var(--chart-1);
-  --color-chart-2: var(--chart-2);
-  --color-chart-3: var(--chart-3);
-  --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-  --color-chart-6: var(--chart-6);
-  --color-chart-7: var(--chart-7);
-  --color-chart-8: var(--chart-8);
-
-  /* shadcn-style aliases still used by pages */
+  /* shadcn-style aliases documented in ui/DESIGN_SYSTEM.md */
   --color-card: var(--panel);
   --color-card-foreground: var(--fg);
   --color-popover: var(--raised);
-  --color-popover-foreground: var(--fg);
-  --color-primary: var(--accent);
-  --color-primary-foreground: var(--accent-fg);
-  --color-primary-hover: var(--accent-hover);
-  --color-secondary: var(--raised);
-  --color-secondary-foreground: var(--fg);
   --color-muted: var(--hover);
   --color-destructive: var(--danger);
-  --color-destructive-foreground: #ffffff;
   --color-error: var(--danger);
   --color-input: var(--inset);
-  --color-input-border: var(--border-strong);
-
-  /* Legacy Coolify names kept so un-migrated pages stay readable.
-     Remove once no page references coollabs-*, coolgray-* or base. */
-  --color-base: var(--bg);
-  --color-coollabs: var(--accent);
-  --color-coollabs-50: var(--accent-soft);
-  --color-coollabs-100: var(--accent-hover);
-  --color-coollabs-200: var(--accent);
-  --color-coollabs-300: var(--accent);
-  --color-coolgray-100: var(--panel);
-  --color-coolgray-200: var(--raised);
-  --color-coolgray-300: var(--border);
-  --color-coolgray-400: var(--border-strong);
-  --color-coolgray-500: var(--border-strong);
 
   /* Two radii only. Controls: buttons, inputs, tags, tabs, menu items, kbd.
      Surfaces: cards, tables, panels, dialogs, popovers, menus, toasts.
@@ -227,8 +192,6 @@
 @layer base {
   html {
     -webkit-text-size-adjust: 100%;
-    scrollbar-width: thin;
-    scrollbar-color: var(--border-strong) transparent;
   }
 
   body {
@@ -336,7 +299,6 @@ body.preview-open {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--subtle);
   background-clip: padding-box;
-  border: 2px solid transparent;
 }
 * {
   scrollbar-width: thin;

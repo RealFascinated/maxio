@@ -24,9 +24,6 @@ export interface OperationSnapshot {
   p99Seconds: number | null
 }
 
-export type StorageOpSnapshot = OperationSnapshot
-export type MetadataOpSnapshot = OperationSnapshot
-
 export interface ProcessSnapshot {
   residentMemoryBytes: number
   virtualMemoryBytes: number
@@ -105,8 +102,8 @@ export interface MetricsSnapshot {
   http: HttpTotalsSnapshot
   buckets: BucketUsageSnapshot[]
   caches: CacheSnapshot[]
-  storageOps: StorageOpSnapshot[]
-  metadataOps: MetadataOpSnapshot[]
+  storageOps: OperationSnapshot[]
+  metadataOps: OperationSnapshot[]
   process: ProcessSnapshot | null
 }
 

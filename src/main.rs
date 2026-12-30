@@ -1,49 +1,23 @@
-#![allow(
-    clippy::collapsible_if,
-    clippy::redundant_closure,
-    clippy::redundant_pattern_matching,
-    clippy::needless_borrows_for_generic_args,
-    clippy::io_other_error,
-    clippy::if_same_then_else,
-    clippy::manual_pattern_char_comparison,
-    clippy::derivable_impls,
-    clippy::items_after_test_module,
-    clippy::overly_complex_bool_expr,
-    clippy::too_many_arguments,
-    clippy::new_without_default,
-    clippy::needless_bool,
-    clippy::collapsible_else_if
-)]
-
-mod api;
-mod app;
-mod auth;
-mod cache;
 mod cli;
-mod config;
-mod db;
-mod embedded;
-mod error;
 #[cfg(unix)]
 mod fd_limit;
-mod iam;
-mod jobs;
-mod metrics;
-mod perf;
-mod server;
-mod stats;
-mod storage;
-mod xml;
+
+use maxio::{app, config, db, iam, server, storage};
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
+/// Total time from a shutdown signal to exit. Kept under docker's default 10 s stop grace period.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(9);
 /// How long in-flight requests may keep running after a shutdown signal before their
-/// connections are closed. Kept under docker's default 10 s stop grace period.
+/// connections are closed. Leaves `MIN_PUBLISH_WAIT` of `SHUTDOWN_DEADLINE` for publish tasks.
 const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(8);
+/// The least time shutdown gives running publish tasks before flushing the cache anyway.
+const MIN_PUBLISH_WAIT: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -62,17 +36,19 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     fd_limit::raise_open_file_limit();
 
-    if config.access_key == "maxioadmin"
-        && config.secret_key == "maxioadmin"
-        && !config.allow_insecure_dev
-    {
-        anyhow::bail!(
+    if config.access_key == "maxioadmin" && config.secret_key == "maxioadmin" {
+        anyhow::ensure!(
+            config.allow_insecure_dev,
             "refusing to start with default credentials in production; set MAXIO_ACCESS_KEY/MAXIO_SECRET_KEY or use --allow-insecure-dev for local development"
+        );
+        tracing::warn!(
+            "WARNING: Using default credentials because insecure development mode is enabled."
         );
     }
 
     let state = app::build_app_state(config.clone()).await?;
     let cache_for_shutdown = state.cache.clone();
+    let storage_for_shutdown = Arc::clone(&state.storage);
 
     if let Err(e) = state.jobs.resume().await {
         tracing::warn!("resuming jobs failed: {e}");
@@ -100,6 +76,9 @@ async fn main() -> anyhow::Result<()> {
     };
     tracing::info!("Web UI:     http://{}:{}/ui/", display_host, config.port);
 
+    // The request drain and the publish wait both count down from this instant.
+    let shutdown_started = Arc::new(OnceLock::<Instant>::new());
+    let signal_started = Arc::clone(&shutdown_started);
     let (drain_started_sender, drain_started_receiver) = tokio::sync::oneshot::channel::<()>();
     let serve = axum::serve(
         listener,
@@ -107,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        let _ = signal_started.set(Instant::now());
         let _ = drain_started_sender.send(());
     });
 
@@ -126,6 +106,16 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     };
+
+    // Publish tasks outlive their requests, so wait for them before the cache is flushed. They get
+    // whatever the drain left of the shared deadline, but never less than MIN_PUBLISH_WAIT.
+    let shutdown_elapsed = shutdown_started
+        .get()
+        .map_or(Duration::ZERO, Instant::elapsed);
+    let publish_wait = SHUTDOWN_DEADLINE
+        .saturating_sub(shutdown_elapsed)
+        .max(MIN_PUBLISH_WAIT);
+    storage_for_shutdown.drain_publish_tasks(publish_wait).await;
 
     // Flush only after the drain so writes that landed during it are persisted.
     if let Some(cache) = cache_for_shutdown {

@@ -15,16 +15,11 @@
 				destructive:
 					"bg-danger text-white hover:bg-danger/85",
 				link: "h-auto px-0 text-accent underline-offset-4 hover:underline",
-				/** @deprecated alias of default, kept until pages are migrated */
-				highlighted: "bg-accent text-accent-foreground hover:bg-accent-hover",
-				/** @deprecated alias of default, kept until pages are migrated */
-				brand: "bg-accent text-accent-foreground hover:bg-accent-hover",
 			},
 			size: {
 				xs: "h-6 px-2 text-xs",
 				sm: "h-6 px-2 text-xs",
 				md: "h-7 px-2.5",
-				default: "h-7 px-2.5",
 				lg: "h-8 px-3",
 				icon: "size-7",
 				"icon-xs": "size-6",

@@ -239,32 +239,24 @@ pub fn rollup(ticks: &[Tick]) -> Option<Sample> {
         &group,
     );
 
-    let (mut read, mut write, mut http) = (
-        HistogramCounts::default(),
-        HistogramCounts::default(),
-        HistogramCounts::default(),
-    );
+    let merged = window_percentiles(ticks);
     let mut cache_totals: HashMap<&'static str, (u64, u64)> = HashMap::new();
     for tick in ticks {
-        read.merge(&tick.read_latency);
-        write.merge(&tick.write_latency);
-        http.merge(&tick.http_latency);
         for (id, hits, misses) in &tick.cache_deltas {
             let entry = cache_totals.entry(id).or_default();
             entry.0 += hits;
             entry.1 += misses;
         }
     }
-    let (read, write, http) = (read.percentiles(), write.percentiles(), http.percentiles());
-    point.read_lat_p50 = read.map(|p| p.p50);
-    point.read_lat_p95 = read.map(|p| p.p95);
-    point.read_lat_p99 = read.map(|p| p.p99);
-    point.write_lat_p50 = write.map(|p| p.p50);
-    point.write_lat_p95 = write.map(|p| p.p95);
-    point.write_lat_p99 = write.map(|p| p.p99);
-    point.http_lat_p50 = http.map(|p| p.p50);
-    point.http_lat_p95 = http.map(|p| p.p95);
-    point.http_lat_p99 = http.map(|p| p.p99);
+    point.read_lat_p50 = merged.read.map(|p| p.p50);
+    point.read_lat_p95 = merged.read.map(|p| p.p95);
+    point.read_lat_p99 = merged.read.map(|p| p.p99);
+    point.write_lat_p50 = merged.write.map(|p| p.p50);
+    point.write_lat_p95 = merged.write.map(|p| p.p95);
+    point.write_lat_p99 = merged.write.map(|p| p.p99);
+    point.http_lat_p50 = merged.http.map(|p| p.p50);
+    point.http_lat_p95 = merged.http.map(|p| p.p95);
+    point.http_lat_p99 = merged.http.map(|p| p.p99);
     point.cache_hit_rates = cache_totals
         .into_iter()
         .filter(|(_, (hits, misses))| hits + misses > 0)
@@ -276,22 +268,15 @@ pub fn rollup(ticks: &[Tick]) -> Option<Sample> {
 /// Group time-ordered samples into `step_ms` buckets and aggregate each; points are stamped
 /// with the bucket start.
 pub fn downsample(samples: &[Sample], step_ms: i64) -> Vec<Sample> {
-    let mut out = Vec::new();
-    let mut group: Vec<&Sample> = Vec::new();
-    let mut group_start = 0;
-    for sample in samples {
-        let start = sample.ts_ms.div_euclid(step_ms) * step_ms;
-        if !group.is_empty() && start != group_start {
-            out.push(aggregate(group_start, &group));
-            group.clear();
-        }
-        group_start = start;
-        group.push(sample);
-    }
-    if !group.is_empty() {
-        out.push(aggregate(group_start, &group));
-    }
-    out
+    samples
+        .chunk_by(|previous, next| {
+            previous.ts_ms.div_euclid(step_ms) == next.ts_ms.div_euclid(step_ms)
+        })
+        .map(|run| {
+            let group: Vec<&Sample> = run.iter().collect();
+            aggregate(run[0].ts_ms.div_euclid(step_ms) * step_ms, &group)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

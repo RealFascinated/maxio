@@ -10,9 +10,4 @@ export {
 	Trigger,
 	Content,
 	Provider,
-	//
-	Root as Tooltip,
-	Trigger as TooltipTrigger,
-	Content as TooltipContent,
-	Provider as TooltipProvider,
 };

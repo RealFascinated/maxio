@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import type { OrphanMetaEntry } from '$lib/api/maintenance'
@@ -9,6 +9,7 @@
   import { PageHeader } from '$lib/components/ui/page-header'
   import { Badge } from '$lib/components/ui/badge'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import RefreshCw from 'lucide-svelte/icons/refresh-cw'
   import { toast, toastApiError } from '$lib/toast'
   import { maintenanceKeys, jobKeys } from '$lib/api/keys'
@@ -109,19 +110,7 @@
       </Callout>
     {:else if hasScanned && scanQuery.data && scanQuery.data.count > 0}
       <Table.Root>
-        <Table.Header>
-          {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-            <Table.Row class="hover:bg-transparent">
-              {#each headerGroup.headers as header (header.id)}
-                <Table.Head>
-                  {#if !header.isPlaceholder}
-                    <FlexRender header={header} />
-                  {/if}
-                </Table.Head>
-              {/each}
-            </Table.Row>
-          {/each}
-        </Table.Header>
+        <DataTableHeader {table} rowClass="hover:bg-transparent" />
         <Table.Body>
           {#each table.getRowModel().rows as row (row.id)}
             <Table.Row>

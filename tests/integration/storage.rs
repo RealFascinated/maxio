@@ -4,8 +4,11 @@ use crate::common::*;
 use diesel::sql_query;
 use diesel_async::RunQueryDsl;
 use maxio::storage::blob::BlobStorage;
-use maxio::storage::{MetadataStore, PgMetadataStore};
+use maxio::storage::compression_job::{CompressionPhase, CompressionState};
+use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
 use tempfile::TempDir;
+
+use crate::faulty_metadata::{FaultPlan, FaultyMetadataStore, WriteFault};
 
 #[tokio::test]
 async fn test_list_objects_page_db_pagination() {
@@ -40,6 +43,7 @@ async fn test_list_objects_page_db_pagination() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -115,6 +119,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -129,6 +134,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -143,6 +149,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(tokio::io::empty()),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -222,6 +229,7 @@ async fn test_put_rollback_when_publish_fails() {
             Box::pin(std::io::Cursor::new(b"data")),
             None,
             None,
+            Default::default(),
         )
         .await;
     assert!(matches!(put_err, Err(maxio::storage::StorageError::Io(_))));
@@ -282,6 +290,187 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
     let _postgres = postgres;
 }
 
+async fn create_multipart_bucket(storage: &Arc<dyn Storage>, name: &str) {
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: name.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Creates an upload with one part on disk and returns its id.
+async fn create_upload_with_part(storage: &Arc<dyn Storage>, bucket: &str) -> String {
+    let upload = storage
+        .create_multipart_upload(bucket, "file.txt", "text/plain", None)
+        .await
+        .unwrap();
+    storage
+        .upload_part(
+            bucket,
+            &upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"part bytes".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    upload.upload_id
+}
+
+#[tokio::test]
+async fn test_housekeeping_removes_stale_upload_rows_and_part_files() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    let upload_dir = tmp
+        .path()
+        .join("buckets/mp-bucket/.uploads")
+        .join(&upload_id);
+    assert!(upload_dir.exists());
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::milliseconds(10))
+        .await;
+
+    assert_eq!(removed, 1);
+    assert!(
+        storage
+            .list_multipart_uploads("mp-bucket", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!upload_dir.exists());
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_fresh_upload_and_completes_it() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let stale_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    let fresh_upload = storage
+        .create_multipart_upload("mp-bucket", "fresh.txt", "text/plain", None)
+        .await
+        .unwrap();
+    let fresh_part = storage
+        .upload_part(
+            "mp-bucket",
+            &fresh_upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"fresh bytes".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::seconds(3))
+        .await;
+
+    assert_eq!(removed, 1);
+    let remaining = storage
+        .list_multipart_uploads("mp-bucket", None)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].upload_id, fresh_upload.upload_id);
+    assert!(
+        !tmp.path()
+            .join("buckets/mp-bucket/.uploads")
+            .join(&stale_upload_id)
+            .exists()
+    );
+    assert!(
+        tmp.path()
+            .join("buckets/mp-bucket/.uploads")
+            .join(&fresh_upload.upload_id)
+            .exists()
+    );
+    storage
+        .complete_multipart_upload(
+            "mp-bucket",
+            "fresh.txt",
+            &fresh_upload.upload_id,
+            &[(1, fresh_part.etag)],
+        )
+        .await
+        .unwrap();
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_housekeeping_continues_past_failed_upload_abort() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let real: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let plan = Arc::new(FaultPlan::default());
+    let meta: Arc<dyn MetadataStore> = Arc::new(FaultyMetadataStore {
+        inner: Arc::clone(&real),
+        plan: Arc::clone(&plan),
+        writer: real,
+    });
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(
+        BlobStorage::new(data_dir).await.unwrap(),
+        meta,
+    ));
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let failing_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let other_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // The oldest stale upload is aborted first, so it takes the failure.
+    plan.fail_next_abort(WriteFault::FailBeforeWrite);
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::milliseconds(50))
+        .await;
+
+    assert_eq!(removed, 1);
+    let remaining = storage
+        .list_multipart_uploads("mp-bucket", None)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].upload_id, failing_upload_id);
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+    assert!(uploads_dir.join(&failing_upload_id).exists());
+    assert!(!uploads_dir.join(&other_upload_id).exists());
+    let _postgres = postgres;
+}
+
 #[tokio::test]
 async fn test_orphan_meta_scan_and_delete() {
     let tmp = TempDir::new().unwrap();
@@ -315,6 +504,7 @@ async fn test_orphan_meta_scan_and_delete() {
             body,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -361,6 +551,144 @@ async fn test_orphan_meta_scan_and_delete() {
 }
 
 #[tokio::test]
+async fn orphan_scan_fails_when_the_bucket_directory_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "unmounted-bucket".to_string(),
+            created_at: "2026-06-08T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"unmounted".to_vec()));
+    storage
+        .put_object(
+            "unmounted-bucket",
+            "data.txt",
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    tokio::fs::remove_dir_all(tmp.path().join("buckets").join("unmounted-bucket"))
+        .await
+        .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let error = maxio::storage::orphans::scan_orphaned_meta(Arc::new(pool), &blobs, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unmounted-bucket"));
+
+    assert!(
+        storage
+            .head_object("unmounted-bucket", "data.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn orphan_repair_still_removes_a_missing_file_in_an_existing_bucket_directory() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "existing-bucket".to_string(),
+            created_at: "2026-06-08T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    for key in ["kept.txt", "missing.txt"] {
+        let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"repair".to_vec()));
+        storage
+            .put_object(
+                "existing-bucket",
+                key,
+                "text/plain",
+                body,
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    tokio::fs::remove_file(
+        tmp.path()
+            .join("buckets")
+            .join("existing-bucket")
+            .join("missing.txt"),
+    )
+    .await
+    .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let orphans = maxio::storage::orphans::scan_orphaned_meta(Arc::new(pool.clone()), &blobs, None)
+        .await
+        .unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].key, "missing.txt");
+
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let removed = maxio::storage::orphans::delete_orphaned_meta(meta.as_ref(), &orphans)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        storage
+            .head_object("existing-bucket", "kept.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
 async fn test_lifecycle_sweep_expires_current_objects() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
@@ -399,7 +727,15 @@ async fn test_lifecycle_sweep_expires_current_objects() {
 
     let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"stale object".to_vec()));
     storage
-        .put_object("lc-sweep-bucket", "old.txt", "text/plain", body, None, None)
+        .put_object(
+            "lc-sweep-bucket",
+            "old.txt",
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -414,7 +750,7 @@ async fn test_lifecycle_sweep_expires_current_objects() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert!(deleted >= 1);
     assert!(
         storage
@@ -469,14 +805,30 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
 
     let put_v1: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v1".to_vec()));
     let r1 = storage
-        .put_object("lc-nc-bucket", "obj.txt", "text/plain", put_v1, None, None)
+        .put_object(
+            "lc-nc-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v1,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     let vid1 = r1.version_id.unwrap();
 
     let put_v2: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
     storage
-        .put_object("lc-nc-bucket", "obj.txt", "text/plain", put_v2, None, None)
+        .put_object(
+            "lc-nc-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v2,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -493,7 +845,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert!(deleted >= 1);
 
     assert!(
@@ -503,6 +855,223 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
             .is_err()
     );
     assert!(storage.head_object("lc-nc-bucket", "obj.txt").await.is_ok());
+
+    let _postgres = postgres;
+}
+
+async fn collect_version_candidates(meta: &dyn MetadataStore, limit: i64) -> Vec<(String, String)> {
+    let mut state = CompressionState {
+        phase: CompressionPhase::Versions,
+        ..Default::default()
+    };
+    let mut collected = Vec::new();
+    loop {
+        let page = meta
+            .list_compression_candidates("paging-bucket", &state, limit)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        state.cursor_key = Some(last.key.clone());
+        state.cursor_version = last.version_id.clone();
+        collected.extend(
+            page.into_iter()
+                .map(|candidate| (candidate.key, candidate.version_id.unwrap())),
+        );
+    }
+    collected
+}
+
+#[tokio::test]
+async fn test_compression_versions_paging_visits_each_candidate_once() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "paging-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    // Shared prefixes, a key that is a prefix of another, unicode, and versions whose
+    // text order differs from numeric order ("v10" < "v2").
+    let keys = [
+        "docs/a.txt",
+        "docs/a.txt.bak",
+        "docs/ü/naïve.txt",
+        "shared/prefix/one",
+        "shared/prefix/one/two",
+        "shared/prefix/two",
+        "日本語/ファイル.txt",
+        "z",
+    ];
+    let version_ids = ["v1", "v10", "v2"];
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    {
+        let mut conn = pool.get().await.unwrap();
+        for key in keys {
+            for version_id in version_ids {
+                sql_query(
+                    "INSERT INTO object_versions (bucket_id, key, version_id, size, etag, \
+                     content_type, last_modified, owner_id, owner_display_name, is_current) \
+                     SELECT id, $1, $2, 4096, '\"x\"', 'text/plain', NOW(), 'maxioadmin', \
+                     'maxioadmin', false FROM buckets WHERE name = 'paging-bucket'",
+                )
+                .bind::<diesel::sql_types::Text, _>(key)
+                .bind::<diesel::sql_types::Text, _>(version_id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let everything = collect_version_candidates(meta.as_ref(), 1000).await;
+    assert_eq!(everything.len(), keys.len() * version_ids.len());
+    for limit in [1, 2, 7] {
+        assert_eq!(
+            collect_version_candidates(meta.as_ref(), limit).await,
+            everything,
+            "paging with limit {limit}"
+        );
+    }
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "lc-overwrite-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    storage
+        .put_bucket_lifecycle(
+            "lc-overwrite-bucket",
+            vec![maxio::storage::LifecycleRule {
+                id: "nc-expire".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![
+                    maxio::storage::LifecycleAction::NoncurrentVersionExpiration {
+                        noncurrent_days: 1,
+                    },
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+
+    let put_v1: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v1".to_vec()));
+    let r1 = storage
+        .put_object(
+            "lc-overwrite-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v1,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let vid1 = r1.version_id.unwrap();
+
+    let put_v2: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
+    storage
+        .put_object(
+            "lc-overwrite-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v2,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    sql_query(
+        "UPDATE object_versions SET noncurrent_since = NOW() - INTERVAL '2 days' \
+         WHERE key = 'obj.txt' AND version_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(vid1.clone())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    // A further overwrite must not restart the noncurrent clock of v1.
+    let put_v3: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v3".to_vec()));
+    storage
+        .put_object(
+            "lc-overwrite-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v3,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
+    assert_eq!(deleted, 1);
+
+    assert!(
+        storage
+            .head_object_version("lc-overwrite-bucket", "obj.txt", &vid1)
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .head_object("lc-overwrite-bucket", "obj.txt")
+            .await
+            .is_ok()
+    );
 
     let _postgres = postgres;
 }
@@ -595,6 +1164,414 @@ async fn test_list_buckets_cold_cache_matches_per_bucket_loads() {
             listed_bucket.name
         );
     }
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "lc-marker-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    storage
+        .put_bucket_lifecycle(
+            "lc-marker-bucket",
+            vec![maxio::storage::LifecycleRule {
+                id: "nc-expire".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![
+                    maxio::storage::LifecycleAction::NoncurrentVersionExpiration {
+                        noncurrent_days: 1,
+                    },
+                ],
+            }],
+        )
+        .await
+        .unwrap();
+
+    let put_v1: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v1".to_vec()));
+    let r1 = storage
+        .put_object(
+            "lc-marker-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v1,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let vid1 = r1.version_id.unwrap();
+
+    let put_v2: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
+    storage
+        .put_object(
+            "lc-marker-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v2,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    storage
+        .delete_object("lc-marker-bucket", "obj.txt")
+        .await
+        .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    sql_query(
+        "UPDATE object_versions SET noncurrent_since = NOW() - INTERVAL '2 days' \
+         WHERE key = 'obj.txt' AND version_id = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(vid1.clone())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
+    assert!(deleted >= 1);
+
+    assert!(
+        storage
+            .head_object_version("lc-marker-bucket", "obj.txt", &vid1)
+            .await
+            .is_err()
+    );
+    assert!(
+        storage
+            .head_object("lc-marker-bucket", "obj.txt")
+            .await
+            .is_err()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_batch_rollback_keeps_read_cache_consistent() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "rollback-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let mut current_versions = Vec::new();
+    for key in ["a", "b"] {
+        for body in ["first", "second"] {
+            let stream: maxio::storage::ByteStream =
+                Box::pin(std::io::Cursor::new(body.as_bytes().to_vec()));
+            let result = storage
+                .put_object(
+                    "rollback-bucket",
+                    key,
+                    "text/plain",
+                    stream,
+                    None,
+                    None,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            if body == "second" {
+                current_versions.push(result.version_id.unwrap());
+            }
+        }
+    }
+
+    // Warms the read cache with the current versions before the failing batch.
+    for key in ["a", "b"] {
+        let meta = storage.head_object("rollback-bucket", key).await.unwrap();
+        assert_eq!(
+            meta.version_id.as_deref(),
+            Some(current_versions[usize::from(key == "b")].as_str())
+        );
+    }
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    sql_query(
+        "CREATE FUNCTION fail_key_b() RETURNS trigger AS $$ \
+         BEGIN IF NEW.key = 'b' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$ \
+         LANGUAGE plpgsql",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sql_query(
+        "CREATE TRIGGER fail_key_b BEFORE INSERT OR UPDATE ON objects \
+         FOR EACH ROW EXECUTE FUNCTION fail_key_b()",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let targets = vec![
+        maxio::storage::BatchDeleteObject {
+            key: "a".to_string(),
+            version_id: Some(current_versions[0].clone()),
+        },
+        maxio::storage::BatchDeleteObject {
+            key: "b".to_string(),
+            version_id: Some(current_versions[1].clone()),
+        },
+    ];
+    let _ = storage
+        .delete_objects_batch("rollback-bucket", &targets)
+        .await;
+
+    for (key, expected) in [("a", &current_versions[0]), ("b", &current_versions[1])] {
+        let meta = storage.head_object("rollback-bucket", key).await.unwrap();
+        assert_eq!(meta.version_id.as_deref(), Some(expected.as_str()));
+    }
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_lifecycle_sweep_expires_valid_keys_past_invalid_key() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    create_lifecycle_test_bucket(&storage, "lc-invalid-key", false).await;
+    storage
+        .put_bucket_lifecycle(
+            "lc-invalid-key",
+            vec![maxio::storage::LifecycleRule {
+                id: "expire".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+    for key in ["old-1.txt", "old-2.txt", "old-3.txt"] {
+        put_lifecycle_test_object(&storage, "lc-invalid-key", key).await;
+    }
+
+    // A stored key that fails validate_key sorts first ("../" < "old"), so it leads the page.
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    diesel::sql_query(
+        "UPDATE objects SET last_modified = NOW() - INTERVAL '2 days' WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'lc-invalid-key')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO objects (bucket_id, key, size, etag, content_type, last_modified, owner_id, owner_display_name) \
+         SELECT bucket_id, '../escape.txt', size, etag, content_type, last_modified, owner_id, owner_display_name \
+         FROM objects WHERE key = 'old-1.txt'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
+    assert_eq!(deleted, 3);
+    for key in ["old-1.txt", "old-2.txt", "old-3.txt"] {
+        assert!(storage.head_object("lc-invalid-key", key).await.is_err());
+    }
+
+    let _postgres = postgres;
+}
+
+async fn create_lifecycle_test_bucket(
+    storage: &Arc<dyn maxio::storage::Storage>,
+    name: &str,
+    versioning: bool,
+) {
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: name.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn put_lifecycle_test_object(
+    storage: &Arc<dyn maxio::storage::Storage>,
+    bucket: &str,
+    key: &str,
+) {
+    let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"object".to_vec()));
+    storage
+        .put_object(
+            bucket,
+            key,
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_lifecycle_sweep_expires_exact_keys_across_buckets_and_pages() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    create_lifecycle_test_bucket(&storage, "lc-plain", false).await;
+    create_lifecycle_test_bucket(&storage, "lc-versioned", true).await;
+    create_lifecycle_test_bucket(&storage, "lc-suspended", true).await;
+    storage
+        .set_versioning_state("lc-suspended", maxio::storage::VersioningState::Suspended)
+        .await
+        .unwrap();
+
+    // Rule 1 uses LIKE metacharacters in its prefix: "a%_b/" must not match "aXYb/".
+    // Rule 2 is disabled and must expire nothing.
+    storage
+        .put_bucket_lifecycle(
+            "lc-plain",
+            vec![
+                maxio::storage::LifecycleRule {
+                    id: "under-prefix".into(),
+                    enabled: true,
+                    prefix: Some("a%_b/".into()),
+                    actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+                },
+                maxio::storage::LifecycleRule {
+                    id: "disabled".into(),
+                    enabled: false,
+                    prefix: Some("dis/".into()),
+                    actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    storage
+        .put_bucket_lifecycle(
+            "lc-versioned",
+            vec![maxio::storage::LifecycleRule {
+                id: "all".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+    storage
+        .put_bucket_lifecycle(
+            "lc-suspended",
+            vec![maxio::storage::LifecycleRule {
+                id: "all".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+
+    // 1100 expired keys in the plain bucket span more than one sweep page.
+    let mut plain_expired = vec!["a%_b/hit-1".to_string(), "a%_b/hit-2".to_string()];
+    plain_expired.extend((0..1100).map(|index| format!("a%_b/bulk-{index:04}")));
+    let plain_kept = ["aXYb/miss", "a%_bX/miss", "a%_b/fresh", "dis/keep"];
+    for key in plain_expired.iter().map(String::as_str).chain(plain_kept) {
+        put_lifecycle_test_object(&storage, "lc-plain", key).await;
+    }
+    put_lifecycle_test_object(&storage, "lc-versioned", "v-old").await;
+    put_lifecycle_test_object(&storage, "lc-versioned", "v-fresh").await;
+    put_lifecycle_test_object(&storage, "lc-suspended", "s-old").await;
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    diesel::sql_query(
+        "UPDATE objects SET last_modified = NOW() - INTERVAL '2 days' \
+         WHERE key NOT IN ('a%_b/fresh', 'v-fresh')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
+    assert_eq!(deleted, plain_expired.len() as u64 + 2);
+
+    for key in &plain_expired {
+        assert!(
+            storage.head_object("lc-plain", key).await.is_err(),
+            "{key} should expire"
+        );
+    }
+    for key in plain_kept {
+        assert!(
+            storage.head_object("lc-plain", key).await.is_ok(),
+            "{key} should survive"
+        );
+    }
+    assert!(storage.head_object("lc-versioned", "v-old").await.is_err());
+    assert!(storage.head_object("lc-versioned", "v-fresh").await.is_ok());
+    assert!(storage.head_object("lc-suspended", "s-old").await.is_err());
 
     let _postgres = postgres;
 }
