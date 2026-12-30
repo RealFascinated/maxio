@@ -1,4 +1,5 @@
 use diesel_async::{AsyncConnection, RunQueryDsl};
+use maxio::storage::ObjectSideRows;
 use tempfile::TempDir;
 
 use crate::common::*;
@@ -281,6 +282,7 @@ async fn test_delete_bucket_rejects_only_old_versions() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -335,6 +337,7 @@ async fn test_delete_bucket_never_drops_concurrent_put() {
                         None,
                         None,
                         Default::default(),
+                        ObjectSideRows::default(),
                     )
                     .await
                     .is_ok()

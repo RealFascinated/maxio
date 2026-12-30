@@ -10,6 +10,7 @@
     type SortingState,
   } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
+  import { dedupeByKey } from '$lib/table/dedupe-by-key'
   import { serverSortableTableFeatures, sortableHeader } from '$lib/table/sortable'
   import {
     VIRTUAL_ROW_HEIGHT,
@@ -379,7 +380,12 @@
     onError: refetchObjectListing,
   }))
 
-  const files = $derived(objectsQuery.data?.pages.flatMap((page) => page.files) ?? [])
+  const files = $derived(
+    dedupeByKey(
+      objectsQuery.data?.pages.flatMap((page) => page.files) ?? [],
+      (file) => file.key,
+    ),
+  )
   const fileKeys = $derived(files.map((file) => file.key))
   const prefixes = $derived.by(() => {
     const seen = new Set<string>()
