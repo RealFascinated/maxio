@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::db::DbContext;
 use crate::db::schema::{
@@ -8,24 +8,14 @@ use crate::db::schema::{
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel::sql_types::{Array, Bool, Text, Uuid as SqlUuid};
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
+use super::objects::write_through_read_cache;
 use super::{
     AclGrantRow, db_err, encode_grantee, format_ts, get_conn, grants_to_acl, parse_ts,
     part_sizes_from_db, part_sizes_to_db, permission_to_db, prefix_upper_bound, resolve_bucket_id,
 };
-
-#[derive(diesel::QueryableByName)]
-struct DeletedVersionRow {
-    #[diesel(sql_type = Text)]
-    key: String,
-    #[diesel(sql_type = Text)]
-    version_id: String,
-    #[diesel(sql_type = Bool)]
-    is_current: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct VersionsPage {
@@ -55,7 +45,8 @@ pub async fn insert_version(
         diesel::update(
             object_versions::table
                 .filter(object_versions::bucket_id.eq(bucket_id))
-                .filter(object_versions::key.eq(&meta.key)),
+                .filter(object_versions::key.eq(&meta.key))
+                .filter(object_versions::is_current.eq(true)),
         )
         .set((
             object_versions::is_current.eq(false),
@@ -158,55 +149,6 @@ pub async fn get_object_version_meta(
         })?;
 
     version_row_into_meta(&mut conn, row).await
-}
-
-pub async fn delete_object_version(
-    ctx: &DbContext,
-    bucket_name: &str,
-    key: &str,
-    version_id: &str,
-) -> Result<ObjectMeta, StorageError> {
-    if version_id == "null" {
-        let meta = super::get_object_meta(ctx, bucket_name, key).await?;
-        super::delete_object(ctx, bucket_name, key).await?;
-        update_current_after_delete(ctx, bucket_name, key).await?;
-        return Ok(meta);
-    }
-
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-
-    let row: VersionRow = object_versions::table
-        .filter(object_versions::bucket_id.eq(bucket_id))
-        .filter(object_versions::key.eq(key))
-        .filter(object_versions::version_id.eq(version_id))
-        .select(VersionRow::as_select())
-        .first(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => {
-                StorageError::VersionNotFound(version_id.to_string())
-            }
-            other => db_err(other),
-        })?;
-
-    let meta = version_row_into_meta(&mut conn, row.clone()).await?;
-
-    diesel::delete(
-        object_versions::table
-            .filter(object_versions::bucket_id.eq(bucket_id))
-            .filter(object_versions::key.eq(key))
-            .filter(object_versions::version_id.eq(version_id)),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(db_err)?;
-
-    if row.is_current {
-        update_current_after_delete(ctx, bucket_name, key).await?;
-    }
-
-    Ok(meta)
 }
 
 pub async fn list_object_versions(
@@ -364,8 +306,45 @@ fn version_sort_key(a: &ObjectMeta, b: &ObjectMeta) -> std::cmp::Ordering {
     })
 }
 
-/// Delete explicit object versions in one round-trip using unnest. Returns affected
-/// (key, version_id, was_current) triples for rows that existed.
+/// Read-cache change recorded inside a transaction and applied only after it commits, so a
+/// rolled-back transaction never leaves the cache ahead of the database.
+enum ReadCacheUpdate {
+    Current(Box<ObjectMeta>),
+    Absent(String),
+}
+
+fn apply_read_cache_updates(ctx: &DbContext, bucket_name: &str, updates: Vec<ReadCacheUpdate>) {
+    for update in updates {
+        match update {
+            ReadCacheUpdate::Current(meta) => write_through_read_cache(ctx, bucket_name, &meta),
+            ReadCacheUpdate::Absent(key) => ctx.object_read_cache().mark_absent(bucket_name, &key),
+        }
+    }
+}
+
+/// Deletes one explicit version. If it was the current object, the newest remaining entry takes
+/// over. Returns whether the current object changed.
+pub async fn delete_object_version(
+    ctx: &DbContext,
+    bucket_name: &str,
+    key: &str,
+    version_id: &str,
+) -> Result<bool, StorageError> {
+    let removed = delete_object_versions_batch(
+        ctx,
+        bucket_name,
+        &[(key.to_string(), version_id.to_string())],
+    )
+    .await?;
+    removed
+        .first()
+        .map(|(_, _, current_changed)| *current_changed)
+        .ok_or_else(|| StorageError::VersionNotFound(version_id.to_string()))
+}
+
+/// Deletes explicit versions in one transaction. Returns `(key, version_id, current_changed)` for
+/// rows that existed; missing rows are skipped. Keys whose current entry was removed are repointed
+/// to their newest remaining entry in the same transaction.
 pub async fn delete_object_versions_batch(
     ctx: &DbContext,
     bucket_name: &str,
@@ -376,79 +355,205 @@ pub async fn delete_object_versions_batch(
     }
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-
-    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
-    let vids: Vec<String> = pairs.iter().map(|(_, v)| v.clone()).collect();
-
-    let rows: Vec<DeletedVersionRow> = diesel::sql_query(
-        "DELETE FROM object_versions \
-         WHERE bucket_id = $1 \
-           AND (key, version_id) IN (SELECT * FROM unnest($2::text[], $3::text[])) \
-         RETURNING key, version_id, is_current",
-    )
-    .bind::<SqlUuid, _>(bucket_id)
-    .bind::<Array<Text>, _>(keys)
-    .bind::<Array<Text>, _>(vids)
-    .load(&mut conn)
-    .await
-    .map_err(db_err)?;
-
-    Ok(rows
+    let requested: HashSet<(&str, &str)> = pairs
+        .iter()
+        .map(|(key, version_id)| (key.as_str(), version_id.as_str()))
+        .collect();
+    let keys: Vec<String> = pairs
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<HashSet<_>>()
         .into_iter()
-        .map(|r| (r.key, r.version_id, r.is_current))
-        .collect())
+        .collect();
+
+    let (removed, updates) = conn
+        .transaction::<_, StorageError, _>(async |conn| {
+            let mut updates = Vec::new();
+
+            // Pre-delete state of the affected keys decides which removed rows were current.
+            let rows: Vec<(Uuid, String, String, bool)> = object_versions::table
+                .filter(object_versions::bucket_id.eq(bucket_id))
+                .filter(object_versions::key.eq_any(&keys))
+                .select((
+                    object_versions::id,
+                    object_versions::key,
+                    object_versions::version_id,
+                    object_versions::is_delete_marker,
+                ))
+                .load(conn)
+                .await
+                .map_err(db_err)?;
+            let objects_versions: HashMap<String, Option<String>> = objects::table
+                .filter(objects::bucket_id.eq(bucket_id))
+                .filter(objects::key.eq_any(&keys))
+                .select((objects::key, objects::version_id))
+                .load::<(String, Option<String>)>(conn)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .collect();
+            let newest_versions: HashMap<String, String> = object_versions::table
+                .filter(object_versions::bucket_id.eq(bucket_id))
+                .filter(object_versions::key.eq_any(&keys))
+                .distinct_on(object_versions::key)
+                .order((
+                    object_versions::key.asc(),
+                    object_versions::version_id.desc(),
+                ))
+                .select((object_versions::key, object_versions::version_id))
+                .load::<(String, String)>(conn)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .collect();
+
+            let mut removed_ids = Vec::new();
+            let mut removed = Vec::new();
+            // Ordered so repointing, and any failure inside it, is deterministic.
+            let mut repoint_keys: BTreeSet<String> = BTreeSet::new();
+            for (row_id, key, version_id, is_delete_marker) in rows {
+                if !requested.contains(&(key.as_str(), version_id.as_str())) {
+                    continue;
+                }
+                // No current row means the key is absent. Only removing the newest delete marker
+                // reveals an entry beneath it; removing a regular newest entry must not resurrect
+                // the object that was deleted while the bucket was suspended.
+                let current_changed = match objects_versions.get(&key) {
+                    Some(current) => current.as_deref() == Some(version_id.as_str()),
+                    None => is_delete_marker && newest_versions.get(&key) == Some(&version_id),
+                };
+                if current_changed {
+                    repoint_keys.insert(key.clone());
+                }
+                removed_ids.push(row_id);
+                removed.push((key, version_id, current_changed));
+            }
+            if removed.is_empty() {
+                return Ok((removed, updates));
+            }
+
+            diesel::delete(object_versions::table.filter(object_versions::id.eq_any(&removed_ids)))
+                .execute(conn)
+                .await
+                .map_err(db_err)?;
+            for key in &repoint_keys {
+                repoint_current(conn, bucket_id, key, &mut updates).await?;
+            }
+            Ok((removed, updates))
+        })
+        .await?;
+
+    apply_read_cache_updates(ctx, bucket_name, updates);
+    Ok(removed)
 }
 
-pub async fn update_current_after_delete(
+/// Removes the current object row for `key` (the unversioned or null-version object) and repoints
+/// the current object to the newest remaining entry, in one transaction.
+pub async fn remove_current_object(
     ctx: &DbContext,
     bucket_name: &str,
     key: &str,
 ) -> Result<(), StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+    let updates = conn
+        .transaction::<_, StorageError, _>(async |conn| {
+            let mut updates = Vec::new();
+            repoint_current(conn, bucket_id, key, &mut updates).await?;
+            Ok(updates)
+        })
+        .await?;
+    apply_read_cache_updates(ctx, bucket_name, updates);
+    Ok(())
+}
 
-    let latest: Option<VersionRow> = object_versions::table
+/// Points the current object at the newest entry for `key`, delete markers included. A regular
+/// version is written to the objects row; a delete marker or no entry leaves the key absent.
+async fn repoint_current(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+    updates: &mut Vec<ReadCacheUpdate>,
+) -> Result<(), StorageError> {
+    let newest: Option<VersionRow> = object_versions::table
         .filter(object_versions::bucket_id.eq(bucket_id))
         .filter(object_versions::key.eq(key))
-        .filter(object_versions::is_delete_marker.eq(false))
         .order(object_versions::version_id.desc())
         .select(VersionRow::as_select())
-        .first(&mut conn)
+        .first(conn)
         .await
         .optional()
         .map_err(db_err)?;
 
+    match newest {
+        Some(row) if !row.is_delete_marker => {
+            let newest_row_id = row.id;
+            let meta = version_row_into_meta(conn, row).await?;
+            let last_modified = parse_ts(&meta.last_modified)?;
+            super::objects::do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
+            set_current_entry(conn, bucket_id, key, newest_row_id).await?;
+            updates.push(ReadCacheUpdate::Current(Box::new(meta)));
+        }
+        Some(marker) => {
+            clear_object_row(conn, bucket_id, key).await?;
+            set_current_entry(conn, bucket_id, key, marker.id).await?;
+            updates.push(ReadCacheUpdate::Absent(key.to_string()));
+        }
+        None => {
+            clear_object_row(conn, bucket_id, key).await?;
+            updates.push(ReadCacheUpdate::Absent(key.to_string()));
+        }
+    }
+    Ok(())
+}
+
+async fn clear_object_row(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+) -> Result<(), StorageError> {
     diesel::delete(
         objects::table
             .filter(objects::bucket_id.eq(bucket_id))
             .filter(objects::key.eq(key)),
     )
-    .execute(&mut conn)
+    .execute(conn)
     .await
     .map_err(db_err)?;
+    Ok(())
+}
 
+/// Makes `current_row_id` the only current entry for `key`. Rows that stop being current record
+/// when they did; the new current row clears its `noncurrent_since`.
+async fn set_current_entry(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+    current_row_id: Uuid,
+) -> Result<(), StorageError> {
     diesel::update(
         object_versions::table
             .filter(object_versions::bucket_id.eq(bucket_id))
-            .filter(object_versions::key.eq(key)),
+            .filter(object_versions::key.eq(key))
+            .filter(object_versions::id.ne(current_row_id)),
     )
-    .set(object_versions::is_current.eq(false))
-    .execute(&mut conn)
+    .set((
+        object_versions::is_current.eq(false),
+        object_versions::noncurrent_since.eq(diesel::dsl::sql::<
+            diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        >("COALESCE(noncurrent_since, now())")),
+    ))
+    .execute(conn)
     .await
     .map_err(db_err)?;
-
-    if let Some(row) = latest {
-        let meta = version_row_into_meta(&mut conn, row.clone()).await?;
-        super::objects::upsert_object_conn(ctx, bucket_name, &mut conn, bucket_id, &meta).await?;
-        diesel::update(object_versions::table.filter(object_versions::id.eq(row.id)))
-            .set(object_versions::is_current.eq(true))
-            .execute(&mut conn)
-            .await
-            .map_err(db_err)?;
-    } else {
-        ctx.object_read_cache().mark_absent(bucket_name, key);
-    }
-
+    diesel::update(object_versions::table.filter(object_versions::id.eq(current_row_id)))
+        .set((
+            object_versions::is_current.eq(true),
+            object_versions::noncurrent_since.eq(None::<chrono::DateTime<Utc>>),
+        ))
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 
@@ -458,7 +563,6 @@ struct VersionRow {
     id: Uuid,
     key: String,
     version_id: String,
-    is_current: bool,
     size: i64,
     etag: String,
     content_type: String,

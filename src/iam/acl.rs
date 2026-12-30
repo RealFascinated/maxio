@@ -104,58 +104,47 @@ impl CannedAcl {
         bucket_owner_id: Option<&str>,
         bucket_owner_display_name: Option<&str>,
     ) -> Acl {
-        let mut grants = vec![AclGrant {
-            grantee: Grantee::canonical(owner_id, Some(owner_display_name)),
-            permission: AclPermission::FullControl,
-        }];
+        let mut acl = Acl::private(owner_id, owner_display_name);
 
         match self {
             Self::Private => {}
             Self::PublicRead => {
-                grants.push(AclGrant {
+                acl.grants.push(AclGrant {
                     grantee: Grantee::all_users(),
                     permission: AclPermission::Read,
                 });
             }
             Self::PublicReadWrite => {
-                grants.push(AclGrant {
+                acl.grants.push(AclGrant {
                     grantee: Grantee::all_users(),
                     permission: AclPermission::Read,
                 });
-                grants.push(AclGrant {
+                acl.grants.push(AclGrant {
                     grantee: Grantee::all_users(),
                     permission: AclPermission::Write,
                 });
             }
             Self::AuthenticatedRead => {
-                grants.push(AclGrant {
+                acl.grants.push(AclGrant {
                     grantee: Grantee::authenticated_users(),
                     permission: AclPermission::Read,
                 });
             }
-            Self::BucketOwnerRead => {
+            Self::BucketOwnerRead | Self::BucketOwnerFullControl => {
                 if let (Some(bid), Some(bname)) = (bucket_owner_id, bucket_owner_display_name) {
-                    grants.push(AclGrant {
+                    acl.grants.push(AclGrant {
                         grantee: Grantee::canonical(bid, Some(bname)),
-                        permission: AclPermission::Read,
-                    });
-                }
-            }
-            Self::BucketOwnerFullControl => {
-                if let (Some(bid), Some(bname)) = (bucket_owner_id, bucket_owner_display_name) {
-                    grants.push(AclGrant {
-                        grantee: Grantee::canonical(bid, Some(bname)),
-                        permission: AclPermission::FullControl,
+                        permission: if self == Self::BucketOwnerRead {
+                            AclPermission::Read
+                        } else {
+                            AclPermission::FullControl
+                        },
                     });
                 }
             }
         }
 
-        Acl {
-            owner_id: owner_id.to_string(),
-            owner_display_name: owner_display_name.to_string(),
-            grants,
-        }
+        acl
     }
 }
 

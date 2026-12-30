@@ -22,8 +22,7 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
     tokio::fs::create_dir_all(&config.data_dir).await?;
 
     db::run_migrations(&config.database_url).await?;
-    let pool_settings = PoolSettings::from(&config);
-    let pool = Arc::new(db::create_pool(&config.database_url, pool_settings).await?);
+    let pool = Arc::new(db::create_pool(&config.database_url, PoolSettings::from(&config)).await?);
 
     let metrics = Arc::new(MetricsRegistry::new()?);
     let cache_limits = MemoryCacheLimits::from(&config);
@@ -58,9 +57,8 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
     } else {
         blobs
     };
-    let object_storage =
+    let storage: Arc<dyn Storage> =
         Arc::new(ObjectStorage::new(blobs, Arc::clone(&meta)).with_metrics(Arc::clone(&metrics)));
-    let storage: Arc<dyn Storage> = object_storage.clone();
 
     crate::storage::provision_default_buckets(storage.as_ref(), &config.default_buckets).await;
 

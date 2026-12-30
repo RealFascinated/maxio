@@ -1,22 +1,14 @@
 use axum::{
     Router,
-    body::Body,
-    response::Response,
     routing::{delete, get, head, options, post, put},
 };
-use http::StatusCode;
 
 use crate::server::AppState;
 
 use super::{bucket, list, object};
 
 /// Dummy OPTIONS handler — the real preflight logic runs in the CORS middleware.
-async fn options_handler() -> Response<Body> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap()
-}
+async fn options_handler() {}
 
 macro_rules! bucket_route {
     ($router:expr, $method:ident, $handler:expr) => {

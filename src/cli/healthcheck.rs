@@ -37,15 +37,10 @@ pub async fn run(url: &str, timeout_ms: u64) -> anyhow::Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("healthcheck read timeout after {}ms", timeout_ms))??;
 
-    let status_line = String::from_utf8_lossy(&response)
+    let status_code = String::from_utf8_lossy(&response)
         .lines()
         .next()
-        .unwrap_or_default()
-        .to_string();
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse::<u16>().ok())
+        .and_then(|line| line.split_whitespace().nth(1)?.parse::<u16>().ok())
         .ok_or_else(|| anyhow::anyhow!("invalid HTTP response from {}", url))?;
 
     if (200..300).contains(&status_code) {

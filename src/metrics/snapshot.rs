@@ -1,11 +1,12 @@
 use serde::Serialize;
 
 use super::histogram::Percentiles;
+use crate::stats::BucketStat;
 
 pub const LATENCY_WINDOW_SECS: u64 = 15;
 pub const PERCENTILE_WINDOW_SECS: u64 = 60;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageTotalsSnapshot {
     pub bucket_count: usize,
@@ -39,15 +40,15 @@ pub struct MetricsSnapshot {
     pub uptime_seconds: f64,
     pub http: HttpSnapshot,
     pub latency_percentiles: LatencyPercentilesSnapshot,
-    pub buckets: Vec<BucketUsageSnapshot>,
+    pub buckets: Vec<BucketStat>,
     pub storage_totals: StorageTotalsSnapshot,
     pub throughput: ThroughputSnapshot,
     pub latency: LatencySnapshot,
     pub ops_totals: OpsTotalsSnapshot,
     pub active_clients: u64,
     pub caches: Vec<CacheSnapshot>,
-    pub storage_ops: Vec<StorageOpSnapshot>,
-    pub metadata_ops: Vec<MetadataOpSnapshot>,
+    pub storage_ops: Vec<OperationSnapshot>,
+    pub metadata_ops: Vec<OperationSnapshot>,
     pub process: Option<ProcessSnapshot>,
 }
 
@@ -82,15 +83,6 @@ impl Default for LatencyPercentilesSnapshot {
             http: None,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BucketUsageSnapshot {
-    pub name: String,
-    pub object_count: i64,
-    pub size_bytes: i64,
-    pub stored_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,21 +127,10 @@ pub struct CacheSnapshot {
     pub enabled: bool,
 }
 
+/// Per-operation count and latency since process start, shared by storage and metadata ops.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StorageOpSnapshot {
-    pub operation: String,
-    pub count: u64,
-    pub sum_seconds: f64,
-    /// Percentiles since process start.
-    pub p50_seconds: Option<f64>,
-    pub p95_seconds: Option<f64>,
-    pub p99_seconds: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MetadataOpSnapshot {
+pub struct OperationSnapshot {
     pub operation: String,
     pub count: u64,
     pub sum_seconds: f64,

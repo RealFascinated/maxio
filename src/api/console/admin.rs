@@ -2,12 +2,26 @@ use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 
 use crate::server::AppState;
 
 use super::admin_views;
+use super::error::error_response;
+
+/// A store failure as the admin API's 400 response, with the store's message as the error.
+fn bad_request(error: String) -> Response {
+    error_response(StatusCode::BAD_REQUEST, error)
+}
+
+/// Success is `{"ok": true}`; a store failure is the 400 response from `bad_request`.
+fn ok_or_bad_request(result: Result<(), String>) -> Response {
+    match result {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        Err(error) => bad_request(error),
+    }
+}
 
 pub async fn list_users_api(State(state): State<AppState>) -> impl IntoResponse {
     let users: Vec<_> = state
@@ -30,11 +44,7 @@ pub async fn create_user_key_api(
             Json(admin_views::create_access_key_json(&key)),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
+        Err(e) => bad_request(e),
     }
 }
 
@@ -42,18 +52,12 @@ pub async fn delete_user_key_api(
     State(state): State<AppState>,
     Path((username, access_key_id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match state
-        .user_store
-        .delete_access_key(&username, &access_key_id)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(
+        state
+            .user_store
+            .delete_access_key(&username, &access_key_id)
+            .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -69,25 +73,15 @@ pub async fn put_user_policy_api(
     let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
+            return bad_request(e);
         }
     };
-    match state
-        .user_store
-        .put_user_policy(&username, &policy_name, doc)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(
+        state
+            .user_store
+            .put_user_policy(&username, &policy_name, doc)
+            .await,
+    )
 }
 
 pub async fn get_user_policy_api(
@@ -97,18 +91,10 @@ pub async fn get_user_policy_api(
     let user = match state.user_store.get_user(&username).await {
         Ok(Some(u)) => u,
         Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "User not found"})),
-            )
-                .into_response();
+            return error_response(StatusCode::NOT_FOUND, "User not found");
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     };
     let policy = user
@@ -124,11 +110,7 @@ pub async fn get_user_policy_api(
             )),
         )
             .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Policy not found"})),
-        )
-            .into_response(),
+        None => error_response(StatusCode::NOT_FOUND, "Policy not found"),
     }
 }
 
@@ -136,18 +118,12 @@ pub async fn delete_user_policy_api(
     State(state): State<AppState>,
     Path((username, policy_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match state
-        .user_store
-        .delete_user_policy(&username, &policy_name)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(
+        state
+            .user_store
+            .delete_user_policy(&username, &policy_name)
+            .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -161,18 +137,12 @@ pub async fn attach_user_policy_api(
     Path(username): Path<String>,
     Json(body): Json<AttachPolicyRequest>,
 ) -> impl IntoResponse {
-    match state
-        .user_store
-        .attach_user_policy(&username, &body.policy_arn)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(
+        state
+            .user_store
+            .attach_user_policy(&username, &body.policy_arn)
+            .await,
+    )
 }
 
 pub async fn detach_user_policy_api(
@@ -180,18 +150,12 @@ pub async fn detach_user_policy_api(
     Path(username): Path<String>,
     Json(body): Json<AttachPolicyRequest>,
 ) -> impl IntoResponse {
-    match state
-        .user_store
-        .detach_user_policy(&username, &body.policy_arn)
-        .await
-    {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(
+        state
+            .user_store
+            .detach_user_policy(&username, &body.policy_arn)
+            .await,
+    )
 }
 
 pub async fn list_policies_api(State(state): State<AppState>) -> impl IntoResponse {
@@ -222,11 +186,7 @@ pub async fn create_policy_api(
     let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
+            return bad_request(e);
         }
     };
     match state
@@ -239,11 +199,7 @@ pub async fn create_policy_api(
             Json(admin_views::create_policy_json(&policy)),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
+        Err(e) => bad_request(e),
     }
 }
 
@@ -253,11 +209,7 @@ pub async fn get_policy_api(
 ) -> impl IntoResponse {
     match state.user_store.get_managed_policy(&name).await {
         Some(p) => (StatusCode::OK, Json(admin_views::policy_detail_json(&p))).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Policy not found"})),
-        )
-            .into_response(),
+        None => error_response(StatusCode::NOT_FOUND, "Policy not found"),
     }
 }
 
@@ -265,14 +217,7 @@ pub async fn delete_policy_api(
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    match state.user_store.delete_managed_policy(&name).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(state.user_store.delete_managed_policy(&name).await)
 }
 
 #[derive(serde::Deserialize)]
@@ -297,11 +242,7 @@ pub async fn create_user_api(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
+        Err(e) => bad_request(e),
     }
 }
 
@@ -309,12 +250,5 @@ pub async fn delete_user_api(
     State(state): State<AppState>,
     Path(username): Path<String>,
 ) -> impl IntoResponse {
-    match state.user_store.delete_user(&username).await {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    ok_or_bad_request(state.user_store.delete_user(&username).await)
 }
