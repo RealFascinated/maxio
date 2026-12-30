@@ -5,8 +5,8 @@ use uuid::Uuid;
 use crate::cache::MetricsLruCache;
 use crate::iam::Acl;
 use crate::metrics::{MetricsRegistry, cache_name};
-use crate::storage::CorsRule;
 use crate::storage::compression::Compression;
+use crate::storage::{CorsRule, VersioningState};
 
 /// Cached bucket metadata for hot paths (PutObject, auth, bucket id resolution, CORS).
 #[derive(Debug, Clone)]
@@ -21,6 +21,20 @@ pub struct CachedBucketEntry {
     pub acl: Option<Acl>,
     pub cors_rules: Vec<CorsRule>,
     pub cors_loaded: bool,
+}
+
+impl CachedBucketEntry {
+    /// The bucket's versioning state. Suspension is stored apart from `versioning` so a suspended
+    /// bucket can still be told from one that was never versioned.
+    pub fn versioning_state(&self) -> VersioningState {
+        if self.versioning {
+            VersioningState::Enabled
+        } else if self.versioning_suspended {
+            VersioningState::Suspended
+        } else {
+            VersioningState::Unversioned
+        }
+    }
 }
 
 /// In-memory bucket → metadata cache to avoid repeated Postgres lookups.

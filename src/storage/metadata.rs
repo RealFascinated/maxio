@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 pub use crate::db::repos::PutBucketContext;
+use crate::db::repos::ReplacedEntries;
 
 use super::compression::Compression;
 use super::compression_job::{CompressionCandidate, CompressionState};
@@ -220,13 +221,19 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<HashMap<String, String>, StorageError>;
     async fn delete_object_tags(&self, bucket: &str, key: &str) -> Result<(), StorageError>;
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError>;
     async fn get_object_version_meta(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
     ) -> Result<ObjectMeta, StorageError>;
+    /// The current object and the `null` version of `key`, read in one call for a write or delete
+    /// that replaces them. Each entry is loaded without tags, ACL or checksum.
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ReplacedEntries, StorageError>;
     /// Deletes one version and repoints the current object in the same transaction. Returns
     /// whether the current object changed, so callers only resync blobs when it did.
     async fn delete_object_version_meta(
@@ -235,16 +242,17 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<bool, StorageError>;
+    /// Commits one write to a key: the object row and the version rows it implies, in one transaction.
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: crate::db::repos::KeyWrite<'_>,
+    ) -> Result<crate::db::repos::CommitOutcome, StorageError>;
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError>;
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError>;
+    ) -> Result<Vec<crate::db::repos::DeletedVersion>, StorageError>;
     async fn list_object_versions_page(
         &self,
         bucket: &str,
@@ -253,11 +261,6 @@ pub trait MetadataStore: Send + Sync {
         version_id_marker: Option<&str>,
         max_keys: usize,
     ) -> Result<crate::db::repos::VersionsPage, StorageError>;
-    /// Removes the current object row and promotes the newest remaining entry (delete markers
-    /// included) in one transaction.
-    async fn remove_current_object_meta(&self, bucket: &str, key: &str)
-    -> Result<(), StorageError>;
-
     async fn create_multipart_upload(&self, meta: &MultipartUploadMeta)
     -> Result<(), StorageError>;
     async fn get_multipart_upload(

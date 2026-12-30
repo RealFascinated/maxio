@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::MemoryCacheLimits;
@@ -8,7 +8,8 @@ use crate::db::{DbContext, DbPool};
 
 use super::StorageError;
 use super::blob::{BlobStorage, object_path_in};
-use super::metadata::MetadataStore;
+use super::object_storage::ObjectStorage;
+use super::version_payload_name;
 
 fn report_progress(label: &str, done: usize, total: usize) {
     if !should_report_progress(done, total) {
@@ -27,6 +28,7 @@ fn should_report_progress(done: usize, total: usize) -> bool {
     done == 1 || done == total || done.is_multiple_of(1000)
 }
 
+/// Lists metadata rows whose payload bytes are missing from disk and cache.
 pub async fn scan_orphaned_meta(
     pool: Arc<DbPool>,
     blobs: &BlobStorage,
@@ -43,21 +45,8 @@ pub async fn scan_orphaned_meta(
     for (index, reference) in refs.into_iter().enumerate() {
         let done = index + 1;
         report_progress("scanning", done, total);
-        let missing = match &reference.source {
-            MetaBlobSource::Current => {
-                !blob_exists(
-                    blobs,
-                    cache_buckets.as_deref(),
-                    &reference.bucket,
-                    &reference.key,
-                )
-                .await
-            }
-            MetaBlobSource::Version(version_id) => {
-                !version_blob_exists(blobs, &reference.bucket, &reference.key, version_id).await
-            }
-        };
-        if missing {
+        let paths = payload_paths(blobs, cache_buckets.as_deref(), &reference);
+        if !any_path_may_exist(&paths).await {
             ensure_bucket_directory_exists(blobs, &reference.bucket).await?;
             orphans.push(reference);
         }
@@ -86,55 +75,145 @@ async fn ensure_bucket_directory_exists(
     }
 }
 
+/// Deletes the orphaned rows that are still orphaned. Each row is repaired under its key lock,
+/// after it is re-read and its payload is re-checked, so a write or version change since the scan
+/// keeps the row. Returns how many rows were deleted.
 pub async fn delete_orphaned_meta(
-    meta: &dyn MetadataStore,
+    storage: &ObjectStorage,
+    cache_dir: Option<&str>,
     orphans: &[MetaBlobRef],
 ) -> Result<u64, StorageError> {
     let total = orphans.len();
     if total > 0 {
-        eprintln!("deleting {total} orphaned metadata row(s)...");
+        eprintln!("deleting up to {total} orphaned metadata row(s)...");
     }
-    for (index, entry) in orphans.iter().enumerate() {
-        let done = index + 1;
-        report_progress("deleting", done, total);
-        match &entry.source {
-            MetaBlobSource::Current => {
-                meta.remove_current_object_meta(&entry.bucket, &entry.key)
-                    .await?;
-            }
-            MetaBlobSource::Version(version_id) => {
-                meta.delete_object_version_meta(&entry.bucket, &entry.key, version_id)
-                    .await?;
-            }
+    let cache_buckets = cache_dir.map(|dir| Path::new(dir).join("buckets"));
+    let mut removed = 0;
+    for (index, reference) in orphans.iter().enumerate() {
+        report_progress("deleting", index + 1, total);
+        if repair_orphan(storage, cache_buckets.as_deref(), reference).await? {
+            removed += 1;
         }
     }
-    Ok(total as u64)
+    Ok(removed)
 }
 
-async fn blob_exists(
+/// Deletes one orphan if it is still an orphan. Returns whether the row was deleted.
+async fn repair_orphan(
+    storage: &ObjectStorage,
+    cache_buckets: Option<&Path>,
+    reference: &MetaBlobRef,
+) -> Result<bool, StorageError> {
+    let bucket = reference.bucket.as_str();
+    let key = reference.key.as_str();
+    let _key_guard = storage.key_locks.lock(bucket, key).await;
+
+    let current = match storage.meta.get_object_meta(bucket, key).await {
+        Ok(meta) => Some(meta),
+        Err(StorageError::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+
+    let pair_version_id = match &reference.source {
+        MetaBlobSource::Current {
+            version_id,
+            last_modified,
+        } => {
+            let row_unchanged = current.as_ref().is_some_and(|meta| {
+                meta.version_id == *version_id && meta.last_modified == *last_modified
+            });
+            if !row_unchanged {
+                return Ok(false);
+            }
+            version_id.clone().unwrap_or_else(|| "null".to_string())
+        }
+        MetaBlobSource::Version {
+            version_id,
+            last_modified,
+        } => {
+            // A version promoted to current since the scan is owned by the current row now.
+            let is_current = current
+                .as_ref()
+                .is_some_and(|meta| meta.version_id.as_deref() == Some(version_id.as_str()));
+            if is_current {
+                return Ok(false);
+            }
+            let version = match storage
+                .meta
+                .get_object_version_meta(bucket, key, version_id)
+                .await
+            {
+                Ok(meta) => Some(meta),
+                Err(StorageError::NotFound(_) | StorageError::VersionNotFound(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let row_unchanged = version.is_some_and(|meta| {
+                meta.version_id.as_deref() == Some(version_id.as_str())
+                    && meta.last_modified == *last_modified
+            });
+            if !row_unchanged {
+                return Ok(false);
+            }
+            version_id.clone()
+        }
+    };
+
+    if any_path_may_exist(&payload_paths(&storage.blobs, cache_buckets, reference)).await {
+        return Ok(false);
+    }
+    // Checked again here: the disk may have been unmounted since the scan.
+    ensure_bucket_directory_exists(&storage.blobs, bucket).await?;
+    let deleted = storage
+        .meta
+        .delete_object_versions_batch(bucket, &[(reference.key.clone(), pair_version_id)])
+        .await?;
+    Ok(!deleted.is_empty())
+}
+
+/// Every path where the bytes of `reference` may live. A current row can be stored as its version
+/// file (versioned buckets), its cache file or its flat data file. A version row is stored only as
+/// its version file. Folder keys have no version files.
+fn payload_paths(
     blobs: &BlobStorage,
     cache_buckets: Option<&Path>,
-    bucket: &str,
-    key: &str,
-) -> bool {
-    if let Some(cache_buckets) = cache_buckets {
-        let cache_path = object_path_in(cache_buckets, bucket, key);
-        if tokio::fs::try_exists(&cache_path).await.unwrap_or(false) {
-            return true;
+    reference: &MetaBlobRef,
+) -> Vec<PathBuf> {
+    let bucket = reference.bucket.as_str();
+    let key = reference.key.as_str();
+    match &reference.source {
+        MetaBlobSource::Current {
+            version_id,
+            last_modified,
+        } => {
+            let mut paths = Vec::with_capacity(3);
+            if !key.ends_with('/') {
+                let name = version_payload_name(version_id.as_deref(), last_modified);
+                paths.push(blobs.version_data_path(bucket, key, &name));
+            }
+            if let Some(cache_buckets) = cache_buckets {
+                paths.push(object_path_in(cache_buckets, bucket, key));
+            }
+            paths.push(blobs.object_path(bucket, key));
+            paths
+        }
+        MetaBlobSource::Version {
+            version_id,
+            last_modified,
+        } => {
+            let name = version_payload_name(Some(version_id.as_str()), last_modified);
+            vec![blobs.version_data_path(bucket, key, &name)]
         }
     }
-    tokio::fs::try_exists(blobs.object_path(bucket, key))
-        .await
-        .unwrap_or(false)
 }
 
-async fn version_blob_exists(
-    blobs: &BlobStorage,
-    bucket: &str,
-    key: &str,
-    version_id: &str,
-) -> bool {
-    tokio::fs::try_exists(blobs.version_data_path(bucket, key, version_id))
-        .await
-        .unwrap_or(false)
+/// Whether any of `paths` may hold the bytes. Only a definite NotFound counts as absent. Any
+/// other I/O error counts as present, because a failed check must never delete metadata.
+async fn any_path_may_exist(paths: &[PathBuf]) -> bool {
+    for path in paths {
+        match tokio::fs::try_exists(path).await {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return true,
+        }
+    }
+    false
 }

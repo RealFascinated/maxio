@@ -530,8 +530,9 @@ async fn test_removing_newest_version_after_suspended_delete_keeps_object_absent
     set_versioning(&base_url, bucket, VERSIONING_SUSPENDED).await;
     let delete = s3_request("DELETE", &format!("{base_url}/{bucket}/obj"), vec![]).await;
     assert_eq!(delete.status(), 204);
-    assert!(delete.headers().get("x-amz-delete-marker").is_none());
-    assert_visible(&base_url, bucket, "obj", None, None).await;
+    assert_eq!(delete.headers().get("x-amz-delete-marker").unwrap(), "true");
+    assert_eq!(delete.headers().get("x-amz-version-id").unwrap(), "null");
+    assert_visible(&base_url, bucket, "obj", None, Some("null")).await;
 
     delete_version(&base_url, bucket, "obj", &v2).await;
     assert_visible(&base_url, bucket, "obj", None, None).await;
@@ -571,6 +572,189 @@ async fn test_batch_removing_null_version_in_enabled_bucket_adds_no_marker() {
     .await;
 }
 
+/// Where the blob layer keeps `key`'s version payload named `file_id`.
+fn version_file_path(data_dir: &str, bucket: &str, key: &str, file_id: &str) -> std::path::PathBuf {
+    std::path::Path::new(data_dir)
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join(key)
+        .join(format!("{file_id}.data"))
+}
+
+#[tokio::test]
+async fn current_version_is_served_from_its_version_file() {
+    let server = start_server().await;
+    let bucket = "ver-read-version-file";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"original")
+        .await
+        .unwrap();
+
+    // Same-length bytes in the flat file, as left by a write that crashed before its row committed.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    std::fs::remove_file(&flat_path).unwrap();
+    std::fs::write(&flat_path, b"replaced").unwrap();
+
+    let get = s3_request("GET", &format!("{server}/{bucket}/obj"), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(&get.bytes().await.unwrap()[..], b"original");
+}
+
+#[tokio::test]
+async fn get_null_version_returns_the_noncurrent_null_bytes() {
+    let (server, _storage, meta) = start_server_with_metadata().await;
+    let bucket = "ver-get-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    // The suspended write is the current null. Keep its bytes under the name a null version
+    // is stored by, as archiving it on overwrite does.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let null_meta = meta
+        .get_object_version_meta(bucket, "obj", "null")
+        .await
+        .unwrap();
+    let null_path = version_file_path(
+        server.data_dir(),
+        bucket,
+        "obj",
+        &null_meta.version_file_id(),
+    );
+    std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+    std::fs::copy(&flat_path, &null_path).unwrap();
+
+    // A newer version replaces it, which demotes the null row.
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    let current = maxio::storage::ObjectMeta {
+        version_id: Some("9999999999999999-00000001".to_string()),
+        size: 13,
+        ..null_meta
+    };
+    meta.commit_key_write(bucket, maxio::db::repos::KeyWrite::Version(&current))
+        .await
+        .unwrap();
+    std::fs::write(&flat_path, b"current bytes").unwrap();
+
+    let get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(&get.bytes().await.unwrap()[..], b"null bytes");
+
+    let head = s3_request(
+        "HEAD",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers().get("content-length").unwrap(), "10");
+}
+
+#[tokio::test]
+async fn deleting_null_version_removes_noncurrent_null() {
+    let (server, _storage, meta) = start_server_with_metadata().await;
+    let bucket = "ver-delete-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    // Demote the null under a newer version, as `get_null_version_returns_the_noncurrent_null_bytes` does.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let null_meta = meta
+        .get_object_version_meta(bucket, "obj", "null")
+        .await
+        .unwrap();
+    let null_path = version_file_path(
+        server.data_dir(),
+        bucket,
+        "obj",
+        &null_meta.version_file_id(),
+    );
+    std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+    std::fs::copy(&flat_path, &null_path).unwrap();
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    let current_id = "9999999999999999-00000001";
+    let current = maxio::storage::ObjectMeta {
+        version_id: Some(current_id.to_string()),
+        size: 13,
+        ..null_meta
+    };
+    meta.commit_key_write(bucket, maxio::db::repos::KeyWrite::Version(&current))
+        .await
+        .unwrap();
+    std::fs::write(&flat_path, b"current bytes").unwrap();
+
+    delete_version(&server, bucket, "obj", "null").await;
+
+    let null_get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(null_get.status(), 404);
+    assert!(!null_path.exists());
+    assert_visible(
+        &server,
+        bucket,
+        "obj",
+        Some(b"current bytes".as_slice()),
+        Some(current_id),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn get_null_version_without_a_null_is_not_found() {
+    let server = start_server().await;
+    let bucket = "ver-get-missing-null";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"current")
+        .await
+        .unwrap();
+
+    let get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.status(), 404);
+
+    let head = s3_request(
+        "HEAD",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(head.status(), 404);
+}
+
 #[tokio::test]
 async fn test_delete_null_version_leaves_real_current_version_untouched() {
     let base_url = start_server().await;
@@ -587,6 +771,351 @@ async fn test_delete_null_version_leaves_real_current_version_untouched() {
         Some(v1.as_str()),
     )
     .await;
+}
+
+/// Lists the payload files kept for `key`, sorted by name.
+fn version_file_names(data_dir: &str, bucket: &str, key: &str) -> Vec<String> {
+    let versions_dir = std::path::Path::new(data_dir)
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join(key);
+    let mut names: Vec<String> = std::fs::read_dir(versions_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn enabling_versioning_keeps_the_old_object_as_null_version() {
+    let server = start_server().await;
+    let bucket = "ver-enable-keeps-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    put_object(&server, bucket, "obj", b"old bytes").await;
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    put_object(&server, bucket, "obj", b"new bytes").await;
+
+    let null = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(null.status(), 200);
+    assert_eq!(&null.bytes().await.unwrap()[..], b"old bytes");
+    let current = s3_request("GET", &format!("{server}/{bucket}/obj"), vec![]).await;
+    assert_eq!(&current.bytes().await.unwrap()[..], b"new bytes");
+}
+
+#[tokio::test]
+async fn suspended_put_keeps_real_versions_and_is_the_only_latest() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-keeps-versions";
+    create_versioned_bucket(&server, bucket).await;
+    let real_id = put_object(&server, bucket, "obj", b"versioned bytes")
+        .await
+        .unwrap();
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    let listing = s3_request("GET", &format!("{server}/{bucket}?versions"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    let listed = listed_versions(&listing, "obj");
+    assert_eq!(listed.len(), 2, "{listing}");
+    let latest: Vec<&ListedVersion> = listed.iter().filter(|version| version.is_latest).collect();
+    assert_eq!(latest.len(), 1, "{listing}");
+    assert_eq!(latest[0].version_id, "null", "{listing}");
+
+    let real = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId={real_id}"),
+        vec![],
+    )
+    .await;
+    assert_eq!(&real.bytes().await.unwrap()[..], b"versioned bytes");
+}
+
+#[tokio::test]
+async fn suspended_overwrite_replaces_the_null_version_file() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-replaces-null-file";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    put_object(&server, bucket, "obj", b"first").await;
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    put_object(&server, bucket, "obj", b"second").await;
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"third").await;
+
+    // Replacing the null "first" removes its file, and "second" keeps the file it was archived to.
+    let files = version_file_names(server.data_dir(), bucket, "obj");
+    assert_eq!(files.len(), 1, "{files:?}");
+    let null = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(&null.bytes().await.unwrap()[..], b"third");
+}
+
+#[tokio::test]
+async fn suspended_put_over_an_unarchived_version_preserves_it() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-preserves-unarchived";
+    create_versioned_bucket(&server, bucket).await;
+    let real_id = put_object(&server, bucket, "obj", b"kept bytes")
+        .await
+        .unwrap();
+    let version_file = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join("obj")
+        .join(format!("{real_id}.data"));
+    std::fs::remove_file(&version_file).unwrap();
+
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    let real = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId={real_id}"),
+        vec![],
+    )
+    .await;
+    assert_eq!(real.status(), 200);
+    assert_eq!(&real.bytes().await.unwrap()[..], b"kept bytes");
+}
+
+#[tokio::test]
+async fn folder_marker_in_suspended_bucket_is_the_only_latest() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-folder-marker";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "dir/", b"").await;
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "dir/", b"").await;
+
+    let listing = s3_request("GET", &format!("{server}/{bucket}?versions"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    let listed = listed_versions(&listing, "dir/");
+    assert_eq!(listed.len(), 2, "{listing}");
+    let latest: Vec<&ListedVersion> = listed.iter().filter(|version| version.is_latest).collect();
+    assert_eq!(latest.len(), 1, "{listing}");
+    assert_eq!(latest[0].version_id, "null", "{listing}");
+}
+
+#[tokio::test]
+async fn versioned_put_replaces_an_object_whose_file_is_gone() {
+    let server = start_server().await;
+    let bucket = "ver-put-missing-file";
+    let client_url = format!("{server}/{bucket}");
+    s3_request("PUT", &client_url, vec![]).await;
+    put_object(&server, bucket, "obj", b"lost").await;
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    std::fs::remove_file(&flat_path).unwrap();
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+
+    put_object(&server, bucket, "obj", b"replacement")
+        .await
+        .unwrap();
+
+    let get = s3_request("GET", &format!("{client_url}/obj"), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(&get.bytes().await.unwrap()[..], b"replacement");
+}
+
+#[tokio::test]
+async fn enabled_delete_of_pre_versioning_object_keeps_null_version() {
+    let server = start_server().await;
+    let bucket = "ver-delete-keeps-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    put_object(&server, bucket, "obj", b"old bytes").await;
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+
+    let marker_id = delete_marker(&server, bucket, "obj").await;
+
+    assert_visible(&server, bucket, "obj", None, Some(&marker_id)).await;
+    let null = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(&null.bytes().await.unwrap()[..], b"old bytes");
+
+    delete_version(&server, bucket, "obj", &marker_id).await;
+    assert_visible(&server, bucket, "obj", Some(b"old bytes"), Some("null")).await;
+}
+
+#[tokio::test]
+async fn suspended_delete_writes_null_marker() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-delete-marker";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    assert_eq!(delete_marker(&server, bucket, "obj").await, "null");
+
+    assert_visible(&server, bucket, "obj", None, Some("null")).await;
+}
+
+#[tokio::test]
+async fn suspended_delete_keeps_real_versions() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-delete-keeps-versions";
+    create_versioned_bucket(&server, bucket).await;
+    let real_id = put_object(&server, bucket, "obj", b"versioned bytes")
+        .await
+        .unwrap();
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+
+    assert_eq!(delete_marker(&server, bucket, "obj").await, "null");
+
+    assert_visible(&server, bucket, "obj", None, Some("null")).await;
+    let real = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId={real_id}"),
+        vec![],
+    )
+    .await;
+    assert_eq!(real.status(), 200);
+    assert_eq!(&real.bytes().await.unwrap()[..], b"versioned bytes");
+}
+
+#[tokio::test]
+async fn suspended_batch_delete_writes_null_markers() {
+    let server = start_server().await;
+    let bucket = "ver-suspended-batch-delete";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "a", b"first").await;
+    put_object(&server, bucket, "b", b"second").await;
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+
+    let response = s3_request(
+        "POST",
+        &format!("{server}/{bucket}?delete"),
+        b"<Delete><Object><Key>a</Key></Object><Object><Key>b</Key></Object></Delete>".to_vec(),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    assert!(!text.contains("<Error>"), "{text}");
+
+    assert_visible(&server, bucket, "a", None, Some("null")).await;
+    assert_visible(&server, bucket, "b", None, Some("null")).await;
+}
+
+#[tokio::test]
+async fn versioned_delete_of_an_object_whose_file_is_gone() {
+    let server = start_server().await;
+    let bucket = "ver-delete-missing-file";
+    let client_url = format!("{server}/{bucket}");
+    s3_request("PUT", &client_url, vec![]).await;
+    put_object(&server, bucket, "obj", b"lost").await;
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    std::fs::remove_file(&flat_path).unwrap();
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+
+    let marker_id = delete_marker(&server, bucket, "obj").await;
+
+    assert_visible(&server, bucket, "obj", None, Some(&marker_id)).await;
+}
+
+#[tokio::test]
+async fn writeback_versioned_overwrite_leaves_version_copy_matching_cache_file() {
+    let (server, cache_dir) = start_server_with_writeback_cache().await;
+    let bucket = "ver-writeback-copy";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"v1").await;
+    let version_id = put_object(&server, bucket, "obj", b"v2").await.unwrap();
+
+    // The version file is a copy of the write's payload, so it must keep that payload's mtime
+    // for reads to be served from the cache file.
+    let cache_file = std::path::Path::new(&cache_dir)
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let version_file = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join("obj")
+        .join(format!("{version_id}.data"));
+    let cache_mtime = std::fs::metadata(&cache_file).unwrap().modified().unwrap();
+    let version_mtime = std::fs::metadata(&version_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(version_mtime, cache_mtime);
+}
+
+#[tokio::test]
+async fn deleting_the_null_delete_marker_reports_a_delete_marker() {
+    let server = start_server().await;
+    let bucket = "null-marker-delete";
+    create_versioned_bucket(&server, bucket).await;
+    set_versioning(
+        &server,
+        bucket,
+        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+    )
+    .await;
+    put_object(&server, bucket, "obj", b"body").await;
+    // A delete while suspended writes a null delete marker.
+    assert_eq!(
+        s3_request("DELETE", &format!("{server}/{bucket}/obj"), vec![])
+            .await
+            .status(),
+        204
+    );
+
+    let response = s3_request(
+        "DELETE",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(response.status(), 204);
+    assert_eq!(response.headers()["x-amz-delete-marker"], "true");
 }
 
 #[tokio::test]
@@ -681,4 +1210,39 @@ async fn test_old_multipart_version_part_number_reads_that_version() {
         assert_eq!(part.headers()["x-amz-version-id"], multipart_version);
         assert_eq!(part.bytes().await.unwrap().as_ref(), expected.as_slice());
     }
+}
+
+#[tokio::test]
+async fn null_version_range_and_copy_read_the_null_version() {
+    let server = start_server().await;
+    let bucket = "ver-null-range";
+    s3_request("PUT", &format!("{server}/{bucket}"), vec![]).await;
+    put_object(&server, bucket, "obj", b"old bytes").await;
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    let null_url = format!("{server}/{bucket}/obj?versionId=null");
+
+    // Read once while the null is current, then again once a newer version has replaced it.
+    for replaced in [false, true] {
+        if replaced {
+            put_object(&server, bucket, "obj", b"new bytes").await;
+        }
+        let range =
+            s3_request_with_headers("GET", &null_url, vec![], vec![("range", "bytes=0-2")]).await;
+        assert_eq!(range.status(), 206, "replaced: {replaced}");
+        assert_eq!(&range.bytes().await.unwrap()[..], b"old");
+    }
+
+    let copy = s3_request_with_headers(
+        "PUT",
+        &format!("{server}/{bucket}/restored"),
+        vec![],
+        vec![(
+            "x-amz-copy-source",
+            &format!("/{bucket}/obj?versionId=null"),
+        )],
+    )
+    .await;
+    assert_eq!(copy.status(), 200);
+    let restored = s3_request("GET", &format!("{server}/{bucket}/restored"), vec![]).await;
+    assert_eq!(&restored.bytes().await.unwrap()[..], b"old bytes");
 }
