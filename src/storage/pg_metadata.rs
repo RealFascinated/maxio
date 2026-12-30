@@ -580,11 +580,12 @@ impl MetadataStore for PgMetadataStore {
         bucket: &str,
         key: &str,
         version_id: &str,
-    ) -> Result<(), StorageError> {
-        meta_op!(self, "delete_object_version_meta", {
-            repos::delete_object_version(&self.ctx, bucket, key, version_id).await?;
-            Ok(())
-        })
+    ) -> Result<bool, StorageError> {
+        meta_op!(
+            self,
+            "delete_object_version_meta",
+            repos::delete_object_version(&self.ctx, bucket, key, version_id).await
+        )
     }
 
     async fn delete_object_versions_batch(
@@ -634,15 +635,15 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn update_current_after_delete(
+    async fn remove_current_object_meta(
         &self,
         bucket: &str,
         key: &str,
     ) -> Result<(), StorageError> {
         meta_op!(
             self,
-            "update_current_after_delete",
-            repos::update_current_after_delete(&self.ctx, bucket, key).await
+            "remove_current_object_meta",
+            repos::remove_current_object(&self.ctx, bucket, key).await
         )
     }
 

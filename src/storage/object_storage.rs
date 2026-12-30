@@ -361,7 +361,9 @@ impl ObjectStorage {
         let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
             HashMap::new();
 
-        if prep.versioning {
+        // Explicit version ids address object_versions rows in any versioning state, so they
+        // take the version path even when versioning is suspended or never enabled.
+        if prep.versioning || objects.iter().any(|obj| obj.version_id.is_some()) {
             let mut version_pairs = Vec::new();
             let mut marker_keys = Vec::new();
 
@@ -398,8 +400,8 @@ impl ObjectStorage {
                 self.blobs
                     .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
                     .await?;
-                for (key, vid, was_current) in &deleted {
-                    if *was_current {
+                for (key, vid, current_changed) in &deleted {
+                    if *current_changed {
                         current_keys.insert(key.clone());
                     }
                     results.insert(
@@ -411,7 +413,6 @@ impl ObjectStorage {
                     );
                 }
                 for key in current_keys {
-                    self.meta.update_current_after_delete(bucket, &key).await?;
                     self.sync_current_blobs_after_version_change(bucket, &key)
                         .await?;
                 }
@@ -1184,9 +1185,8 @@ impl Storage for ObjectStorage {
                 }
                 Err(e) => return Err(e),
             };
-            self.meta.delete_object_meta(bucket, key).await?;
+            self.meta.remove_current_object_meta(bucket, key).await?;
             self.blobs.unlink_object(bucket, key).await?;
-            self.meta.update_current_after_delete(bucket, key).await?;
             self.sync_current_blobs_after_version_change(bucket, key)
                 .await?;
             return Ok(DeleteResult {
@@ -1199,15 +1199,17 @@ impl Storage for ObjectStorage {
             .meta
             .get_object_version_meta(bucket, key, version_id)
             .await?;
-        self.meta
+        let current_changed = self
+            .meta
             .delete_object_version_meta(bucket, key, version_id)
             .await?;
         self.blobs
             .unlink_version_blobs(bucket, key, version_id)
             .await?;
-        self.meta.update_current_after_delete(bucket, key).await?;
-        self.sync_current_blobs_after_version_change(bucket, key)
-            .await?;
+        if current_changed {
+            self.sync_current_blobs_after_version_change(bucket, key)
+                .await?;
+        }
 
         Ok(DeleteResult {
             version_id: Some(version_id.to_string()),
