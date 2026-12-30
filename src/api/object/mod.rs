@@ -11,7 +11,7 @@ pub use delete::parse_delete_objects_xml;
 pub(crate) use delete::{delete_object, delete_objects};
 pub use get::{get_object, head_object};
 pub use post::post_object;
-pub use put::put_object;
+pub use put::{put_object, side_rows_from_headers};
 
 use crate::error::S3Error;
 use crate::storage::StorageError;

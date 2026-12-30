@@ -23,6 +23,7 @@ type UploadRow = (
     String,
     chrono::DateTime<Utc>,
     Option<String>,
+    serde_json::Value,
 );
 
 fn multipart_db_err(upload_id: &str, e: DieselError) -> StorageError {
@@ -47,6 +48,7 @@ async fn load_multipart_upload_row(
             multipart_uploads::content_type,
             multipart_uploads::initiated,
             multipart_uploads::checksum_algorithm,
+            multipart_uploads::side_rows,
         ))
         .first(conn)
         .await
@@ -64,6 +66,7 @@ fn row_to_multipart_meta(upload_id: &str, row: UploadRow) -> MultipartUploadMeta
         content_type: row.2,
         initiated: format_ts(row.3),
         checksum_algorithm: row.4.and_then(|s| ChecksumAlgorithm::from_header_str(&s)),
+        side_rows: serde_json::from_value(row.5).unwrap_or_default(),
     }
 }
 
@@ -117,6 +120,7 @@ pub async fn insert_multipart_upload(
             multipart_uploads::content_type.eq(&meta.content_type),
             multipart_uploads::initiated.eq(initiated),
             multipart_uploads::checksum_algorithm.eq(meta.checksum_algorithm.map(|a| a.db_name())),
+            multipart_uploads::side_rows.eq(serde_json::to_value(&meta.side_rows)?),
         ))
         .execute(&mut conn)
         .await
@@ -284,6 +288,7 @@ pub async fn list_multipart_uploads(
             multipart_uploads::content_type,
             multipart_uploads::initiated,
             multipart_uploads::checksum_algorithm,
+            multipart_uploads::side_rows,
         ))
         .load(&mut conn)
         .await
@@ -291,12 +296,21 @@ pub async fn list_multipart_uploads(
 
     Ok(rows
         .into_iter()
-        .map(|(upload_id, key, content_type, initiated, algorithm)| {
-            row_to_multipart_meta(
-                &upload_id,
-                (bucket.to_string(), key, content_type, initiated, algorithm),
-            )
-        })
+        .map(
+            |(upload_id, key, content_type, initiated, algorithm, side_rows)| {
+                row_to_multipart_meta(
+                    &upload_id,
+                    (
+                        bucket.to_string(),
+                        key,
+                        content_type,
+                        initiated,
+                        algorithm,
+                        side_rows,
+                    ),
+                )
+            },
+        )
         .collect())
 }
 

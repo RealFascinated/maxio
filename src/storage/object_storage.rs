@@ -1188,6 +1188,7 @@ impl ObjectStorage {
         written.checksum_value = checksum_value.clone();
 
         let part_sizes: Vec<u64> = selected.iter().map(|p| p.size).collect();
+        let side_rows = upload_meta.side_rows;
         // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
         let object_meta = ObjectMeta {
             key: upload_meta.key.clone(),
@@ -1197,12 +1198,12 @@ impl ObjectStorage {
             last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
-            acl: None,
+            acl: side_rows.acl,
             version_id: None,
             is_delete_marker: false,
             checksum_algorithm,
             checksum_value: checksum_value.clone(),
-            tags: None,
+            tags: side_rows.tags,
             part_sizes: Some(part_sizes),
             compressed_size: written.compressed_size,
         };
@@ -1969,6 +1970,7 @@ impl Storage for ObjectStorage {
         key: &str,
         content_type: &str,
         checksum_algorithm: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<MultipartUploadMeta, StorageError> {
         let t = std::time::Instant::now();
         let result = async {
@@ -1984,6 +1986,7 @@ impl Storage for ObjectStorage {
                 content_type: content_type.to_string(),
                 initiated: Self::now_ts(),
                 checksum_algorithm,
+                side_rows,
             };
             self.meta.create_multipart_upload(&meta).await?;
             Ok(meta)

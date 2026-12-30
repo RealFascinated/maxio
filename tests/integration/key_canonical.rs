@@ -100,7 +100,13 @@ async fn test_non_canonical_keys_are_rejected_on_storage_create_paths() {
         assert!(
             matches!(
                 storage
-                    .create_multipart_upload("keys-bucket", key, "text/plain", None)
+                    .create_multipart_upload(
+                        "keys-bucket",
+                        key,
+                        "text/plain",
+                        None,
+                        maxio::storage::ObjectSideRows::default()
+                    )
                     .await,
                 Err(StorageError::InvalidKey(_))
             ),
