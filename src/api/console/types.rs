@@ -1,12 +1,10 @@
+use crate::api::body::stream_body;
+use crate::storage::{ByteStream, ObjectMeta, StorageError};
 use axum::{
     Json,
-    body::Body,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use tokio_util::io::ReaderStream;
-
-use crate::storage::{ByteStream, ObjectMeta, StorageError};
 
 use super::error::{ConsoleError, error_response};
 
@@ -134,8 +132,7 @@ impl ObjectGetResult {
 pub(crate) fn attachment_response(key: &str, reader: ByteStream, meta: &ObjectMeta) -> Response {
     let filename = key.rsplit('/').next().unwrap_or(key);
     let safe_filename = sanitize_filename(filename);
-    let stream = ReaderStream::with_capacity(reader, 256 * 1024);
-    let body = Body::from_stream(stream);
+    let body = stream_body(reader, meta.size);
 
     Response::builder()
         .status(StatusCode::OK)

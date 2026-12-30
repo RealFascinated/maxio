@@ -1,5 +1,6 @@
 pub mod acl;
 pub mod authz;
+pub(crate) mod body;
 pub mod bucket;
 pub mod console;
 pub mod cors;
