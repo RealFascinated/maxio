@@ -8,7 +8,10 @@ use diesel::prelude::*;
 use diesel::sql_types::Bool;
 use diesel_async::RunQueryDsl;
 
-use super::listing::{DELIMITED_SCAN_BATCH, delimited_common_prefix, key_contains, list_objects_page};
+use super::listing::{
+    DELIMITED_SCAN_BATCH, KeyStart, delimited_common_prefix, first_key_past_folder, key_contains,
+    list_key_batch, next_batch_start,
+};
 use super::objects::{ObjectRow, row_into_read_meta};
 use super::{db_err, get_conn, resolve_bucket_id};
 
@@ -151,17 +154,16 @@ async fn list_delimited_prefixes(
     use std::collections::BTreeSet;
 
     let mut prefix_set = BTreeSet::new();
-    let mut cursor = None;
+    let mut start: Option<KeyStart> = None;
 
     loop {
-        let (batch, truncated, next) = list_objects_page(
+        let (batch, truncated) = list_key_batch(
             ctx,
             bucket_name,
             prefix,
-            cursor.as_deref(),
+            start.as_ref(),
             DELIMITED_SCAN_BATCH,
             search,
-            SortOrder::Asc,
         )
         .await?;
 
@@ -169,16 +171,24 @@ async fn list_delimited_prefixes(
             break;
         }
 
-        for obj in &batch {
-            if let Some(common) = delimited_common_prefix(&obj.key, prefix, delimiter) {
-                prefix_set.insert(common);
+        let mut index = 0;
+        while index < batch.len() {
+            match delimited_common_prefix(&batch[index].key, prefix, delimiter) {
+                Some(common) => {
+                    index = first_key_past_folder(&batch, index, &common);
+                    prefix_set.insert(common);
+                }
+                None => index += 1,
             }
         }
 
         if !truncated {
             break;
         }
-        cursor = next;
+        start = match next_batch_start(&batch, prefix, delimiter) {
+            Some(next) => Some(next),
+            None => break,
+        };
     }
 
     let mut prefixes: Vec<String> = prefix_set.into_iter().collect();

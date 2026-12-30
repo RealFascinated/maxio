@@ -1,6 +1,6 @@
 use super::console_list_sort;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use crate::db::DbContext;
 use crate::db::schema::objects;
@@ -17,6 +17,13 @@ use super::{db_err, get_conn, resolve_bucket_id};
 pub use console_list_sort::{ConsoleListSort, SortOrder, is_file_cursor};
 
 pub(crate) const DELIMITED_SCAN_BATCH: usize = 200;
+
+/// Where a key-ordered batch begins: strictly after a key (a continuation token) or at a key (a
+/// seek past a folder to the first key that follows it).
+pub(super) enum KeyStart {
+    After(String),
+    From(String),
+}
 
 /// True when `key` is a direct file at `prefix` with `delimiter` (not a folder marker or nested path).
 pub fn delimited_direct_file(key: &str, prefix: &str, delimiter: &str) -> bool {
@@ -35,18 +42,16 @@ pub fn delimited_common_prefix(key: &str, prefix: &str, delimiter: &str) -> Opti
     if !key.starts_with(prefix) {
         return None;
     }
-    if key.ends_with('/') {
-        if key != prefix {
-            return Some(key.to_string());
-        }
-        return None;
-    }
     let suffix = &key[prefix.len()..];
     if let Some(pos) = suffix.find(delimiter) {
         let common = format!("{}{}", prefix, &suffix[..pos + delimiter.len()]);
         if common != prefix {
             return Some(common);
         }
+    }
+    // A folder marker without a delimiter below `prefix` is its own entry.
+    if key.ends_with('/') && key != prefix {
+        return Some(key.to_string());
     }
     None
 }
@@ -99,6 +104,8 @@ pub(super) fn key_contains(
     Box::new(sql::<Bool>("key COLLATE \"default\" ILIKE ").bind::<Text, _>(pattern))
 }
 
+/// Largest key under `key_prefix`, used as the continuation token when a page stops right after a
+/// folder: every key the folder covers is then at or before the token.
 pub async fn max_key_under_prefix(
     ctx: &DbContext,
     bucket_name: &str,
@@ -174,6 +181,74 @@ pub async fn list_objects_page(
     Ok((metas, truncated, next_key))
 }
 
+/// Reads up to `max_keys` objects in ascending key order from `start` (or the start of `prefix`),
+/// with `search` applied. Returns the objects and whether more matching keys follow them.
+pub(super) async fn list_key_batch(
+    ctx: &DbContext,
+    bucket_name: &str,
+    prefix: &str,
+    start: Option<&KeyStart>,
+    max_keys: usize,
+    search: Option<&str>,
+) -> Result<(Vec<ObjectMeta>, bool), StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    let mut query = filter_key_prefix(
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .into_boxed(),
+        prefix,
+    );
+    query = match start {
+        Some(KeyStart::After(marker)) => query.filter(objects::key.gt(marker.as_str())),
+        Some(KeyStart::From(lower)) => query.filter(objects::key.ge(lower.as_str())),
+        None => query,
+    };
+    if let Some(q) = search.filter(|s| !s.is_empty()) {
+        query = query.filter(key_contains(q));
+    }
+
+    let rows: Vec<ObjectRow> = query
+        .order(objects::key.asc())
+        .limit(max_keys.saturating_add(1) as i64)
+        .select(ObjectRow::as_select())
+        .load(&mut conn)
+        .await
+        .map_err(db_err)?;
+
+    let truncated = rows.len() > max_keys;
+    let metas = rows
+        .into_iter()
+        .take(max_keys)
+        .map(row_into_read_meta)
+        .collect();
+    Ok((metas, truncated))
+}
+
+/// Where the batch after a fully read `batch` starts, or `None` when no key can follow it. When the
+/// last key is inside a folder, the folder's remaining keys are skipped by seeking to its end.
+pub(super) fn next_batch_start(
+    batch: &[ObjectMeta],
+    prefix: &str,
+    delimiter: &str,
+) -> Option<KeyStart> {
+    let last_key = &batch.last()?.key;
+    match delimited_common_prefix(last_key, prefix, delimiter) {
+        Some(folder) => prefix_upper_bound(&folder).map(KeyStart::From),
+        None => Some(KeyStart::After(last_key.clone())),
+    }
+}
+
+/// Index of the first entry at or after `from` whose key is not under `folder`. Keys under a
+/// folder are contiguous in byte order, so this is where the folder's keys in `batch` end.
+pub(super) fn first_key_past_folder(batch: &[ObjectMeta], from: usize, folder: &str) -> usize {
+    batch[from..]
+        .iter()
+        .position(|object| !object.key.starts_with(folder))
+        .map_or(batch.len(), |offset| from + offset)
+}
+
 /// List objects collapsed by `delimiter`, skipping entire subtrees after each common prefix.
 pub async fn list_objects_delimited_page(
     ctx: &DbContext,
@@ -195,7 +270,6 @@ pub async fn list_objects_delimited_page(
             start_after,
             max_keys,
             search,
-            SortOrder::Asc,
         )
         .await;
     }
@@ -214,15 +288,8 @@ pub async fn list_objects_delimited_page(
     .await
 }
 
-/// Where the next page resumes (exclusive): the furthest of the last handled key and the largest
-/// key of the last emitted folder, so a folder split across pages is never emitted twice.
-fn resume_after(handled: Option<&str>, covered: Option<&str>) -> Option<String> {
-    match (handled, covered) {
-        (Some(handled), Some(covered)) => Some(handled.max(covered).to_string()),
-        (handled, covered) => handled.or(covered).map(str::to_string),
-    }
-}
-
+/// Ascending key scan that emits files and folders in key order. Each folder is skipped by seeking
+/// past its last key, so the cost follows the entries returned, not the objects inside folders.
 async fn list_objects_delimited_page_key_scan(
     ctx: &DbContext,
     bucket_name: &str,
@@ -231,24 +298,25 @@ async fn list_objects_delimited_page_key_scan(
     start_after: Option<&str>,
     max_keys: usize,
     search: Option<&str>,
-    order: SortOrder,
 ) -> Result<DelimitedListPage, StorageError> {
     let mut files = Vec::new();
     let mut prefix_set = BTreeSet::new();
-    let mut prefix_max_keys: HashMap<String, String> = HashMap::new();
-    let mut cursor = start_after.map(str::to_string);
-    let mut covered_through: Option<String> = None;
+    let mut start = start_after
+        .filter(|marker| !marker.is_empty())
+        .map(|marker| KeyStart::After(marker.to_string()));
+    // The folder whose keys were just skipped. Until a file is handled, a continuation token must
+    // land after the folder's last key, not after the last key read.
+    let mut open_folder: Option<String> = None;
     let mut next_continuation = None;
 
-    'outer: loop {
-        let (batch, batch_truncated, _) = list_objects_page(
+    loop {
+        let (batch, batch_truncated) = list_key_batch(
             ctx,
             bucket_name,
             prefix,
-            cursor.as_deref(),
+            start.as_ref(),
             DELIMITED_SCAN_BATCH,
             search,
-            order,
         )
         .await?;
 
@@ -256,57 +324,47 @@ async fn list_objects_delimited_page_key_scan(
             break;
         }
 
-        let mut i = 0;
-        while i < batch.len() {
-            if files.len() + prefix_set.len() >= max_keys {
-                // batch[i] is unread, so the page resumes right after the last handled key.
-                let handled = if i == 0 {
-                    cursor.as_deref()
-                } else {
-                    Some(batch[i - 1].key.as_str())
-                };
-                next_continuation = resume_after(handled, covered_through.as_deref());
-                break 'outer;
+        let mut index = 0;
+        while index < batch.len() && files.len() + prefix_set.len() < max_keys {
+            let key = batch[index].key.as_str();
+            if delimited_direct_file(key, prefix, delimiter) {
+                files.push(batch[index].clone());
+                open_folder = None;
+                index += 1;
+            } else if let Some(common) = delimited_common_prefix(key, prefix, delimiter) {
+                index = first_key_past_folder(&batch, index, &common);
+                open_folder = Some(common.clone());
+                prefix_set.insert(common);
+            } else {
+                index += 1;
             }
-
-            let obj = &batch[i];
-            if delimited_direct_file(&obj.key, prefix, delimiter) {
-                files.push(obj.clone());
-                i += 1;
-                continue;
-            }
-
-            if let Some(common) = delimited_common_prefix(&obj.key, prefix, delimiter) {
-                prefix_set.insert(common.clone());
-                let max_key = match prefix_max_keys.get(&common) {
-                    Some(key) => key.clone(),
-                    None => {
-                        let key = max_key_under_prefix(ctx, bucket_name, &common)
-                            .await?
-                            .unwrap_or_else(|| obj.key.clone());
-                        prefix_max_keys.insert(common.clone(), key.clone());
-                        key
-                    }
-                };
-                covered_through = Some(max_key.clone());
-                i += 1;
-                while i < batch.len() && batch[i].key <= max_key {
-                    i += 1;
-                }
-                continue;
-            }
-
-            i += 1;
         }
 
         if files.len() + prefix_set.len() >= max_keys {
-            let last_key = batch.last().map(|o| o.key.as_str());
-            let resume = resume_after(last_key, covered_through.as_deref());
-            // A truncated batch proves more keys only if the resume point is its last key.
-            let more = if batch_truncated && resume.as_deref() == last_key {
+            // batch[index] is unread (or the batch is spent), so the page resumes right after the
+            // last handled key, or after the open folder's last key.
+            let handled = match index.checked_sub(1) {
+                Some(last_index) => Some(batch[last_index].key.clone()),
+                None => match &start {
+                    Some(KeyStart::After(marker)) => Some(marker.clone()),
+                    _ => None,
+                },
+            };
+            let resume = match &open_folder {
+                Some(folder) => Some(
+                    max_key_under_prefix(ctx, bucket_name, folder)
+                        .await?
+                        .unwrap_or_else(|| folder.clone()),
+                ),
+                None => handled,
+            };
+            // A pending entry proves more keys; otherwise the batch's truncation or a probe does.
+            let more = if index < batch.len() {
                 true
+            } else if open_folder.is_none() {
+                batch_truncated
             } else {
-                has_keys_after(ctx, bucket_name, prefix, resume.as_deref(), search, order).await?
+                has_keys_after(ctx, bucket_name, prefix, resume.as_deref(), search).await?
             };
             if more {
                 next_continuation = resume;
@@ -317,7 +375,10 @@ async fn list_objects_delimited_page_key_scan(
         if !batch_truncated {
             break;
         }
-        cursor = batch.last().map(|o| o.key.clone());
+        start = match next_batch_start(&batch, prefix, delimiter) {
+            Some(next) => Some(next),
+            None => break,
+        };
     }
 
     Ok(DelimitedListPage {
@@ -333,9 +394,8 @@ async fn has_keys_after(
     prefix: &str,
     after: Option<&str>,
     search: Option<&str>,
-    order: SortOrder,
 ) -> Result<bool, StorageError> {
-    let (objects, _, _) =
-        list_objects_page(ctx, bucket_name, prefix, after, 1, search, order).await?;
+    let start = after.map(|key| KeyStart::After(key.to_string()));
+    let (objects, _) = list_key_batch(ctx, bucket_name, prefix, start.as_ref(), 1, search).await?;
     Ok(!objects.is_empty())
 }
