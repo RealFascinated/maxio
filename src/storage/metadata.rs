@@ -197,12 +197,14 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<ObjectMeta, StorageError>;
+    /// Deletes one version and repoints the current object in the same transaction. Returns
+    /// whether the current object changed, so callers only resync blobs when it did.
     async fn delete_object_version_meta(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
-    ) -> Result<(), StorageError>;
+    ) -> Result<bool, StorageError>;
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
@@ -221,11 +223,10 @@ pub trait MetadataStore: Send + Sync {
         version_id_marker: Option<&str>,
         max_keys: usize,
     ) -> Result<crate::db::repos::VersionsPage, StorageError>;
-    async fn update_current_after_delete(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError>;
+    /// Removes the current object row and promotes the newest remaining entry (delete markers
+    /// included) in one transaction.
+    async fn remove_current_object_meta(&self, bucket: &str, key: &str)
+    -> Result<(), StorageError>;
 
     async fn create_multipart_upload(&self, meta: &MultipartUploadMeta)
     -> Result<(), StorageError>;

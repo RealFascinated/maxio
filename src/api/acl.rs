@@ -1,51 +1,42 @@
-use std::collections::HashMap;
-
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::api::authz::{check_bucket_access, check_object_access, load_bucket_auth};
+use crate::api::bucket::bucket_error;
 use crate::error::S3Error;
 use crate::iam::acl::{Acl, CannedAcl};
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
-use crate::xml::{response::to_xml, types::*};
+use crate::xml::{
+    response::{to_xml, xml_response},
+    types::*,
+};
 
 pub async fn handle_bucket_get_acl(
     state: AppState,
     bucket: String,
-    params: HashMap<String, String>,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    if !params.contains_key("acl") {
-        return Err(S3Error::invalid_argument("Missing acl query parameter"));
-    }
     check_bucket_access(&state, &principal, &bucket, "s3:GetBucketAcl").await?;
     let acl = state
         .storage
         .get_bucket_acl(&bucket)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            e => S3Error::internal(e),
-        })?;
+        .map_err(bucket_error(&bucket))?;
     acl_to_response(acl)
 }
 
 pub async fn handle_bucket_put_acl(
     state: AppState,
     bucket: String,
-    params: HashMap<String, String>,
     headers: HeaderMap,
     body: Body,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    if !params.contains_key("acl") {
-        return Err(S3Error::invalid_argument("Missing acl query parameter"));
-    }
     let ctx = check_bucket_access(&state, &principal, &bucket, "s3:PutBucketAcl").await?;
     let acl = parse_acl_input(
         &headers,
@@ -61,22 +52,15 @@ pub async fn handle_bucket_put_acl(
         .put_bucket_acl(&bucket, acl)
         .await
         .map_err(S3Error::internal)?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub async fn handle_object_get_acl(
     state: AppState,
     bucket: String,
     key: String,
-    params: HashMap<String, String>,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    if !params.contains_key("acl") {
-        return Err(S3Error::invalid_argument("Missing acl query parameter"));
-    }
     check_object_access(&state, &principal, &bucket, &key, "s3:GetObjectAcl").await?;
     let acl = state
         .storage
@@ -93,14 +77,10 @@ pub async fn handle_object_put_acl(
     state: AppState,
     bucket: String,
     key: String,
-    params: HashMap<String, String>,
     headers: HeaderMap,
     body: Body,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    if !params.contains_key("acl") {
-        return Err(S3Error::invalid_argument("Missing acl query parameter"));
-    }
     let ctx = check_object_access(&state, &principal, &bucket, &key, "s3:PutObjectAcl").await?;
     let acl = parse_acl_input(
         &headers,
@@ -119,13 +99,10 @@ pub async fn handle_object_put_acl(
             StorageError::NotFound(_) => S3Error::no_such_key(&key),
             e => S3Error::internal(e),
         })?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
-pub async fn parse_canned_acl_header(
+fn parse_canned_acl_header(
     headers: &HeaderMap,
     owner_id: &str,
     owner_display_name: &str,
@@ -159,9 +136,7 @@ async fn parse_acl_input(
         owner_display_name,
         bucket_owner_id,
         bucket_owner_display_name,
-    )
-    .await?
-    {
+    )? {
         return Ok(acl);
     }
 
@@ -247,11 +222,7 @@ fn acl_to_response(acl: Acl) -> Result<Response<Body>, S3Error> {
         },
     };
     let xml = to_xml(&xml_acl).map_err(S3Error::internal)?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub async fn apply_create_bucket_acl(
@@ -261,9 +232,7 @@ pub async fn apply_create_bucket_acl(
     owner_id: &str,
     owner_display_name: &str,
 ) -> Result<(), S3Error> {
-    if let Some(acl) =
-        parse_canned_acl_header(headers, owner_id, owner_display_name, None, None).await?
-    {
+    if let Some(acl) = parse_canned_acl_header(headers, owner_id, owner_display_name, None, None)? {
         state
             .storage
             .put_bucket_acl(bucket, acl)
@@ -288,9 +257,7 @@ pub async fn apply_put_object_acl(
         owner_display_name,
         Some(&ctx.owner_id),
         Some(&ctx.owner_display_name),
-    )
-    .await?
-    {
+    )? {
         state
             .storage
             .put_object_acl(bucket, key, acl)

@@ -39,34 +39,18 @@ pub async fn authorize(
         .map_err(S3Error::internal)?;
 
     let bucket_policy = bucket_policy_json.and_then(|j| parse_policy_json(j).ok());
+    let acl = object_acl.or(bucket_acl);
 
-    match evaluate(
+    if allowed(
         principal,
         action,
         resource,
         &identity_policies,
         bucket_policy.as_ref(),
+        acl,
     ) {
-        AuthDecision::Allow => return Ok(()),
-        AuthDecision::Deny => return Err(S3Error::access_denied("Access Denied")),
-        AuthDecision::NoMatch => {}
+        return Ok(());
     }
-
-    // Fall back to ACL checks
-    let acl = object_acl.or(bucket_acl);
-    if let Some(acl) = acl {
-        if let Some(perm) = action_to_acl_permission(action) {
-            if acl_allows(acl, principal, perm) {
-                return Ok(());
-            }
-        }
-    }
-
-    // Bucket owner gets implicit full control (MinIO-style)
-    if action.starts_with("s3:") {
-        // Handled via owner checks in handlers when needed
-    }
-
     Err(S3Error::access_denied("Access Denied"))
 }
 
@@ -79,22 +63,18 @@ pub fn authorize_anonymous(
 ) -> Result<(), S3Error> {
     let principal = Principal::anonymous();
     let bucket_policy = bucket_policy_json.and_then(|j| parse_policy_json(j).ok());
-
-    match evaluate(&principal, action, resource, &[], bucket_policy.as_ref()) {
-        AuthDecision::Allow => return Ok(()),
-        AuthDecision::Deny => return Err(S3Error::access_denied("Access Denied")),
-        AuthDecision::NoMatch => {}
-    }
-
     let acl = object_acl.or(bucket_acl);
-    if let Some(acl) = acl {
-        if let Some(perm) = action_to_acl_permission(action) {
-            if acl_allows(acl, &principal, perm) {
-                return Ok(());
-            }
-        }
-    }
 
+    if allowed(
+        &principal,
+        action,
+        resource,
+        &[],
+        bucket_policy.as_ref(),
+        acl,
+    ) {
+        return Ok(());
+    }
     Err(S3Error::access_denied("Access Denied"))
 }
 
@@ -106,18 +86,6 @@ pub fn anonymous_allowed(
     bucket_acl: Option<&Acl>,
 ) -> bool {
     authorize_anonymous(action, resource, bucket_policy_json, bucket_acl, None).is_ok()
-}
-
-pub fn bucket_policy_allows_anonymous_list(policy_json: Option<&str>, bucket: &str) -> bool {
-    anonymous_allowed("s3:ListBucket", &bucket_arn(bucket), policy_json, None)
-}
-
-pub fn bucket_policy_allows_anonymous_read(
-    policy_json: Option<&str>,
-    bucket: &str,
-    key: &str,
-) -> bool {
-    anonymous_allowed("s3:GetObject", &object_arn(bucket, key), policy_json, None)
 }
 
 pub async fn filter_buckets_by_access(
@@ -148,14 +116,19 @@ pub async fn filter_buckets_by_access(
         let bucket_policy = b.policy.as_deref().and_then(|j| parse_policy_json(j).ok());
         let arn = bucket_arn(&b.name);
 
-        let allowed = bucket_allowed_by_policy_or_acl(
-            principal,
-            &arn,
-            &identity_policies,
-            bucket_policy.as_ref(),
-            b.acl.as_ref(),
-        );
-        if allowed {
+        let visible = ["s3:ListBucket", "s3:GetBucketLocation"]
+            .iter()
+            .any(|action| {
+                allowed(
+                    principal,
+                    action,
+                    &arn,
+                    &identity_policies,
+                    bucket_policy.as_ref(),
+                    b.acl.as_ref(),
+                )
+            });
+        if visible {
             out.push(b);
         }
     }
@@ -172,28 +145,27 @@ async fn identity_policies(
     }
 }
 
-/// Returns true if the principal is allowed `s3:ListBucket` or `s3:GetBucketLocation`
-/// on a bucket, using pre-loaded identity policies.
-fn bucket_allowed_by_policy_or_acl(
+/// Evaluates the bucket and identity policies first: an explicit Allow or Deny is final.
+/// Only when no statement matches does the ACL decide.
+fn allowed(
     principal: &Principal,
-    arn: &str,
+    action: &str,
+    resource: &str,
     identity_policies: &[PolicyDocument],
-    bucket_policy: Option<&crate::iam::policy::PolicyDocument>,
-    bucket_acl: Option<&Acl>,
+    bucket_policy: Option<&PolicyDocument>,
+    acl: Option<&Acl>,
 ) -> bool {
-    for action in ["s3:ListBucket", "s3:GetBucketLocation"] {
-        match evaluate(principal, action, arn, identity_policies, bucket_policy) {
-            AuthDecision::Allow => return true,
-            AuthDecision::Deny => continue,
-            AuthDecision::NoMatch => {}
-        }
-        if let Some(acl) = bucket_acl {
-            if let Some(perm) = action_to_acl_permission(action) {
-                if acl_allows(acl, principal, perm) {
-                    return true;
-                }
-            }
-        }
+    match evaluate(
+        principal,
+        action,
+        resource,
+        identity_policies,
+        bucket_policy,
+    ) {
+        AuthDecision::Allow => true,
+        AuthDecision::Deny => false,
+        AuthDecision::NoMatch => acl
+            .zip(action_to_acl_permission(action))
+            .is_some_and(|(acl, permission)| acl_allows(acl, principal, permission)),
     }
-    false
 }

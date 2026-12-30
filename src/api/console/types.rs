@@ -8,7 +8,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::storage::{ByteStream, ObjectMeta, StorageError};
 
-use super::error::{ConsoleError, object_not_found_response, version_not_found_response};
+use super::error::{ConsoleError, error_response};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObjectGetOp {
@@ -24,19 +24,16 @@ pub enum ObjectDeleteOp {
     Version { version_id: String },
 }
 
-#[derive(Debug, Clone)]
-pub struct PresignResult {
-    pub url: String,
-    pub expires_secs: u64,
-}
-
 pub enum ObjectGetResult {
     Metadata(ObjectMeta),
     Attachment {
         reader: ByteStream,
         meta: ObjectMeta,
     },
-    Presign(PresignResult),
+    Presign {
+        url: String,
+        expires_secs: u64,
+    },
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -89,18 +86,18 @@ impl ObjectGetOp {
 }
 
 impl ObjectDeleteOp {
-    pub fn from_query(params: &ObjectDeleteQuery) -> Result<Self, ConsoleError> {
-        if let Some(version_id) = params
+    pub fn from_query(params: &ObjectDeleteQuery) -> Self {
+        match params
             .version_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Ok(Self::Version {
+            Some(version_id) => Self::Version {
                 version_id: version_id.to_string(),
-            });
+            },
+            None => Self::Current,
         }
-        Ok(Self::Current)
     }
 }
 
@@ -122,11 +119,11 @@ impl ObjectGetResult {
             )
                 .into_response(),
             Self::Attachment { reader, meta } => attachment_response(key, reader, &meta),
-            Self::Presign(result) => (
+            Self::Presign { url, expires_secs } => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "url": result.url,
-                    "expiresIn": result.expires_secs,
+                    "url": url,
+                    "expiresIn": expires_secs,
                 })),
             )
                 .into_response(),
@@ -161,8 +158,10 @@ pub fn sanitize_filename(name: &str) -> String {
 
 pub(crate) fn map_get_storage_error(err: StorageError) -> Response {
     match err {
-        StorageError::NotFound(_) => object_not_found_response(),
-        StorageError::VersionNotFound(_) => version_not_found_response(),
+        StorageError::NotFound(_) => error_response(StatusCode::NOT_FOUND, "Object not found"),
+        StorageError::VersionNotFound(_) => {
+            error_response(StatusCode::NOT_FOUND, "Version not found")
+        }
         other => ConsoleError::Storage(other).into_response(),
     }
 }

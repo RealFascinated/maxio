@@ -1,3 +1,4 @@
+use axum::{body::Body, http::StatusCode, response::Response};
 use quick_xml::se::to_string;
 use serde::Serialize;
 
@@ -12,13 +13,19 @@ pub fn to_xml<T: Serialize>(value: &T) -> Result<String, String> {
     ))
 }
 
+/// Builds a 200 response carrying an XML document; `body` is the already-serialized XML.
+pub fn xml_response(body: impl Into<Body>) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/xml")
+        .body(body.into())
+        .unwrap()
+}
+
 fn inject_xmlns(xml: &str) -> String {
     let Some(end) = xml.find('>') else {
         return xml.to_string();
     };
     let tag = &xml[..end];
-    if tag.contains("xmlns") {
-        return xml.to_string();
-    }
     format!("{} xmlns=\"{}\"{}", tag, S3_XMLNS, &xml[end..])
 }
