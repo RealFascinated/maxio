@@ -551,3 +551,57 @@ async fn test_console_list_buckets_non_root_access_flags() {
     // No policy and no ACL rows: the user lacks ListBucket, so the bucket is not listed at all.
     assert!(find("nr-none").is_none());
 }
+
+// Console DeleteBucket must refuse a versioned bucket that only holds history.
+#[tokio::test]
+async fn test_console_delete_bucket_rejects_version_history() {
+    let base_url = start_server().await;
+    let session = console_login(&base_url).await;
+    let bucket = "console-history-bucket";
+
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let enable = br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#;
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}?versioning", base_url),
+            enable.to_vec()
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}/file.txt", base_url),
+            b"precious".to_vec(),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        s3_request("DELETE", &format!("{}/{bucket}/file.txt", base_url), vec![])
+            .await
+            .status(),
+        204
+    );
+
+    let delete = client()
+        .delete(format!("{}/api/buckets/{bucket}", base_url))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", &*base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 409);
+
+    let head = s3_request("HEAD", &format!("{}/{bucket}", base_url), vec![]).await;
+    assert_eq!(head.status(), 200);
+}
