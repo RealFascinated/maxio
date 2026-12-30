@@ -3,6 +3,9 @@
     clippy::redundant_pattern_matching
 )]
 
+#[path = "support/postgres.rs"]
+mod postgres;
+
 #[path = "unit/checksum.rs"]
 mod checksum;
 #[path = "unit/config.rs"]

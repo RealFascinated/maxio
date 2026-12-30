@@ -1,3 +1,4 @@
+pub use crate::postgres::start_postgres;
 use maxio::config::Config;
 use maxio::iam::{IamStore, PgIamStore};
 use maxio::server::{self, AppState};
@@ -5,9 +6,6 @@ use maxio::storage::blob::BlobStorage;
 use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
 use std::sync::Arc;
 use tempfile::TempDir;
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::postgres::Postgres;
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -74,7 +72,6 @@ impl ServerHandle {
 
 pub struct TestKeepAlive {
     _dir: TempDir,
-    _postgres: testcontainers::ContainerAsync<Postgres>,
 }
 
 impl std::ops::Deref for ServerHandle {
@@ -91,20 +88,8 @@ impl std::fmt::Display for ServerHandle {
     }
 }
 
-pub async fn start_postgres() -> (testcontainers::ContainerAsync<Postgres>, String) {
-    let postgres = Postgres::default()
-        .with_tag("18-alpine")
-        .start()
-        .await
-        .unwrap();
-    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
-    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    (postgres, database_url)
-}
-
 pub async fn create_storage(data_dir: &str, database_url: &str) -> Arc<dyn Storage> {
-    maxio::db::run_migrations(database_url).await.unwrap();
-    let pool = maxio::db::create_pool(database_url, Default::default())
+    let pool = maxio::db::create_pool(database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
@@ -144,10 +129,7 @@ pub fn test_config(data_dir: String, database_url: String, default_buckets: &str
 }
 
 pub async fn test_app_state(storage: Arc<dyn Storage>, config: Arc<Config>) -> AppState {
-    maxio::db::run_migrations(&config.database_url)
-        .await
-        .unwrap();
-    let pool = maxio::db::create_pool(&config.database_url, Default::default())
+    let pool = maxio::db::create_pool(&config.database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let pool = Arc::new(pool);
@@ -187,7 +169,7 @@ pub async fn start_server() -> ServerHandle {
 pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
     let config = test_config(data_dir.clone(), database_url, "");
 
@@ -210,10 +192,7 @@ pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
     let handle = ServerHandle {
         url: base_url,
         data_dir,
-        _keep_alive: TestKeepAlive {
-            _dir: tmp,
-            _postgres: postgres,
-        },
+        _keep_alive: TestKeepAlive { _dir: tmp },
     };
     (handle, storage)
 }
@@ -221,7 +200,7 @@ pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
 pub async fn start_server_with_metrics_token() -> ServerHandle {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
     let mut config = test_config(data_dir.clone(), database_url, "");
     config.metrics_token = "metrics-test-token".into();
@@ -245,17 +224,14 @@ pub async fn start_server_with_metrics_token() -> ServerHandle {
     ServerHandle {
         url: base_url,
         data_dir,
-        _keep_alive: TestKeepAlive {
-            _dir: tmp,
-            _postgres: postgres,
-        },
+        _keep_alive: TestKeepAlive { _dir: tmp },
     }
 }
 
 pub async fn start_server_with_default_buckets(default_buckets: &str) -> ServerHandle {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
     maxio::storage::provision_default_buckets(storage.as_ref(), default_buckets).await;
@@ -281,10 +257,7 @@ pub async fn start_server_with_default_buckets(default_buckets: &str) -> ServerH
     ServerHandle {
         url: base_url,
         data_dir,
-        _keep_alive: TestKeepAlive {
-            _dir: tmp,
-            _postgres: postgres,
-        },
+        _keep_alive: TestKeepAlive { _dir: tmp },
     }
 }
 

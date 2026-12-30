@@ -11,7 +11,7 @@ use tempfile::TempDir;
 async fn test_list_objects_page_db_pagination() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -79,14 +79,13 @@ async fn test_list_objects_page_db_pagination() {
         .unwrap();
     assert_eq!(page3.objects.len(), 1);
     assert!(!page3.is_truncated);
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_list_objects_delimited_page_skips_dense_folders() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -178,15 +177,13 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
         vec!["a-file.txt", "z-file.txt"]
     );
     assert!(page.next_continuation.is_none());
-
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_put_rollback_when_publish_fails() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -232,14 +229,13 @@ async fn test_put_rollback_when_publish_fails() {
             .await
             .is_err()
     );
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_housekeeping_removes_stale_multipart_uploads() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -279,14 +275,13 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
             .iter()
             .all(|u| u.upload_id != upload_id)
     );
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_orphan_meta_scan_and_delete() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
     storage
@@ -328,7 +323,7 @@ async fn test_orphan_meta_scan_and_delete() {
     .await
     .unwrap();
 
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let blobs = BlobStorage::new(&data_dir).await.unwrap();
@@ -349,22 +344,20 @@ async fn test_orphan_meta_scan_and_delete() {
     assert_eq!(removed, 1);
 
     let blobs = BlobStorage::new(&data_dir).await.unwrap();
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let orphans = maxio::storage::orphans::scan_orphaned_meta(Arc::new(pool), &blobs, None)
         .await
         .unwrap();
     assert!(orphans.is_empty());
-
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_lifecycle_sweep_expires_current_objects() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -403,7 +396,7 @@ async fn test_lifecycle_sweep_expires_current_objects() {
         .await
         .unwrap();
 
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let mut conn = pool.get().await.unwrap();
@@ -422,15 +415,13 @@ async fn test_lifecycle_sweep_expires_current_objects() {
             .await
             .is_err()
     );
-
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_lifecycle_sweep_expires_noncurrent_versions() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     storage
@@ -480,7 +471,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
         .await
         .unwrap();
 
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let mut conn = pool.get().await.unwrap();
@@ -503,15 +494,13 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
             .is_err()
     );
     assert!(storage.head_object("lc-nc-bucket", "obj.txt").await.is_ok());
-
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_list_buckets_cold_cache_matches_per_bucket_loads() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let writer = create_storage(data_dir, &database_url).await;
     let owner_id = maxio::iam::ROOT_CANONICAL_ID;
     let owner_name = maxio::iam::ROOT_DISPLAY_NAME;
@@ -595,6 +584,4 @@ async fn test_list_buckets_cold_cache_matches_per_bucket_loads() {
             listed_bucket.name
         );
     }
-
-    let _postgres = postgres;
 }

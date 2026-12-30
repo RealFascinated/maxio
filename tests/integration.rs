@@ -7,6 +7,8 @@
 
 #[path = "integration/common.rs"]
 mod common;
+#[path = "support/postgres.rs"]
+mod postgres;
 
 #[path = "integration/acl.rs"]
 mod acl;
