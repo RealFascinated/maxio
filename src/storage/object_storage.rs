@@ -19,9 +19,8 @@ use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
 /// rewrite all swap a payload file and its metadata row, which must not interleave.
-/// Keys share a fixed set of stripes, so unrelated keys rarely contend.
-/// Striped read-write locks keyed by (bucket, key). Hashing collisions only add contention, never
-/// deadlock, because `lock_many` takes stripes in order.
+/// Keys share a fixed set of stripes, so unrelated keys rarely contend. Collisions only add
+/// contention, never deadlock, because `lock_many` takes stripes in order.
 pub(super) struct KeyLocks {
     stripes: Vec<tokio::sync::RwLock<()>>,
 }
