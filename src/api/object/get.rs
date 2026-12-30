@@ -13,13 +13,46 @@ use crate::api::{acl, multipart};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::StorageError;
+use crate::storage::{ObjectMeta, StorageError};
 
 use super::conditions::{
     ConditionalResult, check_conditions, not_modified_response, parse_range, to_http_date,
 };
+use super::object_error;
 use super::tagging::get_object_tagging;
 use crate::storage::checksum::add_checksum_header_from_meta;
+
+/// Resolves a 1-based multipart `partNumber` to its (offset, length, total parts) within the object.
+fn part_range(meta: &ObjectMeta, part_number: u32) -> Result<(u64, u64, usize), S3Error> {
+    let part_sizes = meta
+        .part_sizes
+        .as_ref()
+        .ok_or_else(|| S3Error::invalid_argument("object is not a multipart upload"))?;
+    let idx = (part_number as usize)
+        .checked_sub(1)
+        .ok_or_else(|| S3Error::invalid_argument("partNumber must be >= 1"))?;
+    if idx >= part_sizes.len() {
+        return Err(S3Error::invalid_argument("partNumber exceeds total parts"));
+    }
+    let offset: u64 = part_sizes[..idx].iter().sum();
+    let length = part_sizes[idx];
+    Ok((offset, length, part_sizes.len()))
+}
+
+/// Headers shared by full-object GET and HEAD responses; the caller attaches the body.
+fn object_headers(meta: &ObjectMeta) -> axum::http::response::Builder {
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", &meta.content_type)
+        .header("Content-Length", meta.size.to_string())
+        .header("Accept-Ranges", "bytes")
+        .header("ETag", &meta.etag)
+        .header("Last-Modified", to_http_date(&meta.last_modified));
+    if let Some(vid) = &meta.version_id {
+        builder = builder.header("x-amz-version-id", vid.as_str());
+    }
+    add_checksum_header_from_meta(builder, meta)
+}
 
 pub async fn get_object(
     State(state): State<AppState>,
@@ -55,24 +88,8 @@ pub async fn get_object(
             .storage
             .head_object(&bucket, &key)
             .await
-            .map_err(|e| match e {
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?;
-        let part_sizes = meta
-            .part_sizes
-            .as_ref()
-            .ok_or_else(|| S3Error::invalid_argument("object is not a multipart upload"))?;
-        let idx = (part_num as usize)
-            .checked_sub(1)
-            .ok_or_else(|| S3Error::invalid_argument("partNumber must be >= 1"))?;
-        if idx >= part_sizes.len() {
-            return Err(S3Error::invalid_argument("partNumber exceeds total parts"));
-        }
-        let offset: u64 = part_sizes[..idx].iter().sum();
-        let length = part_sizes[idx];
-        let total_parts = part_sizes.len();
+            .map_err(|error| object_error(error, &key, None))?;
+        let (offset, length, total_parts) = part_range(&meta, part_num)?;
 
         let reader = state
             .storage
@@ -107,11 +124,7 @@ pub async fn get_object(
             .storage
             .head_object(&bucket, &key)
             .await
-            .map_err(|e| match e {
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?;
+            .map_err(|error| object_error(error, &key, None))?;
 
         // Evaluate conditional headers before streaming any bytes
         if let Some(result) = check_conditions(&headers, &meta) {
@@ -164,27 +177,17 @@ pub async fn get_object(
             .storage
             .get_object_version(&bucket, &key, version_id)
             .await
-            .map_err(|e| match e {
-                StorageError::VersionNotFound(_) => S3Error::no_such_version(version_id),
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?
+            .map_err(|error| object_error(error, &key, Some(version_id)))?
     } else {
         state
             .storage
             .get_object(&bucket, &key)
             .await
-            .map_err(|e| match e {
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?
+            .map_err(|error| object_error(error, &key, None))?
     };
 
     // Evaluate conditional headers before opening the stream
     if let Some(result) = check_conditions(&headers, &meta) {
-        drop(reader);
         return match result {
             ConditionalResult::NotModified => Ok(not_modified_response(&meta)),
             ConditionalResult::PreconditionFailed => Err(S3Error::precondition_failed()),
@@ -194,18 +197,7 @@ pub async fn get_object(
     let stream = ReaderStream::with_capacity(reader, 256 * 1024);
     let body = Body::from_stream(stream);
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", &meta.content_type)
-        .header("Content-Length", meta.size.to_string())
-        .header("Accept-Ranges", "bytes")
-        .header("ETag", &meta.etag)
-        .header("Last-Modified", to_http_date(&meta.last_modified));
-    if let Some(vid) = &meta.version_id {
-        builder = builder.header("x-amz-version-id", vid.as_str());
-    }
-    builder = add_checksum_header_from_meta(builder, &meta);
-    Ok(builder.body(body).unwrap())
+    Ok(object_headers(&meta).body(body).unwrap())
 }
 
 pub async fn head_object(
@@ -228,22 +220,13 @@ pub async fn head_object(
             .storage
             .head_object_version(&bucket, &key, version_id)
             .await
-            .map_err(|e| match e {
-                StorageError::VersionNotFound(_) => S3Error::no_such_version(version_id),
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?
+            .map_err(|error| object_error(error, &key, Some(version_id)))?
     } else {
         state
             .storage
             .head_object(&bucket, &key)
             .await
-            .map_err(|e| match e {
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                _ => S3Error::internal(e),
-            })?
+            .map_err(|error| object_error(error, &key, None))?
     };
 
     if let Some(result) = check_conditions(&headers, &meta) {
@@ -257,19 +240,7 @@ pub async fn head_object(
         let part_num: u32 = part_num_str
             .parse()
             .map_err(|_| S3Error::invalid_argument("invalid partNumber"))?;
-        let part_sizes = meta
-            .part_sizes
-            .as_ref()
-            .ok_or_else(|| S3Error::invalid_argument("object is not a multipart upload"))?;
-        let idx = (part_num as usize)
-            .checked_sub(1)
-            .ok_or_else(|| S3Error::invalid_argument("partNumber must be >= 1"))?;
-        if idx >= part_sizes.len() {
-            return Err(S3Error::invalid_argument("partNumber exceeds total parts"));
-        }
-        let offset: u64 = part_sizes[..idx].iter().sum();
-        let length = part_sizes[idx];
-        let total_parts = part_sizes.len();
+        let (offset, length, total_parts) = part_range(&meta, part_num)?;
 
         let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
@@ -288,16 +259,5 @@ pub async fn head_object(
         return Ok(builder.body(Body::empty()).unwrap());
     }
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", &meta.content_type)
-        .header("Content-Length", meta.size.to_string())
-        .header("ETag", &meta.etag)
-        .header("Last-Modified", to_http_date(&meta.last_modified))
-        .header("Accept-Ranges", "bytes");
-    if let Some(vid) = &meta.version_id {
-        builder = builder.header("x-amz-version-id", vid.as_str());
-    }
-    builder = add_checksum_header_from_meta(builder, &meta);
-    Ok(builder.body(Body::empty()).unwrap())
+    Ok(object_headers(&meta).body(Body::empty()).unwrap())
 }

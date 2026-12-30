@@ -14,9 +14,11 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
 use crate::xml::{
-    response::to_xml,
+    response::{to_xml, xml_response},
     types::{CopyObjectResult, CopyPartResult},
 };
+
+use super::object_error;
 
 use crate::storage::checksum::{DeclaredDigests, extract_upload_checksum};
 
@@ -111,32 +113,16 @@ pub(super) async fn upload_part_copy(
 
     let range = parse_copy_source_range(&headers, src_meta.size)?;
 
-    let reader = match range {
-        None => {
-            let (r, _) = state
-                .storage
-                .get_object(&src_bucket, &src_key)
-                .await
-                .map_err(|e| match e {
-                    StorageError::NotFound(_) => S3Error::no_such_key(&src_key),
-                    StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                    _ => S3Error::internal(e),
-                })?;
-            r
-        }
+    let (reader, _) = match range {
+        None => state.storage.get_object(&src_bucket, &src_key).await,
         Some((start, end)) => {
-            let (r, _) = state
+            state
                 .storage
                 .get_object_range(&src_bucket, &src_key, start, end - start + 1)
                 .await
-                .map_err(|e| match e {
-                    StorageError::NotFound(_) => S3Error::no_such_key(&src_key),
-                    StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                    _ => S3Error::internal(e),
-                })?;
-            r
         }
-    };
+    }
+    .map_err(|error| object_error(error, &src_key, None))?;
 
     let checksum = extract_upload_checksum(&headers);
     let part = state
@@ -158,11 +144,7 @@ pub(super) async fn upload_part_copy(
     })
     .map_err(S3Error::internal)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub(super) async fn copy_object(
@@ -181,11 +163,7 @@ pub(super) async fn copy_object(
         .storage
         .get_object(src_bucket, src_key)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(src_key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+        .map_err(|error| object_error(error, src_key, None))?;
 
     // Determine content-type based on metadata directive
     let directive = headers
