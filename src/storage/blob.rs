@@ -3,12 +3,15 @@ use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
-use crate::storage::checksum::ChecksumHasher;
+use crate::storage::checksum::{
+    ChecksumHasher, DeclaredDigests, trailer_checksum_value, truncated_body_error,
+};
+use base64::Engine;
 use rand::RngExt;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
@@ -22,8 +25,6 @@ pub const TEMP_SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
     cache: Option<Arc<CacheLayer>>,
-    /// Directories known to already exist — avoids a `create_dir_all` syscall on repeat paths.
-    known_dirs: Mutex<HashSet<PathBuf>>,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
@@ -116,7 +117,6 @@ impl BlobStorage {
         Ok(Self {
             buckets_dir,
             cache: None,
-            known_dirs: Mutex::new(HashSet::new()),
             metrics: None,
         })
     }
@@ -273,28 +273,8 @@ impl BlobStorage {
             .buckets_dir
             .join(bucket)
             .join(key.trim_end_matches('/'));
-        fs::create_dir_all(&folder_dir).await?;
-        fs::write(folder_dir.join(".folder"), b"").await?;
-        Ok(())
-    }
-
-    async fn ensure_object_parent_dir(&self, obj_path: &Path) -> Result<(), StorageError> {
-        let parent = obj_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let needs_create = {
-            let mut dirs = self.known_dirs.lock().unwrap();
-            if dirs.contains(&parent) {
-                false
-            } else {
-                dirs.insert(parent.clone());
-                true
-            }
-        };
-        if needs_create {
-            fs::create_dir_all(&parent).await?;
-        }
+        let marker_path = folder_dir.join(".folder");
+        retry_after_creating_dir(&folder_dir, None, || fs::write(&marker_path, b"")).await?;
         Ok(())
     }
 
@@ -306,10 +286,10 @@ impl BlobStorage {
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
-        self.ensure_object_parent_dir(&obj_path).await?;
         let write_path = temp_payload_path(write_base, bucket);
 
         if let Some(size) = content_length {
@@ -323,6 +303,7 @@ impl BlobStorage {
                         body,
                         checksum,
                         compression,
+                        declared,
                     )
                     .await;
             }
@@ -338,6 +319,7 @@ impl BlobStorage {
                     data,
                     checksum,
                     compression,
+                    declared,
                 )
                 .await;
         }
@@ -360,6 +342,7 @@ impl BlobStorage {
                         body,
                         checksum,
                         compression,
+                        declared,
                     )
                     .await;
             }
@@ -372,6 +355,7 @@ impl BlobStorage {
             prefix,
             checksum,
             compression,
+            declared,
         )
         .await
     }
@@ -384,10 +368,12 @@ impl BlobStorage {
         data: Vec<u8>,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let size = data.len() as u64;
         let started = crate::perf::start();
-        let (etag, checksum_algorithm, checksum_value) = digest_flat_write(&data, checksum)?;
+        let (etag, checksum_algorithm, checksum_value) =
+            digest_flat_write(&data, checksum, declared)?;
 
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
         let compressed = (compression == Compression::Lz4)
@@ -422,6 +408,7 @@ impl BlobStorage {
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
 
@@ -476,7 +463,7 @@ impl BlobStorage {
 
         let hash_started = Instant::now();
         let (etag, checksum_algorithm, checksum_value) =
-            finalize_flat_write_hashes(hasher, checksum_hasher, checksum)?;
+            finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
         write_elapsed += hash_started.elapsed();
 
         tmp_guard.disarm();
@@ -499,9 +486,12 @@ impl BlobStorage {
         final_payload: &Path,
     ) -> Result<(), StorageError> {
         // POSIX rename is atomic: atomically replaces any existing file at final_payload.
-        fs::rename(tmp_payload, final_payload)
-            .await
-            .map_err(StorageError::Io)
+        let final_dir = final_payload.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(final_dir, Some(tmp_payload), || {
+            fs::rename(tmp_payload, final_payload)
+        })
+        .await
+        .map_err(StorageError::Io)
     }
 
     /// Where a current object's payload is written (the cache dir when write-back is on).
@@ -510,18 +500,16 @@ impl BlobStorage {
     }
 
     /// Streams `source` (`plain_size` bytes) through the LZ4 encoder into a temp file in the
-    /// bucket's `.uploads` under `buckets_base`, which must be the base directory `final_path`
+    /// bucket's `.uploads` under `buckets_base`, which must be the base directory the final object
     /// lives under so the later rename stays on one filesystem. Returns `None` (and leaves
     /// nothing behind) when compression would not make the file smaller.
     pub async fn compress_to_temp(
         &self,
         bucket: &str,
         buckets_base: &Path,
-        final_path: &Path,
         mut source: ByteStream,
         plain_size: u64,
     ) -> Result<Option<CompressedTemp>, StorageError> {
-        self.ensure_object_parent_dir(final_path).await?;
         let tmp_path = temp_payload_path(buckets_base, bucket);
         let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
         let file =
@@ -659,7 +647,9 @@ impl BlobStorage {
         Ok(())
     }
 
-    /// Unlink many object files with bounded concurrency; parent cleanup runs once after.
+    /// Unlink many object files with bounded concurrency, then remove the folders those deletes
+    /// emptied. Only ancestors of the deleted keys are considered, so folders holding anything
+    /// (folder markers, `.versions`, `.uploads`) are left alone.
     pub async fn unlink_objects_batch(
         &self,
         bucket: &str,
@@ -675,7 +665,6 @@ impl BlobStorage {
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let buckets_dir = self.buckets_dir.clone();
         let cache = self.cache.clone();
-        let writeback = cache.as_ref().is_some_and(|c| c.writeback());
         let bucket_name = bucket.to_string();
         let mut handles = Vec::with_capacity(keys.len());
         for key in keys {
@@ -697,13 +686,7 @@ impl BlobStorage {
                     let cache_path = cache.object_path(&bucket_name, &key);
                     let _ = remove_file_if_exists(&cache_path).await;
                 }
-                if writeback {
-                    tokio::spawn(async move {
-                        let _ = remove_file_if_exists(&obj_path).await;
-                    });
-                } else {
-                    let _ = remove_file_if_exists(&obj_path).await;
-                }
+                let _ = remove_file_if_exists(&obj_path).await;
             }));
         }
         for handle in handles {
@@ -711,14 +694,29 @@ impl BlobStorage {
                 .await
                 .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
         }
-        if writeback {
-            let buckets_dir = self.buckets_dir.clone();
-            let bucket_name = bucket.to_string();
-            tokio::spawn(async move {
-                prune_empty_subdirs(&buckets_dir.join(&bucket_name)).await;
-            });
-        } else {
-            self.prune_empty_dirs(bucket).await;
+
+        let bucket_dir = self.buckets_dir.join(bucket);
+        let data_leaves = keys
+            .iter()
+            .filter_map(|key| {
+                object_path_in(&self.buckets_dir, bucket, key)
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        remove_emptied_ancestors(data_leaves, &bucket_dir).await;
+        if let Some(cache) = &self.cache {
+            let cache_bucket_dir = cache.buckets_dir().join(bucket);
+            let cache_leaves = keys
+                .iter()
+                .filter_map(|key| {
+                    cache
+                        .object_path(bucket, key)
+                        .parent()
+                        .map(Path::to_path_buf)
+                })
+                .collect();
+            remove_emptied_ancestors(cache_leaves, &cache_bucket_dir).await;
         }
         Ok(())
     }
@@ -745,10 +743,6 @@ impl BlobStorage {
         Ok(())
     }
 
-    pub async fn prune_empty_dirs(&self, bucket: &str) {
-        prune_empty_subdirs(&self.buckets_dir.join(bucket)).await;
-    }
-
     pub async fn cleanup_empty_parents(&self, bucket: &str, key: &str) {
         let obj_path = self.object_path(bucket, key);
         let bucket_dir = self.buckets_dir.join(bucket);
@@ -765,17 +759,19 @@ impl BlobStorage {
         }
     }
 
-    pub async fn write_part(
+    /// Streams a part body into a temp file and verifies its checksum. The part file itself is
+    /// untouched, so a failed or dropped upload leaves the previously stored part as it was.
+    pub async fn stage_part(
         &self,
         bucket: &str,
-        upload_id: &str,
-        part_number: u32,
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
-    ) -> Result<(String, u64, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
-        self.ensure_upload_dir(bucket, upload_id).await?;
-        let part_path = self.part_path(bucket, upload_id, part_number);
-        let file = fs::File::create(&part_path).await?;
+        declared: &DeclaredDigests,
+    ) -> Result<StagedPart, StorageError> {
+        let temp_path = self.new_temp_path(bucket);
+        let temp = TempPathGuard::new(temp_path.clone());
+        let file =
+            retry_after_creating_uploads_dir(&temp_path, |path| fs::File::create(path)).await?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
         let mut hasher = EtagMd5::new();
         let mut checksum_hasher = checksum
@@ -798,34 +794,21 @@ impl BlobStorage {
         }
         writer.flush().await?;
 
-        let (checksum_algorithm, checksum_value) = if let Some((algo, expected)) = checksum {
-            let computed = checksum_hasher.unwrap().finalize_base64();
-            if let Some(expected_val) = expected {
-                if computed != expected_val {
-                    let _ = fs::remove_file(&part_path).await;
-                    return Err(StorageError::ChecksumMismatch(format!(
-                        "expected {}, got {}",
-                        expected_val, computed
-                    )));
-                }
-            }
-            (Some(algo), Some(computed))
-        } else {
-            (None, None)
-        };
-
-        let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
+        let (etag, checksum_algorithm, checksum_value) =
+            finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
         self.record_drive_write();
-        Ok((etag, size, checksum_algorithm, checksum_value))
+        Ok(StagedPart {
+            temp,
+            etag,
+            size,
+            checksum_algorithm,
+            checksum_value,
+        })
     }
 
-    pub async fn remove_part_file(
-        &self,
-        bucket: &str,
-        upload_id: &str,
-        part_number: u32,
-    ) -> Result<(), StorageError> {
-        remove_file_if_exists(&self.part_path(bucket, upload_id, part_number)).await
+    /// A fresh temp path in the bucket's `.uploads`, on the same filesystem as the part files.
+    pub fn new_temp_path(&self, bucket: &str) -> PathBuf {
+        temp_payload_path(self.staging_buckets_dir(), bucket)
     }
 
     pub async fn assemble_multipart_temp(
@@ -838,9 +821,6 @@ impl BlobStorage {
     ) -> Result<WrittenPayload, StorageError> {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
-        if let Some(parent) = obj_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
         let tmp_obj_path = temp_payload_path(write_base, bucket);
         let mut tmp_obj_guard = TempPathGuard::new(tmp_obj_path.clone());
 
@@ -924,8 +904,9 @@ impl BlobStorage {
         data_path: &Path,
     ) -> Result<(), StorageError> {
         let ver_dir = self.versions_dir(bucket, key);
-        fs::create_dir_all(&ver_dir).await?;
-        fs::copy(data_path, self.version_data_path(bucket, key, version_id)).await?;
+        let ver_data = self.version_data_path(bucket, key, version_id);
+        retry_after_creating_dir(&ver_dir, Some(data_path), || fs::copy(data_path, &ver_data))
+            .await?;
         self.record_drive_write();
         Ok(())
     }
@@ -1012,10 +993,9 @@ impl BlobStorage {
     ) -> Result<(), StorageError> {
         let ver_data = self.version_data_path(bucket, key, version_id);
         let obj_path = self.object_path(bucket, key);
-        if let Some(parent) = obj_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        fs::copy(&ver_data, &obj_path).await?;
+        let obj_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(obj_dir, Some(&ver_data), || fs::copy(&ver_data, &obj_path))
+            .await?;
         if let Some(cache) = &self.cache {
             let size = fs::metadata(&obj_path)
                 .await
@@ -1035,27 +1015,20 @@ impl BlobStorage {
     }
 }
 
-fn collect_subdirs_post_order(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `.uploads` holds live temps; pruning it could pull the directory out from under a write.
-        let is_uploads_dir = path.file_name().is_some_and(|name| name == ".uploads");
-        if !is_uploads_dir && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            collect_subdirs_post_order(&path, out);
-            out.push(path);
+/// Removes each of `leaf_dirs` and its ancestors while they stay empty. Goes deepest first, so a
+/// parent is tried once, after all its emptied children are gone. `root` is never removed.
+async fn remove_emptied_ancestors(leaf_dirs: HashSet<PathBuf>, root: &Path) {
+    let mut pending: BTreeSet<(usize, PathBuf)> = leaf_dirs
+        .into_iter()
+        .map(|dir| (dir.components().count(), dir))
+        .collect();
+    while let Some((depth, dir)) = pending.pop_last() {
+        if dir == root || !dir.starts_with(root) || fs::remove_dir(&dir).await.is_err() {
+            continue;
         }
-    }
-}
-
-/// Remove every empty subdirectory under `dir` (post-order). The root `dir` itself is kept.
-async fn prune_empty_subdirs(dir: &Path) {
-    let mut dirs = Vec::new();
-    collect_subdirs_post_order(dir, &mut dirs);
-    for d in dirs {
-        let _ = fs::remove_dir(&d).await;
+        if let Some(parent) = dir.parent() {
+            pending.insert((depth - 1, parent.to_path_buf()));
+        }
     }
 }
 
@@ -1084,6 +1057,7 @@ async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
 fn digest_flat_write(
     data: &[u8],
     checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
 ) -> Result<(String, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
     let mut hasher = EtagMd5::new();
     hasher.update(data);
@@ -1094,15 +1068,19 @@ fn digest_flat_write(
             ch.update(data);
             ch
         });
-    finalize_flat_write_hashes(hasher, checksum_hasher, checksum)
+    finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)
 }
 
+/// Verifies a fully written payload against the client's expectations and returns its ETag and
+/// checksum. Callers must run this before publishing the payload, so a mismatch leaves the
+/// previous object in place.
 fn finalize_flat_write_hashes(
     hasher: EtagMd5,
     checksum_hasher: Option<ChecksumHasher>,
     checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
 ) -> Result<(String, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
-    let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
+    let md5 = hasher.finalize();
     let (checksum_algorithm, checksum_value) = if let Some((algo, expected)) = checksum {
         let computed = checksum_hasher.unwrap().finalize_base64();
         if let Some(expected_val) = expected {
@@ -1117,7 +1095,69 @@ fn finalize_flat_write_hashes(
     } else {
         (None, None)
     };
-    Ok((etag, checksum_algorithm, checksum_value))
+    verify_declared_digests(&md5, checksum_value.as_deref(), declared)?;
+    Ok((
+        format!("\"{}\"", hex::encode(md5)),
+        checksum_algorithm,
+        checksum_value,
+    ))
+}
+
+/// Checks the payload's MD5 against `Content-MD5` and, for aws-chunked uploads, its computed
+/// checksum against the trailer. Both trailer and MD5 are known only once the body is fully read.
+fn verify_declared_digests(
+    md5: &[u8; 16],
+    computed_checksum: Option<&str>,
+    declared: &DeclaredDigests,
+) -> Result<(), StorageError> {
+    if let Some(expected_md5) = &declared.content_md5 {
+        let computed_md5 = base64::engine::general_purpose::STANDARD.encode(md5);
+        if computed_md5 != *expected_md5 {
+            return Err(StorageError::DigestMismatch(format!(
+                "expected {}, got {}",
+                expected_md5, computed_md5
+            )));
+        }
+    }
+    if let Some(trailer) = &declared.trailer {
+        let lines = trailer.lines.lock().unwrap();
+        // A declared trailer that never arrived means the aws-chunked framing was cut short.
+        let Some(expected) = trailer_checksum_value(&lines, trailer.algorithm) else {
+            return Err(StorageError::Io(truncated_body_error()));
+        };
+        if computed_checksum != Some(expected.as_str()) {
+            return Err(StorageError::ChecksumMismatch(
+                "trailer checksum does not match payload".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a folder marker's body and verifies the digests declared for it. Markers store no
+/// payload, so the body is only hashed; a mismatch rejects the marker before it is created.
+pub async fn verify_folder_marker_body(
+    mut body: ByteStream,
+    checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
+) -> Result<(), StorageError> {
+    let mut hasher = EtagMd5::new();
+    let mut checksum_hasher = checksum
+        .as_ref()
+        .map(|(algorithm, _)| ChecksumHasher::new(*algorithm));
+    let mut buf = vec![0u8; IO_BUFFER_SIZE];
+    loop {
+        let n = body.read(&mut buf).await.map_err(StorageError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(checksum_hasher) = checksum_hasher.as_mut() {
+            checksum_hasher.update(&buf[..n]);
+        }
+    }
+    finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
+    Ok(())
 }
 
 /// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the
@@ -1128,6 +1168,43 @@ pub(crate) fn temp_payload_path(buckets_base: &Path, bucket: &str) -> PathBuf {
         .join(bucket)
         .join(".uploads")
         .join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()))
+}
+
+/// How many times `retry_after_creating_dir` re-creates a missing directory before giving up.
+const DIR_CREATE_ATTEMPTS: u32 = 3;
+
+/// Runs `operation`, creating `directory` and retrying when it reports NotFound. A concurrent
+/// delete can prune an emptied folder between attempts, hence the bounded retries. When `source`
+/// (the temp or version being moved) is itself missing, its error is returned without creating
+/// anything. Pass `None` when there is no source to check.
+pub(crate) async fn retry_after_creating_dir<T, Fut>(
+    directory: &Path,
+    source: Option<&Path>,
+    operation: impl Fn() -> Fut,
+) -> std::io::Result<T>
+where
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let mut attempts_left = DIR_CREATE_ATTEMPTS;
+    loop {
+        let error = match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let source_present = match source {
+            Some(path) => fs::try_exists(path).await.unwrap_or(false),
+            None => true,
+        };
+        if error.kind() != std::io::ErrorKind::NotFound || attempts_left == 0 || !source_present {
+            return Err(error);
+        }
+        attempts_left -= 1;
+        // A concurrent prune can also remove a folder while this creates the one below it.
+        match fs::create_dir_all(directory).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
 }
 
 /// Runs `operation` on `temp_path`. The bucket's `.uploads` is created and the operation retried
@@ -1170,6 +1247,121 @@ impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A part body fully written to a temp file with its checksum verified. Dropping it unpublished
+/// removes the temp file.
+pub struct StagedPart {
+    temp: TempPathGuard,
+    pub etag: String,
+    pub size: u64,
+    pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    pub checksum_value: Option<String>,
+}
+
+/// A staged part swapped in over its part file, waiting for its row to be recorded.
+pub struct PublishedPart {
+    part_path: PathBuf,
+    /// Hard link to the previous part's bytes; `None` when the part had no file yet.
+    previous: Option<TempPathGuard>,
+    committed: bool,
+}
+
+impl PublishedPart {
+    /// Keeps the new part bytes. Call only after the part's row has been recorded.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PublishedPart {
+    /// Any drop before `commit` puts the previous part back, so the file keeps matching its row.
+    /// Runs synchronously because it may happen while a request future is being cancelled.
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        match self.previous.as_mut() {
+            Some(backup) => {
+                if let Err(error) = std::fs::rename(&backup.path, &self.part_path) {
+                    // The backup is the only copy of the old bytes, so it must survive.
+                    backup.disarm();
+                    tracing::warn!(
+                        "failed to restore part {} from {}: {}",
+                        self.part_path.display(),
+                        backup.path.display(),
+                        error
+                    );
+                }
+            }
+            None => match std::fs::remove_file(&self.part_path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        "failed to remove unrecorded part {}: {}",
+                        self.part_path.display(),
+                        error
+                    );
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+/// Swaps `staged` in over `part_path`. A new part is hard-linked into place, which leaves the
+/// rename-over path (and its flush cost) to re-uploads. A re-upload first moves the previous part
+/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedPart`
+/// can put it back. Must run under the upload's lock.
+pub async fn publish_part_file(
+    part_path: PathBuf,
+    backup_path: PathBuf,
+    mut staged: StagedPart,
+) -> Result<PublishedPart, StorageError> {
+    let temp_path = staged.temp.path.clone();
+    let linked =
+        retry_after_creating_uploads_dir(&part_path, |_| fs::hard_link(&temp_path, &part_path))
+            .await;
+    if linked.is_ok() {
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    if !fs::try_exists(&part_path).await? {
+        fs::rename(&temp_path, &part_path).await?;
+        staged.temp.disarm();
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    let previous = move_previous_aside(&part_path, backup_path).await?;
+    let published = PublishedPart {
+        part_path: part_path.clone(),
+        previous,
+        committed: false,
+    };
+    fs::rename(&temp_path, &part_path).await?;
+    staged.temp.disarm();
+    Ok(published)
+}
+
+/// Moves the current part to `backup_path` so a rename over `part_path` can be undone. Returns
+/// `None` when the part vanished, since there is nothing to restore.
+async fn move_previous_aside(
+    part_path: &Path,
+    backup_path: PathBuf,
+) -> Result<Option<TempPathGuard>, StorageError> {
+    match fs::hard_link(part_path, &backup_path).await {
+        Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => {
+            fs::rename(part_path, &backup_path).await?;
+            Ok(Some(TempPathGuard::new(backup_path)))
         }
     }
 }

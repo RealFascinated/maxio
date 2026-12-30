@@ -8,6 +8,32 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use crate::error::S3Error;
 use crate::storage::ByteStream;
 
+/// Marks an I/O error as a body that ended before its aws-chunked framing was complete.
+#[derive(Debug, thiserror::Error)]
+#[error("request body ended before the aws-chunked framing was complete")]
+struct TruncatedBodyError;
+
+/// Builds the I/O error for a body that ended early. Callers map it to `IncompleteBody`.
+pub fn truncated_body_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, TruncatedBodyError)
+}
+
+/// True when `error` reports a body that ended early rather than a transport failure.
+pub fn is_truncated_body(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TruncatedBodyError>())
+}
+
+/// Turns an unexpected EOF inside a chunk into a truncated-body error.
+fn truncated_on_eof(error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        truncated_body_error()
+    } else {
+        error
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestBodyEncoding {
     Raw,
@@ -114,7 +140,7 @@ async fn read_aws_chunk<R: tokio::io::AsyncRead + Unpin>(
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
     if n == 0 {
-        return Ok((None, reader, Vec::new()));
+        return Err(truncated_body_error());
     }
     let line = line.trim_end_matches(|c| c == '\r' || c == '\n');
     let size_str = line.split(';').next().unwrap_or("0");
@@ -136,8 +162,14 @@ async fn read_aws_chunk<R: tokio::io::AsyncRead + Unpin>(
         return Ok((None, reader, trailer_lines));
     }
     let mut chunk = vec![0u8; chunk_size];
-    reader.read_exact(&mut chunk).await?;
+    reader
+        .read_exact(&mut chunk)
+        .await
+        .map_err(truncated_on_eof)?;
     let mut crlf = [0u8; 2];
-    reader.read_exact(&mut crlf).await?;
+    reader
+        .read_exact(&mut crlf)
+        .await
+        .map_err(truncated_on_eof)?;
     Ok((Some(chunk), reader, Vec::new()))
 }

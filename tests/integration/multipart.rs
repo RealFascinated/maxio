@@ -520,3 +520,148 @@ async fn test_multipart_complete_accepts_interleaved_parts() {
     expected.extend_from_slice(&p2);
     assert_eq!(body.as_ref(), expected.as_slice());
 }
+
+/// Creates `bucket` and a multipart upload for `key` in it, returning the UploadId.
+async fn create_multipart_upload(base_url: &str, bucket: &str, key: &str) -> String {
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let create = s3_request(
+        "POST",
+        &format!("{}/{bucket}/{key}?uploads=", base_url),
+        vec![],
+    )
+    .await;
+    extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap()
+}
+
+/// Uploads one part of `data` and returns its ETag.
+async fn upload_single_part(part_url: &str, data: &[u8]) -> String {
+    let put = s3_request("PUT", part_url, data.to_vec()).await;
+    assert_eq!(put.status(), 200);
+    put.headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Completes a single-part upload and asserts the object now reads back as `expected`.
+async fn assert_completed_upload_reads_back(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+    upload_id: &str,
+    part_etag: &str,
+    expected: &[u8],
+) {
+    let complete = s3_request(
+        "POST",
+        &format!("{}/{bucket}/{key}?uploadId={upload_id}", base_url),
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
+        )
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(complete.status(), 200);
+    let get = s3_request("GET", &format!("{}/{bucket}/{key}", base_url), vec![]).await;
+    assert_eq!(get.bytes().await.unwrap().as_ref(), expected);
+}
+
+#[tokio::test]
+async fn test_upload_part_wrong_content_md5_keeps_existing_part() {
+    let base_url = start_server().await;
+    let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
+    let part_url = format!(
+        "{}/parts/large.bin?partNumber=1&uploadId={upload_id}",
+        base_url
+    );
+    let part_etag = upload_single_part(&part_url, b"original part").await;
+
+    let rejected = s3_request_with_headers(
+        "PUT",
+        &part_url,
+        b"replacement part".to_vec(),
+        vec![("content-md5", WRONG_CONTENT_MD5)],
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    assert!(rejected.text().await.unwrap().contains("BadDigest"));
+
+    assert_completed_upload_reads_back(
+        &base_url,
+        "parts",
+        "large.bin",
+        &upload_id,
+        &part_etag,
+        b"original part",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_upload_part_wrong_trailer_checksum_keeps_existing_part() {
+    let base_url = start_server().await;
+    let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
+    let part_url = format!(
+        "{}/parts/large.bin?partNumber=1&uploadId={upload_id}",
+        base_url
+    );
+    let part_etag = upload_single_part(&part_url, b"original part").await;
+
+    let rejected = s3_put_chunked_trailer(
+        &part_url,
+        b"replacement part",
+        "x-amz-checksum-crc32:AAAAAA==",
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    assert!(rejected.text().await.unwrap().contains("BadDigest"));
+
+    assert_completed_upload_reads_back(
+        &base_url,
+        "parts",
+        "large.bin",
+        &upload_id,
+        &part_etag,
+        b"original part",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_upload_part_truncated_chunked_body_keeps_existing_part() {
+    let base_url = start_server().await;
+    let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
+    let part_url = format!(
+        "{}/parts/large.bin?partNumber=1&uploadId={upload_id}",
+        base_url
+    );
+    let part_etag = upload_single_part(&part_url, b"original part").await;
+
+    let rejected = s3_put_aws_chunked_raw(
+        &part_url,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        1000,
+        b"3e8;chunk-signature=abc\r\npartial data only".to_vec(),
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    assert!(rejected.text().await.unwrap().contains("IncompleteBody"));
+
+    assert_completed_upload_reads_back(
+        &base_url,
+        "parts",
+        "large.bin",
+        &upload_id,
+        &part_etag,
+        b"original part",
+    )
+    .await;
+}

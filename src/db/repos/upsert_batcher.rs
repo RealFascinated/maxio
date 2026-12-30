@@ -4,23 +4,18 @@ use std::sync::Arc;
 use crate::db::DbPool;
 use crate::db::schema::objects;
 use crate::storage::{ObjectMeta, StorageError};
+use diesel::pg::Pg;
 use diesel::prelude::*;
+use diesel::query_builder::{AstPass, QueryFragment};
+use diesel::result::QueryResult;
 use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
 use diesel::upsert::excluded;
+use diesel_async::methods::ExecuteDsl;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{clear_object_side_rows, db_err, do_upsert_object, get_conn, part_sizes_to_db};
-
-/// Inserts the checksum rows of a flushed batch in one statement. Joining on bucket and key finds
-/// the objects the upsert just wrote, so no ids need to come back from it.
-const INSERT_OBJECT_CHECKSUMS_SQL: &str = "
-    INSERT INTO object_checksums (object_id, algorithm, value)
-    SELECT objects.id, target.algorithm, target.value
-    FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[])
-        AS target(bucket_id, key, algorithm, value)
-    JOIN objects ON objects.bucket_id = target.bucket_id AND objects.key = target.key";
 
 /// Inserts one checksum row per `(bucket_id, key, algorithm, value)` entry. Callers run it after
 /// the upsert and clear in the same transaction, so the previous checksum rows are already gone.
@@ -31,21 +26,57 @@ async fn insert_object_checksums(
     if checksums.is_empty() {
         return Ok(());
     }
-    let bucket_ids: Vec<Uuid> = checksums.iter().map(|(bucket_id, ..)| *bucket_id).collect();
-    let keys: Vec<&str> = checksums.iter().map(|(_, key, _, _)| *key).collect();
-    let algorithms: Vec<&str> = checksums
-        .iter()
-        .map(|(_, _, algorithm, _)| *algorithm)
-        .collect();
-    let values: Vec<&str> = checksums.iter().map(|(_, _, _, value)| *value).collect();
-    diesel::sql_query(INSERT_OBJECT_CHECKSUMS_SQL)
-        .bind::<Array<SqlUuid>, _>(bucket_ids)
-        .bind::<Array<Text>, _>(keys)
-        .bind::<Array<Text>, _>(algorithms)
-        .bind::<Array<Text>, _>(values)
-        .execute(conn)
-        .await?;
+    ExecuteDsl::execute(
+        InsertObjectChecksums {
+            bucket_ids: checksums.iter().map(|(bucket_id, ..)| *bucket_id).collect(),
+            keys: checksums.iter().map(|(_, key, _, _)| *key).collect(),
+            algorithms: checksums
+                .iter()
+                .map(|(_, _, algorithm, _)| *algorithm)
+                .collect(),
+            values: checksums.iter().map(|(_, _, _, value)| *value).collect(),
+        },
+        conn,
+    )
+    .await?;
     Ok(())
+}
+
+/// The checksum insert as a typed fragment rather than `sql_query`, so diesel-async can cache its
+/// prepared statement. `sql_query` is never cached and would be re-parsed on every flush.
+#[derive(diesel::QueryId)]
+struct InsertObjectChecksums<'a> {
+    bucket_ids: Vec<Uuid>,
+    keys: Vec<&'a str>,
+    algorithms: Vec<&'a str>,
+    values: Vec<&'a str>,
+}
+
+/// Inserts the checksum rows of a flushed batch in one statement. Joining on bucket and key finds
+/// the objects the upsert just wrote, so no ids need to come back from it. The arrays are bound,
+/// never spliced into the SQL text.
+impl QueryFragment<Pg> for InsertObjectChecksums<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql(
+            "
+    INSERT INTO object_checksums (object_id, algorithm, value)
+    SELECT objects.id, target.algorithm, target.value
+    FROM unnest(",
+        );
+        pass.push_bind_param::<Array<SqlUuid>, _>(&self.bucket_ids)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.algorithms)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.values)?;
+        pass.push_sql(
+            ")
+        AS target(bucket_id, key, algorithm, value)
+    JOIN objects ON objects.bucket_id = target.bucket_id AND objects.key = target.key",
+        );
+        Ok(())
+    }
 }
 
 /// Upper bound on rows per statement; keeps bind parameters far below Postgres' 65535 limit.
