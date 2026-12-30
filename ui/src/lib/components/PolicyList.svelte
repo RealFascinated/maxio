@@ -1,11 +1,12 @@
 <script lang="ts">
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import { Button } from '$lib/components/ui/button'
   import { Callout } from '$lib/components/ui/callout'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import { Dialog } from '$lib/components/ui/dialog'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { EmptyState } from '$lib/components/ui/empty-state'
@@ -19,7 +20,7 @@
   import FileJson from 'lucide-svelte/icons/file-json'
   import MoreHorizontal from 'lucide-svelte/icons/ellipsis'
   import Copy from 'lucide-svelte/icons/copy'
-  import { toast, toastApiError } from '$lib/toast'
+  import { copyText, toast, toastApiError } from '$lib/toast'
   import { policyKeys } from '$lib/api/keys'
   import {
     createPolicy,
@@ -44,7 +45,6 @@
   let searchInput = $state('')
   let policyToDelete = $state<string | null>(null)
   let policyViewer = $state<{ name: string; arn: string; document: string } | null>(null)
-  let showViewerDialog = $state(false)
 
   $effect(() => {
     if (showCreate && createPolicyInput) {
@@ -90,9 +90,7 @@
       createPolicy(name, document),
     onSuccess: (data) => {
       toast.success(`Policy ${data.name} created`)
-      newPolicyName = ''
-      newPolicyDocument = defaultPolicyDocument
-      showCreate = false
+      closeCreateDialog()
       queryClient.invalidateQueries({ queryKey: policyKeys.list() })
     },
   }))
@@ -105,16 +103,6 @@
       queryClient.invalidateQueries({ queryKey: policyKeys.list() })
     },
   }))
-
-  async function copyText(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast.success(`${label} copied`)
-    } catch (err) {
-      console.error('copyText failed:', err)
-      toast.error('Failed to copy')
-    }
-  }
 
   async function handleCreatePolicy() {
     const name = newPolicyName.trim()
@@ -141,7 +129,6 @@
         arn: detail.arn,
         document: tryPrettyJson(raw) ?? raw,
       }
-      showViewerDialog = true
     } catch (err) {
       console.error('getPolicy failed:', err)
       toastApiError(err, 'Failed to load policy')
@@ -156,7 +143,6 @@
 
   function closeViewerDialog() {
     policyViewer = null
-    showViewerDialog = false
   }
 </script>
 
@@ -203,19 +189,11 @@
       </div>
     {:else}
       <Table.Root>
-        <Table.Header>
-          {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-            <Table.Row class="hover:bg-transparent">
-              {#each headerGroup.headers as header (header.id)}
-                <Table.Head class={header.column.id === 'actions' ? 'w-8' : undefined}>
-                  {#if !header.isPlaceholder}
-                    <FlexRender header={header} />
-                  {/if}
-                </Table.Head>
-              {/each}
-            </Table.Row>
-          {/each}
-        </Table.Header>
+        <DataTableHeader
+          {table}
+          headClass={(columnId) => (columnId === 'actions' ? 'w-8' : undefined)}
+          rowClass="hover:bg-transparent"
+        />
         <Table.Body>
           {#each table.getRowModel().rows as row (row.id)}
             {const policy = $derived(row.original)}
@@ -307,7 +285,7 @@
 </Dialog>
 
 <Dialog
-  bind:open={showViewerDialog}
+  open={policyViewer !== null}
   title={policyViewer?.name ?? ''}
   size="lg"
   onClose={closeViewerDialog}

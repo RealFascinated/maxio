@@ -13,8 +13,8 @@ use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 
 use super::{
-    AclGrantRow, db_err, encode_grantee, escape_like, format_ts, get_conn, grants_to_acl, parse_ts,
-    part_sizes_from_db, part_sizes_to_db, permission_to_db, resolve_bucket_id,
+    AclGrantRow, db_err, encode_grantee, format_ts, get_conn, grants_to_acl, parse_ts,
+    part_sizes_from_db, part_sizes_to_db, permission_to_db, prefix_upper_bound, resolve_bucket_id,
 };
 
 #[derive(diesel::QueryableByName)]
@@ -269,8 +269,10 @@ pub async fn list_object_versions_page(
         .into_boxed();
 
     if !prefix.is_empty() {
-        let pattern = format!("{}%", escape_like(prefix));
-        version_query = version_query.filter(object_versions::key.like(pattern));
+        version_query = version_query.filter(object_versions::key.ge(prefix.to_string()));
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            version_query = version_query.filter(object_versions::key.lt(upper));
+        }
     }
 
     if let Some(marker) = key_marker {
@@ -299,30 +301,39 @@ pub async fn list_object_versions_page(
         .map(version_row_into_read_meta)
         .collect();
 
-    // Null-version current objects only appear on the first page.
-    if key_marker.is_none() || key_marker.is_some_and(|m| m.is_empty()) {
-        let mut current_query = objects::table
-            .filter(objects::bucket_id.eq(bucket_id))
-            .filter(objects::version_id.is_null())
-            .order(objects::key.asc())
-            .limit(fetch_limit)
-            .into_boxed();
-        if !prefix.is_empty() {
-            let pattern = format!("{}%", escape_like(prefix));
-            current_query = current_query.filter(objects::key.like(pattern));
+    // Null-version current objects sort after the versions of their key (see `version_sort_key`),
+    // so they are past a marker on the same key unless the marker is itself a null version.
+    // They are filtered on every page, otherwise a page cut before them would drop them.
+    let mut current_query = objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::version_id.is_null())
+        .order(objects::key.asc())
+        .limit(fetch_limit)
+        .into_boxed();
+    if !prefix.is_empty() {
+        current_query = current_query.filter(objects::key.ge(prefix.to_string()));
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            current_query = current_query.filter(objects::key.lt(upper));
         }
-        let current_rows: Vec<super::objects::ObjectRow> = current_query
-            .select(super::objects::ObjectRow::as_select())
-            .load(&mut conn)
-            .await
-            .map_err(db_err)?;
-        items.extend(
-            current_rows
-                .into_iter()
-                .map(super::objects::row_into_read_meta),
-        );
-        items.sort_by(version_sort_key);
     }
+    if let Some(marker) = key_marker.filter(|m| !m.is_empty()) {
+        current_query = if version_id_marker.unwrap_or("").is_empty() {
+            current_query.filter(objects::key.gt(marker))
+        } else {
+            current_query.filter(objects::key.ge(marker))
+        };
+    }
+    let current_rows: Vec<super::objects::ObjectRow> = current_query
+        .select(super::objects::ObjectRow::as_select())
+        .load(&mut conn)
+        .await
+        .map_err(db_err)?;
+    items.extend(
+        current_rows
+            .into_iter()
+            .map(super::objects::row_into_read_meta),
+    );
+    items.sort_by(version_sort_key);
 
     let truncated = items.len() > max_keys || versions_exhausted;
     items.truncate(max_keys);

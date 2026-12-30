@@ -7,7 +7,6 @@
   type Props = {
     open?: boolean
     title: string
-    description?: string
     loading?: boolean
     size?: 'default' | 'lg'
     onClose?: () => void
@@ -18,7 +17,6 @@
   let {
     open = $bindable(false),
     title,
-    description,
     loading = false,
     size = 'default',
     onClose,
@@ -49,11 +47,6 @@
       <div class="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-2.5">
         <div class="flex min-w-0 items-baseline gap-2">
           <DialogPrimitive.Title class="truncate text-sm font-semibold">{title}</DialogPrimitive.Title>
-          {#if description}
-            <DialogPrimitive.Description class="truncate text-xs text-muted-foreground">
-              {description}
-            </DialogPrimitive.Description>
-          {/if}
         </div>
         <DialogPrimitive.Close>
           {#snippet child({ props })}

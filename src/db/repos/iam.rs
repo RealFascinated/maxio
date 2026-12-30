@@ -109,21 +109,43 @@ impl IamRepo {
         load_users(&mut conn, None).await
     }
 
+    /// Returns the user's inline documents followed by the attached managed documents, in
+    /// `attached_policies` order. Managed policies are read in two queries however many are
+    /// attached; any failure fails the whole load, so a `Deny` is never silently missing.
     pub async fn effective_policies(
         &self,
         user: &IamUser,
     ) -> Result<Vec<PolicyDocument>, StorageError> {
-        let mut docs = Vec::new();
-        for inline in &user.inline_policies {
-            if let Ok(doc) = parse_policy_document(&inline.document) {
-                docs.push(doc);
-            }
+        let mut docs: Vec<PolicyDocument> = user
+            .inline_policies
+            .iter()
+            .filter_map(|inline| parse_policy_document(&inline.document).ok())
+            .collect();
+        if user.attached_policies.is_empty() {
+            return Ok(docs);
         }
-        for arn in &user.attached_policies {
-            if let Some(policy) = self.get_managed_policy_by_arn(arn).await? {
-                if let Ok(doc) = parse_policy_document(&policy.document) {
-                    docs.push(doc);
-                }
+
+        let mut conn = get_conn(&self.pool).await?;
+        let names_by_arn: HashMap<String, String> = iam_managed_policies::table
+            .filter(iam_managed_policies::arn.eq_any(&user.attached_policies))
+            .select((iam_managed_policies::arn, iam_managed_policies::policy_name))
+            .load::<(String, String)>(&mut conn)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+        let names: Vec<String> = names_by_arn.values().cloned().collect();
+        let mut statements_by_policy =
+            load_managed_policy_statements(&mut conn, Some(&names)).await?;
+
+        for name in user
+            .attached_policies
+            .iter()
+            .filter_map(|arn| names_by_arn.get(arn))
+        {
+            let document = policy_document(statements_by_policy.remove(name).unwrap_or_default());
+            if let Ok(doc) = parse_policy_document(&document) {
+                docs.push(doc);
             }
         }
         Ok(docs)
@@ -548,39 +570,6 @@ impl IamRepo {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "user not found".into())
     }
-
-    async fn get_managed_policy_by_arn(
-        &self,
-        arn: &str,
-    ) -> Result<Option<ManagedPolicy>, StorageError> {
-        let mut conn = get_conn(&self.pool).await?;
-        let row: Option<(String, String, String, chrono::DateTime<Utc>)> =
-            iam_managed_policies::table
-                .filter(iam_managed_policies::arn.eq(arn))
-                .select((
-                    iam_managed_policies::policy_id,
-                    iam_managed_policies::policy_name,
-                    iam_managed_policies::arn,
-                    iam_managed_policies::created_at,
-                ))
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(db_err)?;
-
-        let Some((policy_id, policy_name, arn, created_at)) = row else {
-            return Ok(None);
-        };
-
-        let document = load_managed_policy_document(&mut conn, &policy_name).await?;
-        Ok(Some(ManagedPolicy {
-            policy_id,
-            policy_name,
-            arn,
-            created_at: format_ts(created_at),
-            document,
-        }))
-    }
 }
 
 /// Loads IAM users with their access keys, inline policies and attached policy ARNs.
@@ -732,16 +721,18 @@ async fn load_managed_policy_document(
     conn: &mut diesel_async::AsyncPgConnection,
     policy_name: &str,
 ) -> Result<PolicyDocumentRaw, StorageError> {
-    let mut statements_by_policy = load_managed_policy_statements(conn, Some(policy_name)).await?;
+    let mut statements_by_policy =
+        load_managed_policy_statements(conn, Some(&[policy_name.to_string()])).await?;
     Ok(policy_document(
         statements_by_policy.remove(policy_name).unwrap_or_default(),
     ))
 }
 
-/// Loads managed policy statements (all policies, or one) in a single query, bucketed by policy name.
+/// Loads managed policy statements (all policies, or the named ones) in a single query, bucketed
+/// by policy name.
 async fn load_managed_policy_statements(
     conn: &mut diesel_async::AsyncPgConnection,
-    only_policy_name: Option<&str>,
+    only_policy_names: Option<&[String]>,
 ) -> Result<HashMap<String, Vec<StatementRaw>>, StorageError> {
     let mut statements_query = iam_managed_policy_statements::table
         .select((
@@ -754,9 +745,9 @@ async fn load_managed_policy_statements(
             iam_managed_policy_statements::condition,
         ))
         .into_boxed();
-    if let Some(policy_name) = only_policy_name {
-        statements_query =
-            statements_query.filter(iam_managed_policy_statements::policy_name.eq(policy_name));
+    if let Some(policy_names) = only_policy_names {
+        statements_query = statements_query
+            .filter(iam_managed_policy_statements::policy_name.eq_any(policy_names));
     }
     let rows: Vec<ManagedPolicyStatementRow> = statements_query.load(conn).await.map_err(db_err)?;
 

@@ -42,7 +42,6 @@
   }
 
   function setEffect(effect: 'Allow' | 'Deny') {
-    if (readonly) return
     onchange?.({ ...statement, Effect: effect })
   }
 </script>

@@ -471,9 +471,12 @@ impl CacheLayer {
             .parent()
             .expect("cache object path always has a parent");
         fs::create_dir_all(parent).await.map_err(StorageError::Io)?;
-        let temp_path = parent.join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()));
+        let temp_path = super::blob::temp_payload_path(self.buckets_dir(), bucket);
         let outcome = async {
-            fs::copy(data_path, &temp_path).await?;
+            super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
+                fs::copy(data_path, path)
+            })
+            .await?;
             let after = fs::metadata(data_path).await?;
             if after.len() != source.len() || after.modified()? != source.modified()? {
                 return Ok(false);

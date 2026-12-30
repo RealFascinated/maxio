@@ -64,34 +64,20 @@
 >
 	{#each items as item (item.value)}
 		{const active = $derived(item.value === value)}
-		{#if item.href}
-			<a
-				role="tab"
-				href={item.href}
-				data-value={item.value}
-				aria-selected={active}
-				aria-disabled={item.disabled}
-				tabindex={active ? 0 : -1}
-				class={itemClass}
-				onclick={() => select(item)}
-			>
-				{item.label}
-				{#if item.count !== undefined}<span class="num text-xs text-subtle">{item.count}</span>{/if}
-			</a>
-		{:else}
-			<button
-				type="button"
-				role="tab"
-				data-value={item.value}
-				aria-selected={active}
-				aria-disabled={item.disabled}
-				tabindex={active ? 0 : -1}
-				class={itemClass}
-				onclick={() => select(item)}
-			>
-				{item.label}
-				{#if item.count !== undefined}<span class="num text-xs text-subtle">{item.count}</span>{/if}
-			</button>
-		{/if}
+		<svelte:element
+			this={item.href ? "a" : "button"}
+			role="tab"
+			href={item.href}
+			type={item.href ? undefined : "button"}
+			data-value={item.value}
+			aria-selected={active}
+			aria-disabled={item.disabled}
+			tabindex={active ? 0 : -1}
+			class={itemClass}
+			onclick={() => select(item)}
+		>
+			{item.label}
+			{#if item.count !== undefined}<span class="num text-xs text-subtle">{item.count}</span>{/if}
+		</svelte:element>
 	{/each}
 </div>

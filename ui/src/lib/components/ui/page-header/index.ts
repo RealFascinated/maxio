@@ -1,3 +1,1 @@
-import Root from "./page-header.svelte";
-
-export { Root, Root as PageHeader };
+export { default as PageHeader } from "./page-header.svelte";
