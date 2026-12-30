@@ -11,8 +11,6 @@ use maxio::server;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 
 const ARN_PREFIX: &str = "arn:aws:iam::maxio:policy/";
 const BUCKET: &str = "iam-cache";
@@ -23,7 +21,6 @@ struct Server {
     access_key_id: String,
     secret: String,
     _data_dir: TempDir,
-    _postgres: ContainerAsync<Postgres>,
 }
 
 impl Server {
@@ -31,7 +28,7 @@ impl Server {
     async fn start() -> Self {
         let data_dir = TempDir::new().unwrap();
         let path = data_dir.path().to_str().unwrap().to_string();
-        let (postgres, database_url) = start_postgres().await;
+        let database_url = start_postgres().await;
         let storage = create_storage(&path, &database_url).await;
         let config = Arc::new(test_config(path, database_url.clone(), ""));
         let mut state = test_app_state(storage, config).await;
@@ -73,7 +70,6 @@ impl Server {
             url,
             database_url,
             _data_dir: data_dir,
-            _postgres: postgres,
         }
     }
 
