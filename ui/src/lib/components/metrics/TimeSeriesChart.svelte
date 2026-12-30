@@ -5,7 +5,6 @@
     color: string
     /** Aligned with the chart's `t`; `null` leaves a gap. */
     values: (number | null)[]
-    dashed?: boolean
   }
 
   export interface ChartRefLine {
@@ -45,7 +44,6 @@
     yMax?: number
     refLine?: ChartRefLine
     label: string
-    class?: string
   }
 
   let {
@@ -60,7 +58,6 @@
     yMax,
     refLine,
     label,
-    class: className,
   }: Props = $props()
 
   let wrapper = $state<HTMLDivElement>()
@@ -96,11 +93,12 @@
     return { ticks, max: ticks[ticks.length - 1] }
   })
 
-  const leftMargin = $derived(
-    Math.max(36, 14 + 6 * Math.max(...yTop.ticks.map((tick) => fmtAxis(tick).length))),
-  )
-
-  const margin = $derived({ top: 8, right: 16, bottom: 22, left: leftMargin })
+  const margin = $derived({
+    top: 8,
+    right: 16,
+    bottom: 22,
+    left: Math.max(36, 14 + 6 * Math.max(...yTop.ticks.map((tick) => fmtAxis(tick).length))),
+  })
 
   const innerWidth = $derived(Math.max(width - margin.left - margin.right, 1))
   const innerHeight = $derived(height - margin.top - margin.bottom)
@@ -175,8 +173,7 @@
   }
 
   function onPointerMove(event: PointerEvent) {
-    if (!wrapper) return
-    const px = event.clientX - wrapper.getBoundingClientRect().left
+    const px = event.clientX - wrapper!.getBoundingClientRect().left
     const ratio = Math.min(1, Math.max(0, (px - margin.left) / innerWidth))
     setIndex(nearestIndex(t0 + ratio * (t1 - t0)))
   }
@@ -217,7 +214,7 @@
   )
 </script>
 
-<div class={cn('w-full', className)}>
+<div class="w-full">
   <div bind:this={wrapper} bind:clientWidth={width} class="relative w-full" style="height: {height}px">
     {#if width > 0}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -292,7 +289,6 @@
             stroke-width="1.5"
             stroke-linecap="round"
             stroke-linejoin="round"
-            stroke-dasharray={path.item.dashed ? '4 3' : undefined}
           />
         {/each}
 

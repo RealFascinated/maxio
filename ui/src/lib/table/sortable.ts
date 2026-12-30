@@ -15,6 +15,12 @@ export const sortableTableFeatures = tableFeatures({
   sortFns,
 })
 
+/// Sorting feature without a client row model — for server-sorted tables.
+export const serverSortableTableFeatures = tableFeatures({
+  rowSortingFeature,
+  sortFns,
+})
+
 export function sortableHeader(title: string, className?: string) {
   return ((ctx: HeaderContext<typeof sortableTableFeatures, RowData>) =>
     renderComponent(DataTableColumnHeader, { header: ctx.header, title, class: className })) as never

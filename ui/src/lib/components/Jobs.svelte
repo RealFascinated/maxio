@@ -65,7 +65,7 @@
     running: 'info',
     completed: 'success',
     cancelled: 'neutral',
-    failed: 'danger',
+    failed: 'error',
   }
 
   const runActions: { kind: JobKind; label: string }[] = [
@@ -92,11 +92,6 @@
     const end = job.finishedAt ? new Date(job.finishedAt).getTime() : Date.now()
     if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '—'
     return formatDuration((end - start) / 1000)
-  }
-
-  function percent(job: Job): number {
-    if (job.total == null || job.total <= 0) return 0
-    return (job.processed / job.total) * 100
   }
 
   const startMutation = createMutation(() => ({
@@ -191,7 +186,7 @@
             <Table.Cell>
               {#if job.status === 'running' && job.total != null && job.total > 0}
                 <div class="flex items-center gap-2">
-                  <ProgressBar value={percent(job)} class="w-20" />
+                  <ProgressBar value={(job.processed / job.total) * 100} class="w-20" />
                   <span class="num text-xs text-muted-foreground">
                     {job.processed.toLocaleString()} / {job.total.toLocaleString()}
                   </span>

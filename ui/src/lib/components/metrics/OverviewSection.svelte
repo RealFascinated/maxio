@@ -9,9 +9,11 @@
     formatBytesPerSec,
     formatCompact,
     formatSeconds,
+    latencySeriesOf,
     lastValue,
     percentOf,
     seriesOf,
+    statusSeriesOf,
   } from './chart-utils'
   import { deriveHealth, type MetricsView, type SectionId } from './metrics-view'
 
@@ -106,22 +108,13 @@
       title="Requests/s by status"
       mode="stacked"
       format={formatCompact}
-      series={[
-        { key: '2xx', label: '2xx', color: COLORS.s2xx, values: s('req2xx') },
-        { key: '3xx', label: '3xx', color: COLORS.s3xx, values: s('req3xx') },
-        { key: '4xx', label: '4xx', color: COLORS.s4xx, values: s('req4xx') },
-        { key: '5xx', label: '5xx', color: COLORS.s5xx, values: s('req5xx') },
-      ]}
+      series={statusSeriesOf(view.history)}
     />
     <ChartPanel
       {view}
       title="HTTP latency"
       format={formatSeconds}
-      series={[
-        { key: 'p50', label: 'p50', color: COLORS.p50, values: s('httpLatencyP50') },
-        { key: 'p95', label: 'p95', color: COLORS.p95, values: s('httpLatencyP95') },
-        { key: 'p99', label: 'p99', color: COLORS.p99, values: s('httpLatencyP99') },
-      ]}
+      series={latencySeriesOf(view.history, 'http')}
     />
     <ChartPanel
       {view}
