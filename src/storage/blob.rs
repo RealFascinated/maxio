@@ -1208,39 +1208,87 @@ impl Drop for PublishedPart {
         if self.committed {
             return;
         }
-        let restored = match &self.previous {
-            Some(backup) => std::fs::rename(&backup.path, &self.part_path),
-            None => std::fs::remove_file(&self.part_path),
-        };
-        if let Err(error) = restored {
-            tracing::warn!(
-                "failed to restore part {}: {}",
-                self.part_path.display(),
-                error
-            );
+        match self.previous.as_mut() {
+            Some(backup) => {
+                if let Err(error) = std::fs::rename(&backup.path, &self.part_path) {
+                    // The backup is the only copy of the old bytes, so it must survive.
+                    backup.disarm();
+                    tracing::warn!(
+                        "failed to restore part {} from {}: {}",
+                        self.part_path.display(),
+                        backup.path.display(),
+                        error
+                    );
+                }
+            }
+            None => match std::fs::remove_file(&self.part_path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        "failed to remove unrecorded part {}: {}",
+                        self.part_path.display(),
+                        error
+                    );
+                }
+                _ => {}
+            },
         }
     }
 }
 
-/// Swaps `staged` in over `part_path`. The previous part is first hard-linked to `backup_path`,
-/// which is what lets an uncommitted `PublishedPart` restore it. Must run under the upload's lock.
+/// Swaps `staged` in over `part_path`. A new part is hard-linked into place, which leaves the
+/// rename-over path (and its flush cost) to re-uploads. A re-upload first moves the previous part
+/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedPart`
+/// can put it back. Must run under the upload's lock.
 pub async fn publish_part_file(
     part_path: PathBuf,
     backup_path: PathBuf,
     mut staged: StagedPart,
 ) -> Result<PublishedPart, StorageError> {
-    let previous = match fs::hard_link(&part_path, &backup_path).await {
-        Ok(()) => Some(TempPathGuard::new(backup_path)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(StorageError::Io(error)),
-    };
-    fs::rename(&staged.temp.path, &part_path).await?;
-    staged.temp.disarm();
-    Ok(PublishedPart {
-        part_path,
+    let temp_path = staged.temp.path.clone();
+    let linked =
+        retry_after_creating_uploads_dir(&part_path, |_| fs::hard_link(&temp_path, &part_path))
+            .await;
+    if linked.is_ok() {
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    if !fs::try_exists(&part_path).await? {
+        fs::rename(&temp_path, &part_path).await?;
+        staged.temp.disarm();
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    let previous = move_previous_aside(&part_path, backup_path).await?;
+    let published = PublishedPart {
+        part_path: part_path.clone(),
         previous,
         committed: false,
-    })
+    };
+    fs::rename(&temp_path, &part_path).await?;
+    staged.temp.disarm();
+    Ok(published)
+}
+
+/// Moves the current part to `backup_path` so a rename over `part_path` can be undone. Returns
+/// `None` when the part vanished, since there is nothing to restore.
+async fn move_previous_aside(
+    part_path: &Path,
+    backup_path: PathBuf,
+) -> Result<Option<TempPathGuard>, StorageError> {
+    match fs::hard_link(part_path, &backup_path).await {
+        Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => {
+            fs::rename(part_path, &backup_path).await?;
+            Ok(Some(TempPathGuard::new(backup_path)))
+        }
+    }
 }
 
 /// Copy `reader` into `writer` using a fixed-size buffer (never the whole object).

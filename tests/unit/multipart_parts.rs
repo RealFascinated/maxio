@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use maxio::config::MemoryCacheLimits;
 use maxio::iam::{ROOT_CANONICAL_ID, ROOT_DISPLAY_NAME};
 use maxio::storage::blob::BlobStorage;
@@ -242,4 +243,133 @@ async fn overlapping_uploads_of_one_part_leave_file_and_row_agreeing() {
         expected
     );
     assert!(leftover_temp_files(data_dir.path()).is_empty());
+}
+
+/// Part size whose row write the trigger below rejects.
+const FAILING_PART_SIZE: usize = 7777;
+
+/// Makes every `multipart_parts` row write wait 300 ms, and rejects parts of `FAILING_PART_SIZE`.
+async fn slow_part_row_writes(postgres: &testcontainers::ContainerAsync<Postgres>) {
+    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
+    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let mut connection = AsyncPgConnection::establish(&database_url).await.unwrap();
+    diesel::sql_query(format!(
+        "CREATE FUNCTION slow_part_row() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_sleep(0.3);
+           IF NEW.size = {FAILING_PART_SIZE} THEN
+             RAISE EXCEPTION 'injected row failure';
+           END IF;
+           RETURN NEW;
+         END $$"
+    ))
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "CREATE TRIGGER slow_part_row BEFORE INSERT OR UPDATE ON multipart_parts
+         FOR EACH ROW EXECUTE FUNCTION slow_part_row()",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn different_parts_of_one_upload_write_rows_concurrently() {
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let (storage, postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    slow_part_row_writes(&postgres).await;
+    let upload_id = new_upload(storage.as_ref()).await;
+
+    let started = std::time::Instant::now();
+    let upload = |part_number: u32| {
+        storage.upload_part(
+            BUCKET,
+            &upload_id,
+            part_number,
+            Box::pin(io::Cursor::new(vec![part_number as u8; 64 * 1024])),
+            None,
+        )
+    };
+    let (first, second, third, fourth) = tokio::join!(upload(1), upload(2), upload(3), upload(4));
+    let elapsed = started.elapsed();
+
+    for result in [first, second, third, fourth] {
+        result.unwrap();
+    }
+    // Serialized, the four 300 ms row writes would take over 1.2 s.
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "parts of one upload were serialized: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn upload_part_recreates_missing_upload_directory() {
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let (storage, _postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let upload_id = new_upload(storage.as_ref()).await;
+    std::fs::remove_dir_all(
+        data_dir
+            .path()
+            .join("buckets")
+            .join(BUCKET)
+            .join(".uploads")
+            .join(&upload_id),
+    )
+    .unwrap();
+    let payload = vec![0x45; 64 * 1024];
+
+    storage
+        .upload_part(
+            BUCKET,
+            &upload_id,
+            1,
+            Box::pin(io::Cursor::new(payload.clone())),
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        complete_and_read(storage.as_ref(), &upload_id).await,
+        payload
+    );
+}
+
+#[tokio::test]
+async fn failed_row_write_on_reupload_restores_previous_part() {
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let (storage, postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let upload_id = new_upload(storage.as_ref()).await;
+    let original = vec![0x46; 64 * 1024];
+    storage
+        .upload_part(
+            BUCKET,
+            &upload_id,
+            1,
+            Box::pin(io::Cursor::new(original.clone())),
+            None,
+        )
+        .await
+        .unwrap();
+    slow_part_row_writes(&postgres).await;
+
+    let retry = storage
+        .upload_part(
+            BUCKET,
+            &upload_id,
+            1,
+            Box::pin(io::Cursor::new(vec![0x47; FAILING_PART_SIZE])),
+            None,
+        )
+        .await;
+
+    assert!(retry.is_err(), "a failed row write must fail the upload");
+    assert!(leftover_temp_files(data_dir.path()).is_empty());
+    assert_eq!(
+        complete_and_read(storage.as_ref(), &upload_id).await,
+        original
+    );
 }
