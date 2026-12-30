@@ -146,7 +146,7 @@ pub async fn delete_bucket_api(
             .into_response(),
         Err(crate::storage::StorageError::BucketNotEmpty) => (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Bucket is not empty"})),
+            Json(serde_json::json!({"error": "Bucket is not empty: delete its objects and old versions first"})),
         )
             .into_response(),
         Err(e) => (
