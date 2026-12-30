@@ -47,6 +47,7 @@ async fn store_keys(storage: &Arc<dyn Storage>, bucket: &str, keys: &[String]) {
                     Box::pin(tokio::io::empty()),
                     None,
                     None,
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -59,6 +60,7 @@ async fn store_keys(storage: &Arc<dyn Storage>, bucket: &str, keys: &[String]) {
                     Box::pin(std::io::Cursor::new(b"x")),
                     None,
                     None,
+                    Default::default(),
                 )
                 .await
                 .unwrap();
