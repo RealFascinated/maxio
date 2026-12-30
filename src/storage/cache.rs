@@ -4,7 +4,9 @@ use super::{ObjectMeta, StorageError};
 use crate::metrics::{MetricsRegistry, cache_name};
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -87,6 +89,8 @@ pub struct CacheLayer {
     started_at: SystemTime,
     /// Save time of the loaded index. Cache writes after it may be missing from the index.
     index_saved_at: Option<SystemTime>,
+    /// Hash of the encoded index last written by this process; `None` until a write succeeds.
+    saved_index_hash: tokio::sync::Mutex<Option<u64>>,
     metrics: Option<Arc<MetricsRegistry>>,
     write_tracker: std::sync::Mutex<WriteTracker>,
     /// Runs one flush at a time. Two overlapping flushes could copy the same key and race their
@@ -175,6 +179,7 @@ impl CacheLayer {
             unflushed_files_known: AtomicBool::new(false),
             started_at: SystemTime::now(),
             index_saved_at: None,
+            saved_index_hash: tokio::sync::Mutex::new(None),
             metrics: None,
             write_tracker: std::sync::Mutex::new(WriteTracker::default()),
             flush_lock: tokio::sync::Mutex::new(()),
@@ -244,6 +249,8 @@ impl CacheLayer {
             return Ok(());
         }
         self.state_handle.drain().await;
+        // Held across the write so the hash always describes the file currently on disk.
+        let mut saved_index_hash = self.saved_index_hash.lock().await;
         let saved_at = SystemTime::now();
         let publishing: Vec<ObjectKey> = self
             .write_tracker
@@ -263,11 +270,21 @@ impl CacheLayer {
         );
 
         let path = self.index_path();
-        let tmp = path.with_extension("bin.tmp");
         let data = encode_index(&entries, &dirty)?;
-        fs::write(&tmp, data).await?;
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        let hash = hasher.finish();
+        // Unchanged contents: only advance the mtime, which sets the crash suspect window.
+        if *saved_index_hash == Some(hash) && stamp_mtime(&path, saved_at).is_ok() {
+            return Ok(());
+        }
+        // Cleared before writing so a failed write leaves no hash describing the old file.
+        *saved_index_hash = None;
+        let tmp = path.with_extension("bin.tmp");
+        fs::write(&tmp, &data).await?;
         stamp_mtime(&tmp, saved_at)?;
         fs::rename(&tmp, &path).await?;
+        *saved_index_hash = Some(hash);
         Ok(())
     }
 
@@ -1392,6 +1409,9 @@ pub fn encode_index(
     entries: &[(String, String, u64)],
     dirty: &HashSet<ObjectKey>,
 ) -> io::Result<Vec<u8>> {
+    // Sorted so equal contents always encode to identical bytes.
+    let mut sorted_dirty: Vec<&ObjectKey> = dirty.iter().collect();
+    sorted_dirty.sort_unstable();
     let mut buf = Vec::with_capacity(entries.len() * 48 + dirty.len() * 32 + 32);
     buf.extend_from_slice(INDEX_MAGIC);
     buf.push(INDEX_VERSION);
@@ -1402,7 +1422,7 @@ pub fn encode_index(
         buf.extend_from_slice(&size.to_le_bytes());
     }
     buf.extend_from_slice(&(dirty.len() as u64).to_le_bytes());
-    for (bucket, key) in dirty {
+    for (bucket, key) in sorted_dirty {
         write_string(&mut buf, bucket.as_bytes(), u16::MAX as usize)?;
         write_string(&mut buf, key.as_bytes(), u32::MAX as usize)?;
     }
@@ -1606,5 +1626,63 @@ mod tests {
                 .len(),
             4096
         );
+    }
+
+    #[tokio::test]
+    async fn unchanged_index_save_keeps_file_and_advances_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.record_hit_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        let first = std::fs::metadata(&path).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        layer.save_index().await.unwrap();
+        let second = std::fs::metadata(&path).unwrap();
+
+        assert_eq!(first.ino(), second.ino());
+        assert!(second.modified().unwrap() > first.modified().unwrap());
+    }
+
+    #[tokio::test]
+    async fn changed_index_save_rewrites_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.mark_dirty_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        let mut inode = std::fs::metadata(&path).unwrap().ino();
+
+        layer.state.mark_dirty_sync("bucket-a", "k", 20);
+        layer.save_index().await.unwrap();
+        let size_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, size_inode, "size change must rewrite");
+        inode = size_inode;
+
+        layer.state.mark_clean_sync("bucket-a", "k", 20);
+        layer.save_index().await.unwrap();
+        let dirty_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, dirty_inode, "dirty flag change must rewrite");
+        inode = dirty_inode;
+
+        layer.state.record_hit_sync("bucket-a", "other", 5);
+        layer.save_index().await.unwrap();
+        let entry_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, entry_inode, "new entry must rewrite");
+    }
+
+    #[tokio::test]
+    async fn deleted_index_file_is_recreated_on_save() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.record_hit_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        std::fs::remove_file(&path).unwrap();
+
+        layer.save_index().await.unwrap();
+
+        assert!(path.exists());
     }
 }
