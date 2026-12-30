@@ -10,8 +10,7 @@
     type SortingState,
   } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
-  import { sortableHeader } from '$lib/table/sortable'
-  import { serverSortableTableFeatures } from '$lib/table/server-sortable'
+  import { serverSortableTableFeatures, sortableHeader } from '$lib/table/sortable'
   import {
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
@@ -60,7 +59,7 @@
   import { formatBytes } from '$lib/format-bytes'
   import { formatDate } from '$lib/format'
   import { isPreviewable } from '$lib/preview'
-  import { toast, toastApiError } from '$lib/toast'
+  import { copyText, toast, toastApiError } from '$lib/toast'
   import { bucketKeys, objectKeys, settingsKeys } from '$lib/api/keys'
   import { createFolder as createFolderApi, deleteFolder as deleteFolderApi, deleteFolders as deleteFoldersApi, deleteObject as deleteObjectApi, deleteObjects as deleteObjectsApi, downloadUrl, listObjects, previewFolderDelete, presignObject, uploadObject, type FolderDeletePreview, type S3File } from '$lib/api/objects'
   import { getVersioning } from '$lib/api/settings'
@@ -148,7 +147,6 @@
     prefix
     clearSearch()
     sorting = []
-    selectedKeys = new Set()
     detailFile = null
     previewFile = null
     shareKey = null
@@ -209,6 +207,7 @@
   const uploadMutation = createMutation(() => ({
     mutationFn: async (items: { item: UploadItem; file: File }[]) => {
       let uploaded = 0
+      let failed = 0
       for (const { item, file } of items) {
         if (item.status === 'cancelled') continue
         item.status = 'uploading'
@@ -223,17 +222,21 @@
             item.status = 'cancelled'
             continue
           }
+          // A failed file must not leave the rest of the queue stuck in "Queued".
+          console.error('uploadObject failed:', err)
           item.status = 'error'
-          throw err
+          failed++
+          continue
         }
         item.loaded = item.total
         item.status = 'done'
         uploaded++
       }
-      return uploaded
+      return { uploaded, failed }
     },
-    onSuccess: (count) => {
-      if (count > 0) toast.success(count === 1 ? 'File uploaded' : `${count} files uploaded`)
+    onSuccess: ({ uploaded, failed }) => {
+      if (uploaded > 0) toast.success(uploaded === 1 ? 'File uploaded' : `${uploaded} files uploaded`)
+      if (failed > 0) toast.error(failed === 1 ? 'Upload failed' : `${failed} uploads failed`)
       if (fileInput) fileInput.value = ''
       queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
@@ -270,6 +273,21 @@
     queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
   }
 
+  /**
+   * Marks the listings of every parent folder stale without refetching them now. Deleting the
+   * last object in a folder removes that folder from its parent's listing, so the cached parent
+   * would still show it; it refetches when the user navigates back.
+   */
+  function markParentListingsStale() {
+    if (!prefix) return
+    let ancestor = upPrefix
+    for (;;) {
+      queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, ancestor), refetchType: 'none' })
+      if (!ancestor) return
+      ancestor = ancestor.replace(/[^/]+\/$/, '')
+    }
+  }
+
   const deleteObjectMutation = createMutation(() => ({
     mutationFn: (key: string) => deleteObjectApi(bucket, key),
     onSuccess: (_data, key) => {
@@ -277,6 +295,7 @@
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== key))
       if (detailFile?.key === key) detailFile = null
       removeFromObjectCache([key], [])
+      markParentListingsStale()
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
     onError: refetchObjectListing,
@@ -286,7 +305,7 @@
     mutationFn: async ({ folders, objects }: { folders: string[]; objects: string[] }) => {
       const [objectResult, folderResult] = await Promise.all([
         objects.length > 0 ? deleteObjectsApi(bucket, objects) : Promise.resolve({ deleted: 0, failed: [] as string[] }),
-        folders.length > 0 ? deleteFoldersApi(bucket, folders) : Promise.resolve({ deleted: 0, failed: [] as string[] }),
+        deleteFoldersApi(bucket, folders),
       ])
       return { objectResult, folderResult }
     },
@@ -317,6 +336,7 @@
         objects.filter((key) => !failedKeys.has(key)),
         folders.filter((folder) => !failedKeys.has(folder)),
       )
+      markParentListingsStale()
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
       selectedKeys = failedKeys
       showBulkDeleteConfirm = false
@@ -337,7 +357,7 @@
   const deleteFolderMutation = createMutation(() => ({
     mutationFn: (folderPrefix: string) => deleteFolderApi(bucket, folderPrefix),
     onSuccess: (result, folderPrefix) => {
-      const label = prefixLabel(folderPrefix).replace(/\/$/, '')
+      const label = prefixLabel(folderPrefix)
       toast.success(
         result.deleted === 0
           ? `Folder "${label}" deleted`
@@ -346,6 +366,7 @@
       pendingDeletePrefix = null
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== folderPrefix))
       removeFromObjectCache([], [folderPrefix])
+      markParentListingsStale()
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
     onError: refetchObjectListing,
@@ -370,16 +391,8 @@
   })
   const selectableKeys = $derived([...prefixes, ...fileKeys])
   const selectedCount = $derived(selectedKeys.size)
-  const selectedFolderCount = $derived(prefixes.filter((p) => selectedKeys.has(p)).length)
-  const selectedObjectCount = $derived(fileKeys.filter((k) => selectedKeys.has(k)).length)
   const selectedFolderPrefixes = $derived(prefixes.filter((p) => selectedKeys.has(p)))
-  const selectedObjectStats = $derived.by(() => {
-    const selected = files.filter((file) => selectedKeys.has(file.key))
-    return {
-      count: selected.length,
-      sizeBytes: selected.reduce((sum, file) => sum + file.size, 0),
-    }
-  })
+  const selectedFiles = $derived(files.filter((file) => selectedKeys.has(file.key)))
   const allSelected = $derived(selectableKeys.length > 0 && selectableKeys.every((key) => selectedKeys.has(key)))
   const someSelected = $derived(selectableKeys.some((key) => selectedKeys.has(key)))
 
@@ -482,7 +495,6 @@
       })
       .catch((err) => {
         console.error('previewFolderDelete failed:', err)
-        if (!cancelled) folderDeletePreview = null
       })
       .finally(() => {
         if (!cancelled) folderDeletePreviewLoading = false
@@ -511,8 +523,6 @@
     switch (id) {
       case 'select':
         return 'w-9 p-0'
-      case 'name':
-        return 'w-full'
       case 'size':
         return 'w-24 text-right'
       case 'modified':
@@ -611,12 +621,6 @@
     }
   }
 
-  async function handleUpload() {
-    const inputFiles = fileInput?.files
-    if (!inputFiles || inputFiles.length === 0) return
-    await uploadFiles(inputFiles)
-  }
-
   async function confirmPendingDelete() {
     if (!pendingDelete) return
     const key = pendingDelete
@@ -660,36 +664,26 @@
     showBulkDeleteConfirm = true
   }
 
-  function deleteStatsPhrase(count: number, sizeBytes: number): string {
-    const objects = count === 1 ? '1 object' : `${count.toLocaleString()} objects`
-    return `${objects} (${formatBytes(sizeBytes)})`
-  }
-
-  function deleteStatsSuffix(
-    folderPreview: FolderDeletePreview | null,
-    extraCount: number,
-    extraSizeBytes: number,
-  ): string {
+  function deleteStatsSuffix(extraCount = 0, extraSizeBytes = 0): string {
     if (folderDeletePreviewLoading) return ' Counting objects…'
-    if (!folderPreview && extraCount === 0) return ''
-    const count = (folderPreview?.count ?? 0) + extraCount
-    const sizeBytes = (folderPreview?.sizeBytes ?? 0) + extraSizeBytes
-    return ` This will delete ${deleteStatsPhrase(count, sizeBytes)}.`
+    if (!folderDeletePreview && extraCount === 0) return ''
+    const count = (folderDeletePreview?.count ?? 0) + extraCount
+    const sizeBytes = (folderDeletePreview?.sizeBytes ?? 0) + extraSizeBytes
+    const objects = count === 1 ? '1 object' : `${count.toLocaleString()} objects`
+    return ` This will delete ${objects} (${formatBytes(sizeBytes)}).`
   }
 
   function bulkDeleteDescription(): string {
-    const folders = selectedFolderCount
-    const objects = selectedObjectCount
-    const extraCount = objects
-    const extraSizeBytes = selectedObjectStats.sizeBytes
+    const folders = selectedFolderPrefixes.length
+    const objects = selectedFiles.length
     if (folders > 0 && objects > 0) {
-      return `This will permanently delete ${folders === 1 ? '1 folder' : `${folders} folders`} (and everything inside ${folders === 1 ? 'it' : 'them'}) and ${objects === 1 ? '1 object' : `${objects} objects`}.${deleteStatsSuffix(folderDeletePreview, extraCount, extraSizeBytes)}`
+      return `This will permanently delete ${folders === 1 ? '1 folder' : `${folders} folders`} (and everything inside ${folders === 1 ? 'it' : 'them'}) and ${objects === 1 ? '1 object' : `${objects} objects`}.${deleteStatsSuffix(objects, selectedFiles.reduce((sum, file) => sum + file.size, 0))}`
+    }
+    if (folders === 1) {
+      return singleFolderDeleteDescription(selectedFolderPrefixes[0])
     }
     if (folders > 0) {
-      const base = folders === 1
-        ? `This will permanently delete the folder "${prefixLabel(selectedFolderPrefixes[0]).replace(/\/$/, '')}" and everything inside it.`
-        : `This will permanently delete ${folders} folders and everything inside them.`
-      return `${base}${deleteStatsSuffix(folderDeletePreview, 0, 0)}`
+      return `This will permanently delete ${folders} folders and everything inside them.${deleteStatsSuffix()}`
     }
     if (objects === 1) {
       return `This will delete "${displayName([...selectedKeys].find((k) => fileKeys.includes(k))!)}" from this bucket.`
@@ -698,26 +692,12 @@
   }
 
   function singleFolderDeleteDescription(folderPrefix: string): string {
-    const label = prefixLabel(folderPrefix).replace(/\/$/, '')
-    const base = `This will permanently delete the folder "${label}" and everything inside it.`
-    return `${base}${deleteStatsSuffix(folderDeletePreview, 0, 0)}`
-  }
-
-  function bulkDeleteTitle(): string {
-    const folders = selectedFolderCount
-    const objects = selectedObjectCount
-    if (folders > 0 && objects > 0) {
-      return `Delete ${selectedCount} items?`
-    }
-    if (folders > 0) {
-      return folders === 1 ? 'Delete folder?' : `Delete ${folders} folders?`
-    }
-    return objects === 1 ? 'Delete object?' : `Delete ${objects} objects?`
+    return `This will permanently delete the folder "${prefixLabel(folderPrefix)}" and everything inside it.${deleteStatsSuffix()}`
   }
 
   function bulkDeleteLabel(): string {
-    const folders = selectedFolderCount
-    const objects = selectedObjectCount
+    const folders = selectedFolderPrefixes.length
+    const objects = selectedFiles.length
     if (folders > 0 && objects > 0) {
       return `Delete ${selectedCount} items`
     }
@@ -729,11 +709,11 @@
 
   async function confirmBulkDelete() {
     if (selectedCount === 0) return
-    const selection = [...selectedKeys]
-    const folders = selection.filter((k) => prefixes.includes(k))
-    const objects = selection.filter((k) => fileKeys.includes(k))
     try {
-      await deleteSelectionMutation.mutateAsync({ folders, objects })
+      await deleteSelectionMutation.mutateAsync({
+        folders: selectedFolderPrefixes,
+        objects: selectedFiles.map((file) => file.key),
+      })
     } catch (err) {
       console.error('deleteSelection failed:', err)
       toastApiError(err, 'Failed to delete selection')
@@ -767,16 +747,6 @@
     shareExpires = Number(value)
     shareUrl = ''
     void generateShareUrl()
-  }
-
-  async function copyShareUrl() {
-    try {
-      await navigator.clipboard.writeText(shareUrl)
-      toast.success('Presigned URL copied')
-    } catch (err) {
-      console.error('copyShareUrl failed:', err)
-      toast.error('Failed to copy')
-    }
   }
 
   async function createFolder() {
@@ -825,6 +795,20 @@
 
 <svelte:window bind:innerWidth={viewportWidth} />
 
+{#snippet detailDrawer(file: S3File, panel: boolean)}
+  <ObjectDetailDrawer
+    {panel}
+    {bucket}
+    {file}
+    {versioningEnabled}
+    onClose={() => (detailFile = null)}
+    onPreview={(previewed) => (previewFile = previewed)}
+    onShare={openShare}
+    onDelete={(key) => (pendingDelete = key)}
+    onVersionDeleted={() => queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })}
+  />
+{/snippet}
+
 <div
   class="flex items-start gap-3"
   role="region"
@@ -849,7 +833,7 @@
       type="file"
       multiple
       class="hidden"
-      onchange={handleUpload}
+      onchange={() => fileInput?.files && void uploadFiles(fileInput.files)}
     />
 
     <Toolbar>
@@ -938,7 +922,7 @@
         </EmptyState>
       </div>
     {:else}
-      <Table.Root aria-rowcount={objectsQuery.hasNextPage ? -1 : listRows.length + 1}>
+      <Table.Root class="table-fixed" aria-rowcount={objectsQuery.hasNextPage ? -1 : listRows.length + 1}>
         <Table.Header>
           {#each objectTable.getHeaderGroups() as headerGroup (headerGroup.id)}
             <Table.Row>
@@ -1125,31 +1109,12 @@
   </div>
 
   {#if detailFile && wide}
-    <ObjectDetailDrawer
-      panel
-      {bucket}
-      file={detailFile}
-      {versioningEnabled}
-      onClose={() => (detailFile = null)}
-      onPreview={(file) => (previewFile = file)}
-      onShare={openShare}
-      onDelete={(key) => (pendingDelete = key)}
-      onVersionDeleted={() => queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })}
-    />
+    {@render detailDrawer(detailFile, true)}
   {/if}
 </div>
 
 {#if detailFile && !wide}
-  <ObjectDetailDrawer
-    {bucket}
-    file={detailFile}
-    {versioningEnabled}
-    onClose={() => (detailFile = null)}
-    onPreview={(file) => (previewFile = file)}
-    onShare={openShare}
-    onDelete={(key) => (pendingDelete = key)}
-    onVersionDeleted={() => queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })}
-  />
+  {@render detailDrawer(detailFile, false)}
 {/if}
 
 <Dialog
@@ -1201,7 +1166,7 @@
     </div>
     {#snippet footer()}
       <Button type="button" variant="secondary" onclick={() => (shareKey = null)}>Close</Button>
-      <Button type="button" disabled={shareLoading || !shareUrl} onclick={copyShareUrl}>
+      <Button type="button" disabled={shareLoading || !shareUrl} onclick={() => copyText(shareUrl, 'Presigned URL')}>
         <Copy /> Copy
       </Button>
     {/snippet}
@@ -1275,11 +1240,11 @@
 {#if showBulkDeleteConfirm}
   <ConfirmDialog
     open
-    title={bulkDeleteTitle()}
+    title={`${bulkDeleteLabel()}?`}
     description={bulkDeleteDescription()}
     confirmLabel={bulkDeleteLabel()}
     confirmVariant="destructive"
-    loading={deleteSelectionMutation.isPending || (selectedFolderCount > 0 && folderDeletePreviewLoading)}
+    loading={deleteSelectionMutation.isPending || (selectedFolderPrefixes.length > 0 && folderDeletePreviewLoading)}
     onClose={() => (showBulkDeleteConfirm = false)}
     onConfirm={confirmBulkDelete}
   />

@@ -154,7 +154,11 @@ pub(crate) async fn session_from_access_key(
         return Some(ConsoleSession::root(state.config.access_key.clone()));
     }
 
-    let (user, key) = state.user_store.lookup_by_access_key(access_key_id).await?;
+    let (user, key) = state
+        .user_store
+        .lookup_by_access_key(access_key_id)
+        .await
+        .ok()??;
     if key.status != KeyStatus::Active {
         return None;
     }
@@ -181,7 +185,8 @@ pub(crate) async fn session_signing_credentials(
     let (_, key) = state
         .user_store
         .lookup_by_access_key(&session.access_key_id)
-        .await?;
+        .await
+        .ok()??;
     if key.status != KeyStatus::Active {
         return None;
     }

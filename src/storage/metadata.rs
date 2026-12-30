@@ -149,6 +149,12 @@ pub trait MetadataStore: Send + Sync {
         max_keys: usize,
         search: Option<&str>,
     ) -> Result<ListPage, StorageError>;
+    /// Count and total size of current objects whose key starts with `prefix` (literal match, folder markers included).
+    async fn count_objects_under_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<(i64, i64), StorageError>;
     async fn list_objects_delimited_page(
         &self,
         bucket: &str,

@@ -13,14 +13,9 @@ export function isSessionExpiredError(err: unknown): err is SessionExpiredError 
   return err instanceof SessionExpiredError
 }
 
-function requestPath(url: string): string {
-  const path = url.startsWith('http') ? new URL(url).pathname : url
-  return path.split('?')[0] ?? path
-}
-
 function isPublicAuthRequest(url: string): boolean {
-  const path = requestPath(url)
-  return PUBLIC_AUTH_PATHS.some((p) => path === p || path.endsWith(p))
+  const path = url.split('?')[0]
+  return PUBLIC_AUTH_PATHS.some((publicPath) => path.endsWith(publicPath))
 }
 
 let sessionActive = false

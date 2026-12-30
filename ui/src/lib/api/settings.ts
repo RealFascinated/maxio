@@ -34,10 +34,8 @@ export interface CompressionEstimate {
   estimatedSavedBytes: number
 }
 
-const compressionPath = (bucket: string) => `/api/buckets/${encodeURIComponent(bucket)}/compression`
-
 export async function getCompressionEstimate(bucket: string): Promise<CompressionEstimate> {
-  return apiFetch<CompressionEstimate>(`${compressionPath(bucket)}/estimate`)
+  return apiFetch<CompressionEstimate>(`/api/buckets/${encodeURIComponent(bucket)}/compression/estimate`)
 }
 
 export async function getPublicAccess(bucket: string): Promise<PublicAccessResponse> {

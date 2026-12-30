@@ -195,6 +195,49 @@ async fn test_console_list_objects_sort_by_size_desc() {
 }
 
 #[tokio::test]
+async fn test_console_list_objects_sort_by_size_under_multibyte_prefix_excludes_subfolder_files() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/multibyte-bucket", base_url), vec![]).await;
+
+    for (key, body) in [
+        ("日本語/a.txt", b"1".as_slice()),
+        ("日本語/b.txt", b"12345".as_slice()),
+        ("日本語/sub/big.txt", b"0123456789".as_slice()),
+    ] {
+        s3_request(
+            "PUT",
+            &format!("{}/multibyte-bucket/{}", base_url, key),
+            body.to_vec(),
+        )
+        .await;
+    }
+
+    let session = console_login(&base_url).await;
+
+    let resp = client()
+        .get(format!(
+            "{}/api/buckets/multibyte-bucket/objects?prefix=%E6%97%A5%E6%9C%AC%E8%AA%9E/&sort=size&order=desc",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let keys: Vec<String> = body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["key"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["日本語/b.txt".to_string(), "日本語/a.txt".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn test_console_list_objects_returns_all_sibling_folders_on_first_page() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/sibling-bucket", base_url), vec![]).await;
@@ -805,4 +848,97 @@ async fn test_console_delete_folder() {
         .map(|p| p.as_str().unwrap().to_string())
         .collect();
     assert!(prefixes.is_empty());
+}
+
+#[tokio::test]
+async fn test_console_delete_keeps_parent_folder_until_last_child_removed() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/parent-folder-bucket", base_url), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/a.txt", base_url),
+        b"a".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/b.txt", base_url),
+        b"b".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/c.txt", base_url),
+        b"c".to_vec(),
+    )
+    .await;
+
+    let session = console_login(&base_url).await;
+
+    let resp = client()
+        .delete(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/docs/a.txt",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        404,
+        "marker must not appear while children remain"
+    );
+
+    let resp = client()
+        .post(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/delete",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .json(&serde_json::json!({ "keys": ["docs/b.txt"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        404,
+        "marker must not appear while children remain"
+    );
+
+    let resp = client()
+        .delete(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/docs/c.txt",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "empty parent folder must be preserved as a marker"
+    );
 }

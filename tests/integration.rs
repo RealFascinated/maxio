@@ -47,18 +47,24 @@ mod delete_objects;
 mod folder_marker;
 #[path = "integration/iam.rs"]
 mod iam;
+#[path = "integration/iam_cache.rs"]
+mod iam_cache;
 #[path = "integration/lifecycle.rs"]
 mod lifecycle;
 #[path = "integration/list_v1.rs"]
 mod list_v1;
 #[path = "integration/list_v2.rs"]
 mod list_v2;
+#[path = "integration/listing_pagination.rs"]
+mod listing_pagination;
 #[path = "integration/metrics.rs"]
 mod metrics;
 #[path = "integration/multipart.rs"]
 mod multipart;
 #[path = "integration/object.rs"]
 mod object;
+#[path = "integration/overwrite.rs"]
+mod overwrite;
 #[path = "integration/policy.rs"]
 mod policy;
 #[path = "integration/presigned.rs"]

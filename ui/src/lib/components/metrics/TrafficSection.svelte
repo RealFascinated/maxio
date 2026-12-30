@@ -10,8 +10,10 @@
     formatPercent,
     formatRate,
     formatSeconds,
+    latencySeriesOf,
     percentOf,
     seriesOf,
+    statusSeriesOf,
   } from './chart-utils'
   import type { MetricsView } from './metrics-view'
 
@@ -25,8 +27,6 @@
     { value: 'write', label: 'Write' },
   ]
   let latencyKind = $state('http')
-  const latencyKey = (percentile: 'P50' | 'P95' | 'P99') =>
-    `${latencyKind}Latency${percentile}` as Parameters<typeof seriesOf>[1]
 
   const http = $derived(view.snapshot.http)
   const statusItems = $derived([
@@ -57,22 +57,13 @@
     title="Requests/s by status"
     mode="stacked"
     format={formatCompact}
-    series={[
-      { key: '2xx', label: '2xx', color: COLORS.s2xx, values: s('req2xx') },
-      { key: '3xx', label: '3xx', color: COLORS.s3xx, values: s('req3xx') },
-      { key: '4xx', label: '4xx', color: COLORS.s4xx, values: s('req4xx') },
-      { key: '5xx', label: '5xx', color: COLORS.s5xx, values: s('req5xx') },
-    ]}
+    series={statusSeriesOf(view.history)}
   />
   <ChartPanel
     {view}
     title="Latency"
     format={formatSeconds}
-    series={[
-      { key: 'p50', label: 'p50', color: COLORS.p50, values: s(latencyKey('P50')) },
-      { key: 'p95', label: 'p95', color: COLORS.p95, values: s(latencyKey('P95')) },
-      { key: 'p99', label: 'p99', color: COLORS.p99, values: s(latencyKey('P99')) },
-    ]}
+    series={latencySeriesOf(view.history, latencyKind)}
   >
     {#snippet actions()}
       <SegmentedControl

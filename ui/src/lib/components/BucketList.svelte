@@ -2,7 +2,7 @@
   import { untrack } from 'svelte'
   import { createMutation, createQuery } from '@tanstack/svelte-query'
   import { createVirtualizer } from '@tanstack/svelte-virtual'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import {
@@ -16,6 +16,7 @@
   import { Callout } from '$lib/components/ui/callout'
   import { Badge } from '$lib/components/ui/badge'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import { Dialog } from '$lib/components/ui/dialog'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { EmptyState } from '$lib/components/ui/empty-state'
@@ -162,7 +163,19 @@
     return () => scroll.removeEventListener('scroll', closeMenu)
   })
 
-  const rightAligned = new Set(['objectCount', 'sizeBytes', 'storedBytes', 'savedBytes'])
+  /**
+   * Header classes per column. The table is laid out with fixed widths so that virtual rows
+   * cannot resize columns while scrolling; the name column takes the remaining width.
+   */
+  const columnClasses: Record<string, string> = {
+    objectCount: 'w-30 text-right',
+    sizeBytes: 'w-32 text-right',
+    storedBytes: 'w-32 text-right',
+    savedBytes: 'w-26 text-right',
+    createdAt: 'w-68',
+    publicRead: 'w-28',
+    actions: 'w-10',
+  }
 
   const createBucketMutation = createMutation(() => ({
     mutationFn: createBucketApi,
@@ -266,26 +279,8 @@
         <EmptyState title="No matching buckets" />
       </div>
     {:else}
-      <Table.Root aria-rowcount={filteredBuckets.length + 1}>
-        <Table.Header>
-          {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-            <Table.Row class="hover:bg-transparent">
-              {#each headerGroup.headers as header (header.id)}
-                <Table.Head
-                  class={header.column.id === 'actions'
-                    ? 'w-10'
-                    : rightAligned.has(header.column.id)
-                      ? 'text-right'
-                      : undefined}
-                >
-                  {#if !header.isPlaceholder}
-                    <FlexRender header={header} />
-                  {/if}
-                </Table.Head>
-              {/each}
-            </Table.Row>
-          {/each}
-        </Table.Header>
+      <Table.Root class="table-fixed" aria-rowcount={filteredBuckets.length + 1}>
+        <DataTableHeader {table} headClass={(columnId) => columnClasses[columnId]} rowClass="hover:bg-transparent" />
         <Table.Body bind:ref={tableBody}>
           {#if bucketsQuery.isPending}
             {#each Array(5) as _, index (index)}
@@ -311,7 +306,7 @@
               {const bucket = $derived(rows[item.index]!.original)}
               {const saved = $derived(savedBytes(bucket))}
               <Table.Row class="cursor-pointer" aria-rowindex={item.index + 2} onclick={() => goto(routes.bucket(bucket.name))}>
-                <Table.Cell class="font-medium">
+                <Table.Cell class="truncate font-medium">
                   <a
                     href={routes.bucket(bucket.name)}
                     class="rounded-control hover:underline"

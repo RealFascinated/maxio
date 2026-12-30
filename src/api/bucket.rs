@@ -44,7 +44,9 @@ pub async fn list_buckets(
             None,
         )
         .await?;
-        filter_buckets_by_access(&state, &principal, buckets).await
+        filter_buckets_by_access(&state, &principal, buckets)
+            .await
+            .map_err(S3Error::internal)?
     };
 
     let owner_id = if principal.is_anonymous {
@@ -155,7 +157,7 @@ pub async fn delete_bucket(
         return delete_bucket_cors(state, bucket, principal).await;
     }
     if params.contains_key("lifecycle") {
-        return delete_bucket_lifecycle(state, bucket).await;
+        return delete_bucket_lifecycle(state, bucket, principal).await;
     }
     check_bucket_access(&state, &principal, &bucket, "s3:DeleteBucket").await?;
     match state.storage.delete_bucket(&bucket).await {
@@ -192,7 +194,7 @@ pub async fn handle_bucket_put(
         return put_bucket_cors(state, bucket, body, principal).await;
     }
     if params.contains_key("lifecycle") {
-        return put_bucket_lifecycle(state, bucket, body).await;
+        return put_bucket_lifecycle(state, bucket, body, principal).await;
     }
     let bucket_name = bucket.clone();
     let state_for_acl = state.clone();
@@ -396,7 +398,9 @@ async fn put_bucket_lifecycle(
     state: AppState,
     bucket: String,
     body: Body,
+    principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
+    check_bucket_access(&state, &principal, &bucket, "s3:PutLifecycleConfiguration").await?;
     match state.storage.head_bucket(&bucket).await {
         Ok(true) => {}
         Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),
@@ -454,7 +458,9 @@ pub async fn get_bucket_lifecycle(
 async fn delete_bucket_lifecycle(
     state: AppState,
     bucket: String,
+    principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
+    check_bucket_access(&state, &principal, &bucket, "s3:PutLifecycleConfiguration").await?;
     match state.storage.head_bucket(&bucket).await {
         Ok(true) => {}
         Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),

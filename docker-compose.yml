@@ -24,7 +24,6 @@ services:
       - "9000:9000"
     environment:
       MAXIO_DATABASE_URL: postgres://maxio:maxio@postgres:5432/maxio
-      MAXIO_DATA_DIR: /data
       MAXIO_ACCESS_KEY: maxioadmin
       MAXIO_SECRET_KEY: maxioadmin
       MAXIO_ALLOW_INSECURE_DEV: "true"

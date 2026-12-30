@@ -6,11 +6,11 @@ use crate::db::schema::objects;
 use crate::storage::{ObjectMeta, StorageError};
 use diesel::prelude::*;
 use diesel::upsert::excluded;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{db_err, do_upsert_object, get_conn, part_sizes_to_db};
+use super::{clear_object_side_rows, db_err, do_upsert_object, get_conn, part_sizes_to_db};
 
 /// Upper bound on rows per statement; keeps bind parameters far below Postgres' 65535 limit.
 const MAX_BATCH: usize = 128;
@@ -30,8 +30,9 @@ struct PendingUpsert {
 /// Every PUT used to be its own transaction, so concurrent writers serialized on one WAL flush
 /// each. Concurrent upserts are now coalesced into a single multi-row `INSERT .. ON CONFLICT`
 /// (one round trip, one commit). Callers still wait for the commit, so durability is unchanged.
-/// Deletes are deliberately not batched: mixing them in needs an explicit transaction, which
-/// costs more round trips than the shared commit saves.
+/// Each flush clears the tag, ACL and checksum rows of its keys in the same transaction as the
+/// upsert, so an overwrite never keeps the previous object's side rows. Batched objects carry no
+/// side rows of their own, so the clear is one statement for the whole batch.
 pub struct UpsertBatcher {
     queue: mpsc::UnboundedSender<PendingUpsert>,
 }
@@ -123,29 +124,40 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
         })
         .collect();
 
-    let result = diesel::insert_into(objects::table)
-        .values(&rows)
-        .on_conflict((objects::bucket_id, objects::key))
-        .do_update()
-        .set((
-            objects::size.eq(excluded(objects::size)),
-            objects::etag.eq(excluded(objects::etag)),
-            objects::content_type.eq(excluded(objects::content_type)),
-            objects::last_modified.eq(excluded(objects::last_modified)),
-            objects::owner_id.eq(excluded(objects::owner_id)),
-            objects::owner_display_name.eq(excluded(objects::owner_display_name)),
-            objects::version_id.eq(excluded(objects::version_id)),
-            objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
-            objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
-            objects::part_sizes.eq(excluded(objects::part_sizes)),
-            objects::compressed_size.eq(excluded(objects::compressed_size)),
-        ))
-        .execute(&mut *conn)
+    let targets: Vec<(Uuid, &str)> = batch
+        .iter()
+        .map(|p| (p.bucket_id, p.meta.key.as_str()))
+        .collect();
+    let result = conn
+        .transaction::<_, diesel::result::Error, _>(async |conn| {
+            diesel::insert_into(objects::table)
+                .values(&rows)
+                .on_conflict((objects::bucket_id, objects::key))
+                .do_update()
+                .set((
+                    objects::size.eq(excluded(objects::size)),
+                    objects::etag.eq(excluded(objects::etag)),
+                    objects::content_type.eq(excluded(objects::content_type)),
+                    objects::last_modified.eq(excluded(objects::last_modified)),
+                    objects::owner_id.eq(excluded(objects::owner_id)),
+                    objects::owner_display_name.eq(excluded(objects::owner_display_name)),
+                    objects::version_id.eq(excluded(objects::version_id)),
+                    objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
+                    objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
+                    objects::part_sizes.eq(excluded(objects::part_sizes)),
+                    objects::compressed_size.eq(excluded(objects::compressed_size)),
+                ))
+                .execute(conn)
+                .await?;
+            // After the upsert, so its row locks order concurrent writers of the same keys.
+            clear_object_side_rows(conn, &targets).await?;
+            Ok(())
+        })
         .await;
     drop(rows);
 
     match result {
-        Ok(_) => {
+        Ok(()) => {
             for pending in batch.drain(..) {
                 let _ = pending.reply.send(Ok(()));
             }
