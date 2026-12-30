@@ -47,10 +47,32 @@ pub async fn scan_orphaned_meta(
         report_progress("scanning", done, total);
         let paths = payload_paths(blobs, cache_buckets.as_deref(), &reference);
         if !any_path_may_exist(&paths).await {
+            ensure_bucket_directory_exists(blobs, &reference.bucket).await?;
             orphans.push(reference);
         }
     }
     Ok(orphans)
+}
+
+/// Fails when a bucket directory is gone or unreadable, which usually means the data disk is not
+/// mounted. Every row in such a bucket then looks missing, so the scan must stop before any row
+/// is reported for deletion.
+async fn ensure_bucket_directory_exists(
+    blobs: &BlobStorage,
+    bucket: &str,
+) -> Result<(), StorageError> {
+    // BlobStorage keeps its buckets root private; any object path sits directly under the bucket dir.
+    let probe_path = blobs.object_path(bucket, "probe");
+    let bucket_dir = probe_path
+        .parent()
+        .expect("object paths are always nested under the bucket directory");
+    match tokio::fs::metadata(bucket_dir).await {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        _ => Err(StorageError::Io(std::io::Error::other(format!(
+            "bucket directory {} is missing or unreadable; is the data disk mounted?",
+            bucket_dir.display()
+        )))),
+    }
 }
 
 /// Deletes the orphaned rows that are still orphaned. Each row is repaired under its key lock,
@@ -139,6 +161,8 @@ async fn repair_orphan(
     if any_path_may_exist(&payload_paths(&storage.blobs, cache_buckets, reference)).await {
         return Ok(false);
     }
+    // Checked again here: the disk may have been unmounted since the scan.
+    ensure_bucket_directory_exists(&storage.blobs, bucket).await?;
     let deleted = storage
         .meta
         .delete_object_versions_batch(bucket, &[(reference.key.clone(), pair_version_id)])

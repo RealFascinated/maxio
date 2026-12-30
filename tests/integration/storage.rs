@@ -613,6 +613,80 @@ async fn orphan_repair_skips_an_object_rewritten_after_the_scan() {
 }
 
 #[tokio::test]
+async fn orphan_scan_and_repair_fail_when_the_bucket_directory_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let (storage, _meta, pool) = orphan_test_storage(&data_dir, &database_url).await;
+    create_orphan_bucket(&storage, "unmounted-bucket").await;
+    put_orphan_test_bytes(&storage, "unmounted-bucket", "data.txt", b"unmounted").await;
+    let bucket_dir = tmp.path().join("buckets/unmounted-bucket");
+    tokio::fs::remove_file(bucket_dir.join("data.txt"))
+        .await
+        .unwrap();
+
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let orphans = maxio::storage::orphans::scan_orphaned_meta(Arc::clone(&pool), &blobs, None)
+        .await
+        .unwrap();
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+
+    // The disk goes away between the scan and the repair.
+    tokio::fs::remove_dir_all(&bucket_dir).await.unwrap();
+    let repair_error = maxio::storage::orphans::delete_orphaned_meta(&storage, None, &orphans)
+        .await
+        .unwrap_err();
+    assert!(repair_error.to_string().contains("unmounted-bucket"));
+
+    let scan_error = maxio::storage::orphans::scan_orphaned_meta(Arc::clone(&pool), &blobs, None)
+        .await
+        .unwrap_err();
+    assert!(scan_error.to_string().contains("unmounted-bucket"));
+    assert!(
+        storage
+            .head_object("unmounted-bucket", "data.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn orphan_repair_still_removes_a_missing_file_in_an_existing_bucket_directory() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let (storage, _meta, pool) = orphan_test_storage(&data_dir, &database_url).await;
+    create_orphan_bucket(&storage, "existing-bucket").await;
+    for key in ["kept.txt", "missing.txt"] {
+        put_orphan_test_bytes(&storage, "existing-bucket", key, b"repair").await;
+    }
+    tokio::fs::remove_file(tmp.path().join("buckets/existing-bucket/missing.txt"))
+        .await
+        .unwrap();
+
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let orphans = maxio::storage::orphans::scan_orphaned_meta(Arc::clone(&pool), &blobs, None)
+        .await
+        .unwrap();
+    assert_eq!(orphans.len(), 1, "{orphans:?}");
+    assert_eq!(orphans[0].key, "missing.txt");
+    let removed = maxio::storage::orphans::delete_orphaned_meta(&storage, None, &orphans)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        storage
+            .head_object("existing-bucket", "kept.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
 async fn test_lifecycle_sweep_expires_current_objects() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
