@@ -12,8 +12,9 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
-    AclGrantRow, PutBucketContext, db_err, encode_grantee, format_ts, get_conn, grants_to_acl,
-    parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db, resolve_bucket_id,
+    AclGrantRow, PutBucketContext, apply_side_tables, db_err, encode_grantee, format_ts, get_conn,
+    grants_to_acl, parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db,
+    resolve_bucket_id,
 };
 
 /// Tags and ACL grants need one row per entry, so those PUTs skip the batcher. A checksum is a
@@ -157,11 +158,7 @@ pub async fn get_object_for_read(
     ctx.object_read_cache().record_miss();
     let started = crate::perf::start();
     let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = if let Some(entry) = ctx.bucket_cache().get(bucket_name) {
-        entry.id
-    } else {
-        resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
-    };
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 
     let row: ObjectReadRow = objects::table
         .left_join(object_checksums::table.on(objects::id.eq(object_checksums::object_id)))
@@ -291,7 +288,7 @@ pub async fn put_object_acl(
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
     conn.transaction::<_, StorageError, _>(async |conn| {
         let object_id = lock_object_row(conn, bucket_id, key).await?;
-        replace_object_acl(conn, object_id, Some(&acl)).await
+        replace_object_acl(conn, object_id, &acl).await
     })
     .await
 }
@@ -343,10 +340,9 @@ pub async fn put_object_tags(
 ) -> Result<(), StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let tags_opt = if tags.is_empty() { None } else { Some(tags) };
     conn.transaction::<_, StorageError, _>(async |conn| {
         let object_id = lock_object_row(conn, bucket_id, key).await?;
-        replace_object_tags(conn, object_id, tags_opt.as_ref()).await
+        replace_object_tags(conn, object_id, &tags).await
     })
     .await
 }
@@ -407,29 +403,16 @@ pub async fn delete_object_tags(
     put_object_tags(ctx, bucket_name, key, HashMap::new()).await
 }
 
-fn meta_for_read_cache(meta: &ObjectMeta) -> ObjectMeta {
-    ObjectMeta {
-        key: meta.key.clone(),
-        size: meta.size,
-        etag: meta.etag.clone(),
-        content_type: meta.content_type.clone(),
-        last_modified: meta.last_modified.clone(),
-        owner_id: meta.owner_id.clone(),
-        owner_display_name: meta.owner_display_name.clone(),
-        acl: None,
-        version_id: meta.version_id.clone(),
-        is_delete_marker: meta.is_delete_marker,
-        checksum_algorithm: meta.checksum_algorithm,
-        checksum_value: meta.checksum_value.clone(),
-        tags: None,
-        part_sizes: meta.part_sizes.clone(),
-        compressed_size: meta.compressed_size,
-    }
-}
-
 pub(super) fn write_through_read_cache(ctx: &DbContext, bucket_name: &str, meta: &ObjectMeta) {
-    ctx.object_read_cache()
-        .insert(bucket_name, &meta.key, meta_for_read_cache(meta));
+    ctx.object_read_cache().insert(
+        bucket_name,
+        &meta.key,
+        ObjectMeta {
+            acl: None,
+            tags: None,
+            ..meta.clone()
+        },
+    );
 }
 
 pub(crate) fn row_into_read_meta(row: ObjectRow) -> ObjectMeta {
@@ -484,44 +467,9 @@ pub(crate) async fn row_into_meta(
         .optional()
         .map_err(db_err)?;
 
-    let acl = if acl_rows.is_empty() {
-        None
-    } else {
-        Some(grants_to_acl(
-            &row.owner_id,
-            &row.owner_display_name,
-            &acl_rows,
-        )?)
-    };
-
-    let tags_map = if tags.is_empty() {
-        None
-    } else {
-        Some(tags.into_iter().collect())
-    };
-
-    let (checksum_algorithm, checksum_value) = match checksum {
-        Some((algo, value)) => (ChecksumAlgorithm::from_header_str(&algo), Some(value)),
-        None => (None, None),
-    };
-
-    Ok(ObjectMeta {
-        key: row.key,
-        size: row.size as u64,
-        etag: row.etag,
-        content_type: row.content_type,
-        last_modified: format_ts(row.last_modified),
-        owner_id: row.owner_id,
-        owner_display_name: row.owner_display_name,
-        acl,
-        version_id: row.version_id,
-        is_delete_marker: row.is_delete_marker,
-        checksum_algorithm,
-        checksum_value,
-        tags: tags_map,
-        part_sizes: part_sizes_from_db(row.part_sizes),
-        compressed_size: row.compressed_size.map(|s| s as u64),
-    })
+    let mut meta = row_into_read_meta(row);
+    apply_side_tables(&mut meta, tags, acl_rows, checksum)?;
+    Ok(meta)
 }
 
 #[derive(Queryable, Selectable)]
@@ -555,13 +503,13 @@ struct ObjectReadRow {
 async fn replace_object_tags(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    tags: Option<&HashMap<String, String>>,
+    tags: &HashMap<String, String>,
 ) -> Result<(), StorageError> {
     diesel::delete(object_tags::table.filter(object_tags::object_id.eq(object_id)))
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_tags(conn, object_id, tags)
+    insert_object_tags(conn, object_id, Some(tags))
         .await
         .map_err(db_err)
 }
@@ -596,13 +544,13 @@ async fn insert_object_tags(
 async fn replace_object_acl(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    acl: Option<&Acl>,
+    acl: &Acl,
 ) -> Result<(), StorageError> {
     diesel::delete(object_acl_grants::table.filter(object_acl_grants::object_id.eq(object_id)))
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_acl(conn, object_id, acl)
+    insert_object_acl(conn, object_id, Some(acl))
         .await
         .map_err(db_err)
 }
