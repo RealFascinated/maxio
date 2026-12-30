@@ -18,6 +18,8 @@ pub enum S3ErrorCode {
     InvalidAccessKeyId,
     InvalidArgument,
     InvalidBucketName,
+    InvalidRequest,
+    IncompleteBody,
     InvalidPart,
     MalformedXML,
     NoSuchBucket,
@@ -46,6 +48,8 @@ impl S3ErrorCode {
             Self::InvalidAccessKeyId => "InvalidAccessKeyId",
             Self::InvalidArgument => "InvalidArgument",
             Self::InvalidBucketName => "InvalidBucketName",
+            Self::InvalidRequest => "InvalidRequest",
+            Self::IncompleteBody => "IncompleteBody",
             Self::InvalidPart => "InvalidPart",
             Self::MalformedXML => "MalformedXML",
             Self::NoSuchBucket => "NoSuchBucket",
@@ -167,11 +171,23 @@ impl S3Error {
         Self::new(S3ErrorCode::InvalidArgument, msg)
     }
 
+    pub fn invalid_request(msg: &str) -> Self {
+        Self::new(S3ErrorCode::InvalidRequest, msg)
+    }
+
     pub fn bad_digest() -> Self {
         Self::new(
             S3ErrorCode::BadDigest,
             "The Content-MD5 you specified did not match what we received.",
         )
+    }
+
+    pub fn incomplete_body() -> Self {
+        Self {
+            code: S3ErrorCode::IncompleteBody,
+            message: "You did not provide the number of bytes specified by the Content-Length HTTP header.".into(),
+            resource: None,
+        }
     }
 
     pub fn bad_checksum(algo: &str) -> Self {

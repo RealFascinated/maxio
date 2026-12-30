@@ -129,13 +129,7 @@ impl ObjectStorage {
         let final_path = self.blobs.object_write_path(bucket, key)?;
         let Some(temp) = self
             .blobs
-            .compress_to_temp(
-                bucket,
-                self.blobs.write_buckets_dir()?,
-                &final_path,
-                source,
-                meta.size,
-            )
+            .compress_to_temp(bucket, self.blobs.write_buckets_dir()?, source, meta.size)
             .await?
         else {
             return Ok(CompressOutcome::Skipped);
@@ -156,7 +150,7 @@ impl ObjectStorage {
         }
         self.blobs
             .complete_object_write(bucket, key, &final_path, temp.stored_size)
-            .await?;
+            .await;
         Ok(CompressOutcome::Compressed {
             before: meta.size,
             after: temp.stored_size,
@@ -193,13 +187,7 @@ impl ObjectStorage {
         let final_path = self.blobs.version_data_path(bucket, key, version_id);
         let Some(temp) = self
             .blobs
-            .compress_to_temp(
-                bucket,
-                &self.blobs.buckets_dir,
-                &final_path,
-                source,
-                meta.size,
-            )
+            .compress_to_temp(bucket, &self.blobs.buckets_dir, source, meta.size)
             .await?
         else {
             return Ok(CompressOutcome::Skipped);

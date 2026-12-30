@@ -174,3 +174,103 @@ async fn test_copy_object_no_leading_slash() {
     let resp = s3_request("GET", &format!("{}/mybucket/dst.txt", base_url), vec![]).await;
     assert_eq!(resp.bytes().await.unwrap().as_ref(), b"no slash");
 }
+
+#[tokio::test]
+async fn test_copy_object_from_old_version_restores_it() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{base_url}/mybucket"), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/mybucket?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    let old_put = s3_request(
+        "PUT",
+        &format!("{base_url}/mybucket/k"),
+        b"old bytes".to_vec(),
+    )
+    .await;
+    let old_version = old_put.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    s3_request(
+        "PUT",
+        &format!("{base_url}/mybucket/k"),
+        b"new bytes".to_vec(),
+    )
+    .await;
+
+    let copy_source = format!("/mybucket/k?versionId={old_version}");
+    let copy = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/mybucket/k"),
+        vec![],
+        vec![("x-amz-copy-source", copy_source.as_str())],
+    )
+    .await;
+    assert_eq!(copy.status(), 200);
+    assert_eq!(copy.headers()["x-amz-copy-source-version-id"], old_version);
+
+    let restored = s3_request("GET", &format!("{base_url}/mybucket/k"), vec![]).await;
+    assert_eq!(restored.bytes().await.unwrap().as_ref(), b"old bytes");
+}
+
+#[tokio::test]
+async fn test_copy_object_unknown_version_is_no_such_version() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{base_url}/mybucket"), vec![]).await;
+    s3_request("PUT", &format!("{base_url}/mybucket/k"), b"data".to_vec()).await;
+
+    let copy = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/mybucket/dst.txt"),
+        vec![],
+        vec![("x-amz-copy-source", "/mybucket/k?versionId=does-not-exist")],
+    )
+    .await;
+    assert_eq!(copy.status(), 404);
+    assert!(copy.text().await.unwrap().contains("NoSuchVersion"));
+}
+
+#[tokio::test]
+async fn test_copy_object_empty_version_id_is_invalid_argument() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{base_url}/mybucket"), vec![]).await;
+    s3_request("PUT", &format!("{base_url}/mybucket/k"), b"data".to_vec()).await;
+
+    let copy = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/mybucket/dst.txt"),
+        vec![],
+        vec![("x-amz-copy-source", "/mybucket/k?versionId=")],
+    )
+    .await;
+    assert_eq!(copy.status(), 400);
+    assert!(copy.text().await.unwrap().contains("InvalidArgument"));
+}
+
+#[tokio::test]
+async fn test_copy_object_key_containing_encoded_version_marker_copies_that_key() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{base_url}/mybucket"), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/mybucket/a%3FversionId%3Dx"),
+        b"literal key".to_vec(),
+    )
+    .await;
+
+    let copy = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/mybucket/dst.txt"),
+        vec![],
+        vec![("x-amz-copy-source", "/mybucket/a%3FversionId%3Dx")],
+    )
+    .await;
+    assert_eq!(copy.status(), 200);
+
+    let copied = s3_request("GET", &format!("{base_url}/mybucket/dst.txt"), vec![]).await;
+    assert_eq!(copied.bytes().await.unwrap().as_ref(), b"literal key");
+}

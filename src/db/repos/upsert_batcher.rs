@@ -4,13 +4,80 @@ use std::sync::Arc;
 use crate::db::DbPool;
 use crate::db::schema::objects;
 use crate::storage::{ObjectMeta, StorageError};
+use diesel::pg::Pg;
 use diesel::prelude::*;
+use diesel::query_builder::{AstPass, QueryFragment};
+use diesel::result::QueryResult;
+use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
 use diesel::upsert::excluded;
+use diesel_async::methods::ExecuteDsl;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
 use super::{clear_object_side_rows, db_err, do_upsert_object, get_conn, part_sizes_to_db};
+
+/// Inserts one checksum row per `(bucket_id, key, algorithm, value)` entry. Callers run it after
+/// the upsert and clear in the same transaction, so the previous checksum rows are already gone.
+async fn insert_object_checksums(
+    conn: &mut diesel_async::AsyncPgConnection,
+    checksums: &[(Uuid, &str, &str, &str)],
+) -> Result<(), diesel::result::Error> {
+    if checksums.is_empty() {
+        return Ok(());
+    }
+    ExecuteDsl::execute(
+        InsertObjectChecksums {
+            bucket_ids: checksums.iter().map(|(bucket_id, ..)| *bucket_id).collect(),
+            keys: checksums.iter().map(|(_, key, _, _)| *key).collect(),
+            algorithms: checksums
+                .iter()
+                .map(|(_, _, algorithm, _)| *algorithm)
+                .collect(),
+            values: checksums.iter().map(|(_, _, _, value)| *value).collect(),
+        },
+        conn,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The checksum insert as a typed fragment rather than `sql_query`, so diesel-async can cache its
+/// prepared statement. `sql_query` is never cached and would be re-parsed on every flush.
+#[derive(diesel::QueryId)]
+struct InsertObjectChecksums<'a> {
+    bucket_ids: Vec<Uuid>,
+    keys: Vec<&'a str>,
+    algorithms: Vec<&'a str>,
+    values: Vec<&'a str>,
+}
+
+/// Inserts the checksum rows of a flushed batch in one statement. Joining on bucket and key finds
+/// the objects the upsert just wrote, so no ids need to come back from it. The arrays are bound,
+/// never spliced into the SQL text.
+impl QueryFragment<Pg> for InsertObjectChecksums<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql(
+            "
+    INSERT INTO object_checksums (object_id, algorithm, value)
+    SELECT objects.id, target.algorithm, target.value
+    FROM unnest(",
+        );
+        pass.push_bind_param::<Array<SqlUuid>, _>(&self.bucket_ids)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.algorithms)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.values)?;
+        pass.push_sql(
+            ")
+        AS target(bucket_id, key, algorithm, value)
+    JOIN objects ON objects.bucket_id = target.bucket_id AND objects.key = target.key",
+        );
+        Ok(())
+    }
+}
 
 /// Upper bound on rows per statement; keeps bind parameters far below Postgres' 65535 limit.
 const MAX_BATCH: usize = 128;
@@ -32,7 +99,8 @@ struct PendingUpsert {
 /// (one round trip, one commit). Callers still wait for the commit, so durability is unchanged.
 /// Each flush clears the tag, ACL and checksum rows of its keys in the same transaction as the
 /// upsert, so an overwrite never keeps the previous object's side rows. Batched objects carry no
-/// side rows of their own, so the clear is one statement for the whole batch.
+/// tags or ACL, so the clear is one statement for the whole batch, and the checksums they do carry
+/// are inserted by one more statement in that transaction.
 pub struct UpsertBatcher {
     queue: mpsc::UnboundedSender<PendingUpsert>,
 }
@@ -100,11 +168,15 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
         .enumerate()
         .map(|(index, p)| ((p.bucket_id, p.meta.key.as_str()), index))
         .collect();
-    let rows: Vec<_> = batch
+    let winners: Vec<&PendingUpsert> = batch
         .iter()
         .enumerate()
         .filter(|(index, p)| latest[&(p.bucket_id, p.meta.key.as_str())] == *index)
-        .map(|(_, p)| {
+        .map(|(_, p)| p)
+        .collect();
+    let rows: Vec<_> = winners
+        .iter()
+        .map(|p| {
             (
                 objects::id.eq(Uuid::now_v7()),
                 objects::bucket_id.eq(p.bucket_id),
@@ -127,6 +199,17 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
     let targets: Vec<(Uuid, &str)> = batch
         .iter()
         .map(|p| (p.bucket_id, p.meta.key.as_str()))
+        .collect();
+    let checksums: Vec<(Uuid, &str, &str, &str)> = winners
+        .iter()
+        .filter_map(
+            |p| match (p.meta.checksum_algorithm, p.meta.checksum_value.as_deref()) {
+                (Some(algorithm), Some(value)) => {
+                    Some((p.bucket_id, p.meta.key.as_str(), algorithm.db_name(), value))
+                }
+                _ => None,
+            },
+        )
         .collect();
     let result = conn
         .transaction::<_, diesel::result::Error, _>(async |conn| {
@@ -151,6 +234,7 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
                 .await?;
             // After the upsert, so its row locks order concurrent writers of the same keys.
             clear_object_side_rows(conn, &targets).await?;
+            insert_object_checksums(conn, &checksums).await?;
             Ok(())
         })
         .await;
