@@ -818,6 +818,7 @@ async fn fast_path_taken(
             destination_key,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap()
@@ -902,7 +903,16 @@ async fn copy_row_write_failure_keeps_previous_destination() {
         .fail_next_object_write(WriteFault::FailBeforeWrite);
     let result = fixture
         .storage
-        .copy_stored_object("row", "src.txt", None, "row", "dst.txt", None, None)
+        .copy_stored_object(
+            "row",
+            "src.txt",
+            None,
+            "row",
+            "dst.txt",
+            None,
+            None,
+            Default::default(),
+        )
         .await;
     assert!(result.is_err());
     assert_eq!(read(&fixture.storage, "row", "dst.txt").await, b"old bytes");

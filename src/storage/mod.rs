@@ -21,7 +21,6 @@ pub use object_storage::ObjectStorage;
 pub use pg_metadata::PgMetadataStore;
 pub use traits::Storage;
 
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
 use tokio::io::AsyncRead;
@@ -60,19 +59,12 @@ pub struct BatchDeleteObject {
     pub version_id: Option<String>,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorsRule {
     pub allowed_origins: Vec<String>,
     pub allowed_methods: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_headers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expose_headers: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_age_seconds: Option<u32>,
 }
 
@@ -83,41 +75,16 @@ pub enum VersioningState {
     Suspended,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BucketMeta {
     pub name: String,
     pub created_at: String,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub versioning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors_rules: Option<Vec<CorsRule>>,
-    #[serde(default = "default_owner_id", skip_serializing_if = "is_root_owner")]
     pub owner_id: String,
-    #[serde(
-        default = "default_owner_display_name",
-        skip_serializing_if = "is_root_owner_display"
-    )]
     pub owner_display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<crate::iam::Acl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
-}
-
-fn default_owner_id() -> String {
-    crate::iam::ROOT_CANONICAL_ID.to_string()
-}
-
-fn default_owner_display_name() -> String {
-    crate::iam::ROOT_DISPLAY_NAME.to_string()
-}
-
-fn is_root_owner(id: &str) -> bool {
-    id == crate::iam::ROOT_CANONICAL_ID
-}
-
-fn is_root_owner_display(name: &str) -> bool {
-    name == crate::iam::ROOT_DISPLAY_NAME
 }
 
 impl BucketMeta {
@@ -145,36 +112,23 @@ pub struct ObjectSideRows {
     pub acl: Option<crate::iam::Acl>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ObjectMeta {
     pub key: String,
     pub size: u64,
     pub etag: String,
     pub content_type: String,
     pub last_modified: String,
-    #[serde(default = "default_owner_id", skip_serializing_if = "is_root_owner")]
     pub owner_id: String,
-    #[serde(
-        default = "default_owner_display_name",
-        skip_serializing_if = "is_root_owner_display"
-    )]
     pub owner_display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<crate::iam::Acl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub is_delete_marker: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_sizes: Option<Vec<u64>>,
     /// Size of the stored file when the payload is LZ4-compressed; `None` when stored raw.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compressed_size: Option<u64>,
 }
 
@@ -219,27 +173,24 @@ impl ObjectMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MultipartUploadMeta {
     pub upload_id: String,
     pub bucket: String,
     pub key: String,
     pub content_type: String,
     pub initiated: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PartMeta {
     pub part_number: u32,
     pub etag: String,
     /// Plaintext byte length of the part (what the client uploaded).
     pub size: u64,
     pub last_modified: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_value: Option<String>,
 }
 
@@ -302,9 +253,6 @@ pub async fn batch_delete_keys(
     chunk_size: usize,
 ) -> Result<BatchDeleteOutcome, StorageError> {
     let mut outcome = BatchDeleteOutcome::default();
-    if keys.is_empty() {
-        return Ok(outcome);
-    }
     for chunk in keys.chunks(chunk_size.max(1)) {
         let batch: Vec<BatchDeleteObject> = chunk
             .iter()
@@ -349,9 +297,6 @@ pub async fn list_objects_all(
 /// Create each bucket in `default_buckets` (comma-separated) if it does not
 /// already exist. Invalid S3 names are logged and skipped; errors are non-fatal.
 pub async fn provision_default_buckets(storage: &dyn Storage, default_buckets: &str) {
-    if default_buckets.is_empty() {
-        return;
-    }
     for bucket_name in default_buckets.split(',') {
         let bucket_name = bucket_name.trim();
         if bucket_name.is_empty() {
@@ -363,8 +308,8 @@ pub async fn provision_default_buckets(storage: &dyn Storage, default_buckets: &
         }
         let meta = BucketMeta::new_for_owner(
             bucket_name.to_string(),
-            default_owner_id(),
-            default_owner_display_name(),
+            crate::iam::ROOT_CANONICAL_ID.to_string(),
+            crate::iam::ROOT_DISPLAY_NAME.to_string(),
         );
         match storage.create_bucket(&meta).await {
             Ok(true) => tracing::info!("Created default bucket: {}", bucket_name),

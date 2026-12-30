@@ -227,6 +227,8 @@ pub struct DeleteRequest {
 pub enum DeleteChild {
     #[serde(rename = "Object")]
     Object(DeleteObjectEntry),
+    #[serde(rename = "Quiet")]
+    Quiet(bool),
     #[serde(other)]
     Other,
 }

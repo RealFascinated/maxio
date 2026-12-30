@@ -1,7 +1,8 @@
 use crate::db::repos::BucketAuthSnapshot;
 use crate::error::S3Error;
 use crate::iam::Acl;
-use crate::iam::authz::authorize;
+use crate::iam::authz::{acl_grants, authorize, identity_policies, object_arn};
+use crate::iam::policy::{AuthDecision, evaluate, parse_policy_json};
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 
@@ -75,6 +76,66 @@ pub async fn check_bucket_access(
     let resource = crate::iam::authz::bucket_arn(bucket);
     check_access(state, principal, action, &resource, &ctx, None).await?;
     Ok(ctx)
+}
+
+/// Decides `action` on each key of one bucket with the rules `check_object_access` applies to a
+/// single key. Bucket auth, the bucket policy and the caller's identity policies are loaded once
+/// for the whole batch. Object ACLs are read only for keys that no policy decides and that the
+/// bucket ACL does not allow, because the stored ACL is per object.
+///
+/// Returns one flag per key, in the order of `keys`.
+pub async fn check_objects_access(
+    state: &AppState,
+    principal: &Principal,
+    bucket: &str,
+    keys: &[&str],
+    action: &str,
+) -> Result<Vec<bool>, S3Error> {
+    if principal.is_root {
+        return Ok(vec![true; keys.len()]);
+    }
+
+    let ctx = load_bucket_auth(state, bucket).await?;
+    if is_bucket_owner(principal, &ctx.owner_id) {
+        return Ok(vec![true; keys.len()]);
+    }
+
+    let identity_policies = if principal.is_anonymous {
+        Default::default()
+    } else {
+        identity_policies(state, principal)
+            .await
+            .map_err(S3Error::internal)?
+    };
+    let bucket_policy = ctx
+        .policy
+        .as_deref()
+        .and_then(|json| parse_policy_json(json).ok());
+
+    let mut allowed = Vec::with_capacity(keys.len());
+    for key in keys {
+        let resource = object_arn(bucket, key);
+        let decision = evaluate(
+            principal,
+            action,
+            &resource,
+            &identity_policies,
+            bucket_policy.as_ref(),
+        );
+        let is_allowed = match decision {
+            AuthDecision::Allow => true,
+            AuthDecision::Deny => false,
+            AuthDecision::NoMatch => {
+                acl_grants(ctx.acl.as_ref(), principal, action)
+                    || match state.storage.get_object_acl(bucket, key).await {
+                        Ok(object_acl) => acl_grants(Some(&object_acl), principal, action),
+                        Err(_) => false,
+                    }
+            }
+        };
+        allowed.push(is_allowed);
+    }
+    Ok(allowed)
 }
 
 fn is_bucket_owner(principal: &Principal, owner_id: &str) -> bool {

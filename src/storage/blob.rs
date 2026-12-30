@@ -1643,8 +1643,19 @@ pub(crate) fn temp_payload_path(buckets_base: &Path, bucket: &str) -> PathBuf {
         .join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()))
 }
 
-/// How many times `retry_after_creating_dir` re-creates a missing directory before giving up.
-const DIR_CREATE_ATTEMPTS: u32 = 3;
+/// How many times `retry_after_creating_dir` re-creates a missing directory before giving up. High
+/// enough that a folder many deletes keep emptying does not fail an upload.
+const DIR_CREATE_ATTEMPTS: u32 = 16;
+
+/// Whether creating a directory failed because a concurrent prune removed part of its path. An
+/// existing folder that vanishes before `create_dir_all` looks at it reports AlreadyExists. A file
+/// in the way reports that too, and then the retried operation returns the lasting error.
+fn is_prune_race(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists
+    )
+}
 
 /// Runs `operation`, creating `directory` and retrying when it reports NotFound. A concurrent
 /// delete can prune an emptied folder between attempts, hence the bounded retries. When `source`
@@ -1672,9 +1683,8 @@ where
             return Err(error);
         }
         attempts_left -= 1;
-        // A concurrent prune can also remove a folder while this creates the one below it.
         match fs::create_dir_all(directory).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            Err(error) if !is_prune_race(&error) => return Err(error),
             _ => {}
         }
     }
@@ -1702,7 +1712,7 @@ pub(crate) fn retry_after_creating_dir_blocking<T>(
         }
         attempts_left -= 1;
         match std::fs::create_dir_all(directory) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            Err(error) if !is_prune_race(&error) => return Err(error),
             _ => {}
         }
     }

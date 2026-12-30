@@ -841,6 +841,9 @@ pub async fn list_object_versions_page(
         .await
         .map_err(db_err)?;
     let versions_exhausted = version_rows.len() > max_keys;
+    // When the version query is truncated, every kept version row sorts at or before this key, so
+    // the page's last entry is at or before it and no current null object after it can be listed.
+    let last_kept_key = versions_exhausted.then(|| version_rows[max_keys - 1].key.clone());
 
     let mut entries: Vec<(VersionOrder, ListedVersion)> = version_rows
         .into_iter()
@@ -878,6 +881,12 @@ pub async fn list_object_versions_page(
     }
     if let Some(marker) = key_marker {
         current_query = current_query.filter(objects::key.gt(marker));
+    }
+    // Without truncation the version rows already cover the rest of the page, and the scan is bounded
+    // because every object with a version id has a version row. Only a truncated version query needs
+    // the bound, to stop the scan from walking the rest of the bucket.
+    if let Some(last_kept_key) = last_kept_key {
+        current_query = current_query.filter(objects::key.le(last_kept_key));
     }
     let current_rows: Vec<ObjectRow> = current_query
         .select(ObjectRow::as_select())
