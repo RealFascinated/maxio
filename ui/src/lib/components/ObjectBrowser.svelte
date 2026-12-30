@@ -14,6 +14,7 @@
   import {
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
+    focusLeftTable,
     gapBefore,
     replacementRowIndex,
     scrollContainerOf,
@@ -456,15 +457,22 @@
     },
   })
 
+  // A new key function on every change of rows: the virtualizer only drops its cached keys when it changes.
   $effect(() => {
     const body = tableBody
-    const count = listRows.length
+    const rows = listRows
     viewportWidth
     if (!body) return
     const scroll = scrollContainerOf(body)
     if (!scroll) return
     const scrollMargin = bodyOffsetInScroll(body, scroll)
-    untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
+    untrack(() =>
+      $virtualizer.setOptions({
+        count: rows.length,
+        scrollMargin,
+        getItemKey: (index) => rows[index]?.key ?? index,
+      }),
+    )
   })
 
   // Fetches only once the rendered window reaches the last loaded row. Before the first page
@@ -488,11 +496,20 @@
     const clearFocus = (event: FocusEvent) => {
       if (!event.relatedTarget) focusedRowKey = null
     }
+    // Focus that leaves the table (the filter, page content) ends the row's focus; the row stays
+    // remembered only while focus is in a dialog or menu it opened.
+    const forgetFocusOutside = (event: FocusEvent) => {
+      if (focusLeftTable(event, body)) focusedRowKey = null
+    }
     body.addEventListener('focusin', trackFocus)
     body.addEventListener('focusout', clearFocus)
+    document.addEventListener('focusin', forgetFocusOutside)
+    document.addEventListener('focusout', forgetFocusOutside)
     return () => {
       body.removeEventListener('focusin', trackFocus)
       body.removeEventListener('focusout', clearFocus)
+      document.removeEventListener('focusin', forgetFocusOutside)
+      document.removeEventListener('focusout', forgetFocusOutside)
     }
   })
 
@@ -731,18 +748,28 @@
     }
   }
 
+  /**
+   * Hands focus on from a row removed by a confirmed delete, when the row held focus at confirm time. The
+   * confirm dialog gives focus back only as it closes, which can be after the removed row has gone, so this
+   * waits two frames before checking.
+   */
+  function settleFocusAfterDelete(focusWasOnRow: boolean) {
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (focusWasOnRow && document.activeElement === document.body) focusReplacementRow(listRows)
+      }),
+    )
+  }
+
   async function confirmPendingDelete() {
     if (!pendingDelete) return
     const key = pendingDelete
+    // Removing the row drops its focus, which forgets the row, so this is read before the delete starts.
+    const focusWasOnRow = focusedRowKey === key
     try {
       await deleteObjectMutation.mutateAsync(key)
       pendingDelete = null
-      // The dialog gives focus back only as it closes, which can be after the removed row has gone.
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          if (document.activeElement === document.body && focusedRowKey !== null) focusReplacementRow(listRows)
-        }),
-      )
+      settleFocusAfterDelete(focusWasOnRow)
     } catch (err) {
       console.error('deleteObject failed:', err)
       toastApiError(err, 'Failed to connect to server')
@@ -752,8 +779,10 @@
   async function confirmPendingFolderDelete() {
     if (!pendingDeletePrefix) return
     const folderPrefix = pendingDeletePrefix
+    const focusWasOnRow = focusedRowKey === folderPrefix
     try {
       await deleteFolderMutation.mutateAsync(folderPrefix)
+      settleFocusAfterDelete(focusWasOnRow)
     } catch (err) {
       console.error('deleteFolder failed:', err)
       toastApiError(err, 'Failed to delete folder')

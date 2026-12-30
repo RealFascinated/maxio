@@ -45,6 +45,21 @@ export function windowWithFocusedRow(
   return [...windowIndexes, focusedIndex].sort((a, b) => a - b)
 }
 
+/** Dialogs and menus that a row action opens. Focus inside them still belongs to that row. */
+const ROW_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"]'
+
+/**
+ * Whether a focus event moved focus out of the table, so the focused row should be forgotten. A `focusin`
+ * counts when its target is outside the table; a `focusout` counts when nothing takes focus (a click on
+ * plain page content). Focus moving into a dialog or menu does not count, because it returns to the row.
+ */
+export function focusLeftTable(event: FocusEvent, body: HTMLElement): boolean {
+  const target = event.target
+  if (!(target instanceof Element) || body.contains(target)) return false
+  if (target.closest(ROW_OVERLAY_SELECTOR)) return false
+  return event.type === 'focusin' || event.relatedTarget === null
+}
+
 /**
  * Index of the row that takes the place of a removed row: the same position, or the last row
  * when the removed row was last. Null when no rows are left, so focus goes to the filter input.

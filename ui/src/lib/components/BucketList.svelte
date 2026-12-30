@@ -8,6 +8,7 @@
   import {
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
+    focusLeftTable,
     replacementRowIndex,
     scrollContainerOf,
     virtualPadding,
@@ -132,10 +133,14 @@
   const table = createTable({
     features: sortableTableFeatures,
     columns: columns as never,
+    getRowId: (bucket) => bucket.name,
     get data() {
       return filteredBuckets
     },
   })
+
+  /** Buckets in the order they are shown, after the client-side sort. Row indexes refer to this list. */
+  const shownBuckets = $derived(table.getRowModel().rows.map((row) => row.original))
 
   /**
    * Name of the bucket that holds keyboard focus. Kept rendered after it scrolls out of the window,
@@ -154,20 +159,27 @@
     getItemKey: (index) => table.getRowModel().rows[index]?.id ?? index,
     rangeExtractor: (range) => {
       const focusedIndex =
-        focusedBucketName === null ? null : filteredBuckets.findIndex((bucket) => bucket.name === focusedBucketName)
+        focusedBucketName === null ? null : shownBuckets.findIndex((bucket) => bucket.name === focusedBucketName)
       return windowWithFocusedRow(defaultRangeExtractor(range), focusedIndex, range.count)
     },
   })
 
+  // A new key function on every change of rows: the virtualizer only drops its cached keys when it changes.
   $effect(() => {
     const body = tableBody
-    const count = filteredBuckets.length
+    const rows = table.getRowModel().rows
     viewportWidth
     if (!body) return
     const scroll = scrollContainerOf(body)
     if (!scroll) return
     const scrollMargin = bodyOffsetInScroll(body, scroll)
-    untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
+    untrack(() =>
+      $virtualizer.setOptions({
+        count: rows.length,
+        scrollMargin,
+        getItemKey: (index) => rows[index]?.id ?? index,
+      }),
+    )
   })
 
   $effect(() => {
@@ -176,17 +188,26 @@
     const trackFocus = (event: FocusEvent) => {
       const row = (event.target as HTMLElement).closest('tr[aria-rowindex]')
       const index = row ? Number(row.getAttribute('aria-rowindex')) - 2 : -1
-      focusedBucketName = filteredBuckets[index]?.name ?? null
+      focusedBucketName = shownBuckets[index]?.name ?? null
       focusedRowLastIndex = Math.max(index, 0)
     }
     const clearFocus = (event: FocusEvent) => {
       if (!event.relatedTarget) focusedBucketName = null
     }
+    // Focus that leaves the table (the filter, page content) ends the row's focus; the row stays
+    // remembered only while focus is in a dialog or menu it opened.
+    const forgetFocusOutside = (event: FocusEvent) => {
+      if (focusLeftTable(event, body)) focusedBucketName = null
+    }
     body.addEventListener('focusin', trackFocus)
     body.addEventListener('focusout', clearFocus)
+    document.addEventListener('focusin', forgetFocusOutside)
+    document.addEventListener('focusout', forgetFocusOutside)
     return () => {
       body.removeEventListener('focusin', trackFocus)
       body.removeEventListener('focusout', clearFocus)
+      document.removeEventListener('focusin', forgetFocusOutside)
+      document.removeEventListener('focusout', forgetFocusOutside)
     }
   })
 
@@ -214,7 +235,7 @@
   // A focused bucket that left the list hands focus on once focus has fallen back to the body. While
   // focus sits elsewhere (the filter input, or a confirm dialog that still holds focus) it is only remembered.
   $effect(() => {
-    const buckets = filteredBuckets
+    const buckets = shownBuckets
     if (focusedBucketName === null) return
     const index = buckets.findIndex((bucket) => bucket.name === focusedBucketName)
     if (index !== -1) {
@@ -298,15 +319,15 @@
   async function confirmDeleteBucket() {
     if (!bucketToDelete) return
     const name = bucketToDelete
+    // Removing the row drops its focus, which forgets the row, so this is read before the delete starts.
+    const focusWasOnBucket = focusedBucketName === name
     try {
       await deleteBucketMutation.mutateAsync(name)
       bucketToDelete = null
       // The dialog gives focus back only as it closes, which can be after the removed row has gone.
       requestAnimationFrame(() =>
         requestAnimationFrame(() => {
-          if (document.activeElement === document.body && focusedBucketName !== null) {
-            focusReplacementBucket(filteredBuckets)
-          }
+          if (focusWasOnBucket && document.activeElement === document.body) focusReplacementBucket(shownBuckets)
         }),
       )
     } catch (err) {
