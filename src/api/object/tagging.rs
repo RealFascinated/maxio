@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use axum::{
@@ -11,11 +12,12 @@ use crate::api::authz::check_object_access;
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::StorageError;
 use crate::xml::{
-    response::to_xml,
+    response::{to_xml, xml_response},
     types::{Tag, TagSet, Tagging},
 };
+
+use super::object_error;
 
 const TAGGING_BODY_MAX: usize = 64 * 1024;
 
@@ -26,6 +28,12 @@ pub fn parse_amz_tagging_header(
         return Ok(None);
     };
     let mut tags = HashMap::new();
+    let decode = |part: &str| {
+        percent_encoding::percent_decode_str(part)
+            .decode_utf8()
+            .map(Cow::into_owned)
+            .map_err(|_| S3Error::invalid_argument("invalid x-amz-tagging header"))
+    };
     for pair in raw.split('&') {
         if pair.is_empty() {
             continue;
@@ -33,15 +41,7 @@ pub fn parse_amz_tagging_header(
         let (key, value) = pair
             .split_once('=')
             .ok_or_else(|| S3Error::invalid_argument("invalid x-amz-tagging header"))?;
-        let key = percent_encoding::percent_decode_str(key)
-            .decode_utf8()
-            .map_err(|_| S3Error::invalid_argument("invalid x-amz-tagging header"))?
-            .into_owned();
-        let value = percent_encoding::percent_decode_str(value)
-            .decode_utf8()
-            .map_err(|_| S3Error::invalid_argument("invalid x-amz-tagging header"))?
-            .into_owned();
-        tags.insert(key, value);
+        tags.insert(decode(key)?, decode(value)?);
     }
     validate_tags(&tags)?;
     Ok(Some(tags))
@@ -79,11 +79,7 @@ pub(super) async fn get_object_tagging(
         .storage
         .get_object_tagging(&bucket, &key)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(&key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+        .map_err(|error| object_error(error, &key, None))?;
 
     let mut tag_entries: Vec<Tag> = tags
         .into_iter()
@@ -95,11 +91,7 @@ pub(super) async fn get_object_tagging(
         tag_set: TagSet { tags: tag_entries },
     };
     let xml = to_xml(&tagging).map_err(S3Error::internal)?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub(super) async fn put_object_tagging(
@@ -112,15 +104,7 @@ pub(super) async fn put_object_tagging(
 
     let tags = parse_tagging_body(body).await?;
 
-    state
-        .storage
-        .put_object_tagging(&bucket, &key, tags)
-        .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(&key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+    put_object_tags(&state, &bucket, &key, tags).await?;
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -134,16 +118,11 @@ pub(super) async fn put_object_tags(
     key: &str,
     tags: HashMap<String, String>,
 ) -> Result<(), S3Error> {
-    validate_tags(&tags)?;
     state
         .storage
         .put_object_tagging(bucket, key, tags)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })
+        .map_err(|error| object_error(error, key, None))
 }
 
 pub(super) async fn delete_object_tagging(
@@ -157,11 +136,7 @@ pub(super) async fn delete_object_tagging(
         .storage
         .delete_object_tagging(&bucket, &key)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(&key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+        .map_err(|error| object_error(error, &key, None))?;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
