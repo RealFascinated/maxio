@@ -8,7 +8,8 @@ use crate::iam::Acl;
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
@@ -49,6 +50,9 @@ pub async fn upsert_object(
     Ok(())
 }
 
+/// Writes the object row and the side rows it supplies, replacing the previous object under the key.
+/// Side rows the new object does not supply are cleared in the same transaction, so an overwrite
+/// never keeps the old tags, ACL or checksum.
 pub(super) async fn do_upsert_object(
     conn: &mut diesel_async::AsyncPgConnection,
     bucket_id: Uuid,
@@ -85,46 +89,68 @@ pub(super) async fn do_upsert_object(
         objects::compressed_size.eq(meta.compressed_size.map(|s| s as i64)),
     );
 
-    if !object_has_side_tables(meta) {
-        diesel::insert_into(objects::table)
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        let object_id: Uuid = diesel::insert_into(objects::table)
             .values(values)
             .on_conflict((objects::bucket_id, objects::key))
             .do_update()
             .set(update)
-            .execute(conn)
-            .await
-            .map_err(db_err)?;
-        return Ok(());
-    }
-
-    let object_id: Uuid = diesel::insert_into(objects::table)
-        .values(values)
-        .on_conflict((objects::bucket_id, objects::key))
-        .do_update()
-        .set(update)
-        .returning(objects::id)
-        .get_result(conn)
-        .await
-        .map_err(db_err)?;
-
-    if meta.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        replace_object_tags(conn, object_id, meta.tags.as_ref()).await?;
-    }
-    if meta.acl.is_some() {
-        replace_object_acl(conn, object_id, meta.acl.as_ref()).await?;
-    }
-    if meta.checksum_algorithm.is_some() && meta.checksum_value.is_some() {
-        replace_object_checksum(
+            .returning(objects::id)
+            .get_result(conn)
+            .await?;
+        // After the upsert: its row lock keeps a concurrent writer of this key from adding side
+        // rows between the clear and the commit.
+        clear_object_side_rows(conn, &[(bucket_id, meta.key.as_str())]).await?;
+        insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
+        insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
+        insert_object_checksum(
             conn,
             object_id,
             meta.checksum_algorithm,
             meta.checksum_value.as_deref(),
         )
-        .await?;
-    }
+        .await
+    })
+    .await
+    .map_err(db_err)
+}
 
+/// Deletes the tag, ACL and checksum rows of each `(bucket_id, key)` target in one statement.
+/// Callers must run it after the upsert that replaces those objects, in the same transaction, so
+/// the row lock orders concurrent writers and a failure never leaves stale side rows.
+pub(super) async fn clear_object_side_rows(
+    conn: &mut diesel_async::AsyncPgConnection,
+    targets: &[(Uuid, &str)],
+) -> Result<(), diesel::result::Error> {
+    let bucket_ids: Vec<Uuid> = targets.iter().map(|(bucket_id, _)| *bucket_id).collect();
+    let keys: Vec<&str> = targets.iter().map(|(_, key)| *key).collect();
+    diesel::sql_query(CLEAR_OBJECT_SIDE_ROWS_SQL)
+        .bind::<Array<SqlUuid>, _>(bucket_ids)
+        .bind::<Array<Text>, _>(keys)
+        .execute(conn)
+        .await?;
     Ok(())
 }
+
+/// Joins the parallel bucket-id and key arrays to existing objects on both columns, so only the
+/// named objects are touched and no bucket/key cross product is matched.
+const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
+    WITH targets AS (
+        SELECT objects.id
+        FROM objects
+        JOIN unnest($1::uuid[], $2::text[]) AS target(bucket_id, key)
+            ON objects.bucket_id = target.bucket_id AND objects.key = target.key
+    ),
+    cleared_tags AS (
+        DELETE FROM object_tags WHERE object_id IN (SELECT id FROM targets)
+    ),
+    cleared_acl AS (
+        DELETE FROM object_acl_grants WHERE object_id IN (SELECT id FROM targets)
+    ),
+    cleared_checksums AS (
+        DELETE FROM object_checksums WHERE object_id IN (SELECT id FROM targets)
+    )
+    SELECT 1";
 
 /// Load object metadata for GET/HEAD without tags or ACL side tables.
 pub async fn get_object_for_read(
@@ -511,7 +537,17 @@ async fn replace_object_tags(
         .execute(conn)
         .await
         .map_err(db_err)?;
+    insert_object_tags(conn, object_id, tags)
+        .await
+        .map_err(db_err)
+}
 
+/// Inserts the tag rows of an object whose old tag rows are already gone. `None` or empty inserts nothing.
+async fn insert_object_tags(
+    conn: &mut diesel_async::AsyncPgConnection,
+    object_id: Uuid,
+    tags: Option<&HashMap<String, String>>,
+) -> Result<(), diesel::result::Error> {
     if let Some(tags) = tags {
         if !tags.is_empty() {
             let rows: Vec<_> = tags
@@ -527,8 +563,7 @@ async fn replace_object_tags(
             diesel::insert_into(object_tags::table)
                 .values(rows)
                 .execute(conn)
-                .await
-                .map_err(db_err)?;
+                .await?;
         }
     }
     Ok(())
@@ -543,7 +578,17 @@ async fn replace_object_acl(
         .execute(conn)
         .await
         .map_err(db_err)?;
+    insert_object_acl(conn, object_id, acl)
+        .await
+        .map_err(db_err)
+}
 
+/// Inserts the ACL grant rows of an object whose old grant rows are already gone. `None` or no grants inserts nothing.
+async fn insert_object_acl(
+    conn: &mut diesel_async::AsyncPgConnection,
+    object_id: Uuid,
+    acl: Option<&Acl>,
+) -> Result<(), diesel::result::Error> {
     if let Some(acl) = acl {
         if !acl.grants.is_empty() {
             let rows: Vec<_> = acl
@@ -565,24 +610,19 @@ async fn replace_object_acl(
             diesel::insert_into(object_acl_grants::table)
                 .values(rows)
                 .execute(conn)
-                .await
-                .map_err(db_err)?;
+                .await?;
         }
     }
     Ok(())
 }
 
-async fn replace_object_checksum(
+/// Inserts the checksum row of an object whose old checksum row is already gone. Needs both algorithm and value.
+async fn insert_object_checksum(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
     algorithm: Option<crate::storage::ChecksumAlgorithm>,
     value: Option<&str>,
-) -> Result<(), StorageError> {
-    diesel::delete(object_checksums::table.filter(object_checksums::object_id.eq(object_id)))
-        .execute(conn)
-        .await
-        .map_err(db_err)?;
-
+) -> Result<(), diesel::result::Error> {
     if let (Some(algo), Some(val)) = (algorithm, value) {
         diesel::insert_into(object_checksums::table)
             .values((
@@ -591,8 +631,7 @@ async fn replace_object_checksum(
                 object_checksums::value.eq(val),
             ))
             .execute(conn)
-            .await
-            .map_err(db_err)?;
+            .await?;
     }
     Ok(())
 }

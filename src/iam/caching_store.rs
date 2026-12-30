@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,14 @@ use crate::storage::StorageError;
 
 /// Upper bound on one shared load, so a hung query cannot hold every later request for its key.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long an unknown access key stays cached as missing. Short, so a flood of bad keys
+/// costs one query per key per window; creating a key clears the cache at once.
+const UNKNOWN_KEY_TTL: Duration = Duration::from_secs(5);
+
+/// Longer unknown keys are not remembered: the id comes from an unauthenticated header, so its
+/// length would otherwise decide how much memory the cache holds.
+const MAX_UNKNOWN_KEY_LENGTH: usize = 128;
 
 type KeyValue = (Arc<IamUser>, AccessKey);
 type Policies = Arc<Vec<PolicyDocument>>;
@@ -81,6 +90,9 @@ struct CacheState {
     /// nor joined, so it cannot bring back a revoked key or policy.
     generation: Mutex<u64>,
     keys: CoalescingCache<KeyValue>,
+    /// Access keys that were looked up and found missing. Bounded separately so a flood of
+    /// random keys cannot evict known ones.
+    unknown_keys: MetricsLruCache<String, Instant>,
     users: CoalescingCache<Arc<IamUser>>,
     policies: CoalescingCache<Policies>,
 }
@@ -88,11 +100,13 @@ struct CacheState {
 impl CacheState {
     /// Returns the cached value for `key`, or joins (else starts) the load for it. Whichever
     /// callers are still waiting drive the load, so one going away does not stop it.
-    /// Errors and `Ok(None)` are handed to the waiting callers but never cached.
+    /// Errors are handed to the waiting callers but never cached. `Ok(None)` is passed to
+    /// `publish` so the caller can decide whether a miss is worth remembering. `publish` also gets
+    /// the time the load started, so a slow query cannot stretch how long its result is trusted.
     async fn load<T: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
         cache: fn(&Self) -> &CoalescingCache<T>,
-        publish: fn(&Self, String, T, Instant),
+        publish: fn(&Self, String, Option<T>, Instant),
         key: &str,
         fetch: impl Future<Output = Result<Option<T>, StorageError>> + Send + 'static,
     ) -> Result<Option<T>, StorageError> {
@@ -121,19 +135,19 @@ impl CacheState {
                         key: key.to_string(),
                         generation,
                     };
-                    let expires_at = Instant::now() + self.ttl;
+                    let started_at = Instant::now();
                     let load: Load<T> = async move {
                         let result = tokio::time::timeout(LOAD_TIMEOUT, fetch)
                             .await
                             .unwrap_or_else(|elapsed| Err(load_failed(elapsed)));
-                        if let Ok(Some(value)) = &result {
+                        if let Ok(value) = &result {
                             let current = lock(&finish.state.generation);
                             if *current == finish.generation {
                                 publish(
                                     &finish.state,
                                     finish.key.clone(),
                                     value.clone(),
-                                    expires_at,
+                                    started_at,
                                 );
                             }
                         }
@@ -156,8 +170,13 @@ impl CacheState {
         let owned_username = username.to_string();
         self.load(
             |state| &state.users,
-            |state, username, user, expires_at| {
-                state.users.entries.insert(username, (user, expires_at));
+            |state, username, user, started_at| {
+                if let Some(user) = user {
+                    state
+                        .users
+                        .entries
+                        .insert(username, (user, started_at + state.ttl));
+                }
             },
             username,
             async move { Ok(state.inner.get_user(&owned_username).await?.map(Arc::new)) },
@@ -173,12 +192,65 @@ impl CacheState {
     }
 }
 
+/// What a mutation invalidates. Applied by `EvictOnDrop` once the write has returned.
+enum Eviction {
+    AccessKey(String),
+    UserPolicies(String),
+    /// Deletions that cascade to entries this cache cannot enumerate.
+    AllEntries,
+    /// Creations: the new key is unknown to the cache, so every recorded miss is dropped.
+    UnknownKeys,
+}
+
+impl Eviction {
+    fn apply(&self, state: &CacheState, signing_keys: &SigningKeyCache) {
+        match self {
+            Self::AccessKey(access_key_id) => {
+                state.invalidate(|state| {
+                    state.keys.entries.remove(access_key_id);
+                    state.unknown_keys.remove(access_key_id);
+                });
+                signing_keys.evict(access_key_id);
+            }
+            Self::UserPolicies(username) => state.invalidate(|state| {
+                state.policies.entries.remove(username);
+                state.users.entries.remove(username);
+            }),
+            Self::AllEntries => state.invalidate(|state| {
+                state.keys.entries.remove_where(|_| true);
+                state.unknown_keys.remove_where(|_| true);
+                state.users.entries.remove_where(|_| true);
+                state.policies.entries.remove_where(|_| true);
+            }),
+            Self::UnknownKeys => state.invalidate(|state| {
+                state.unknown_keys.remove_where(|_| true);
+            }),
+        }
+    }
+}
+
+/// Applies an `Eviction` on drop, so a mutation cannot skip it by panicking or by being
+/// cancelled at runtime shutdown.
+struct EvictOnDrop {
+    state: Arc<CacheState>,
+    signing_keys: Arc<SigningKeyCache>,
+    eviction: Eviction,
+}
+
+impl Drop for EvictOnDrop {
+    fn drop(&mut self) {
+        self.eviction.apply(&self.state, &self.signing_keys);
+    }
+}
+
 /// Caches `lookup_by_access_key`, `get_user`, and `effective_policies` results with a
 /// configurable TTL to avoid Postgres round-trips on every authenticated S3 request.
-/// Concurrent misses for one access key or user share a single load.
+/// Concurrent misses for one access key or user share a single load, and unknown access keys
+/// are remembered as missing for `UNKNOWN_KEY_TTL`.
 ///
-/// Every mutation that can take access away invalidates the affected entries immediately,
-/// including loads still in flight.
+/// Every mutation that can take access away invalidates the affected entries once its write
+/// has returned, including loads still in flight. The mutation runs on its own task, so this
+/// still happens when the caller's future is dropped (for example when a client disconnects).
 ///
 /// Key eviction also clears the companion `SigningKeyCache` so that a deactivated
 /// or deleted key stops working within one TTL window.
@@ -206,6 +278,7 @@ impl CachingIamStore {
                     cache_name::IAM_ACCESS_KEY,
                     max_entries,
                 ),
+                unknown_keys: MetricsLruCache::new(None, cache_name::IAM_ACCESS_KEY, max_entries),
                 users: CoalescingCache::new(metrics.clone(), cache_name::IAM_USER, max_entries),
                 policies: CoalescingCache::new(metrics, cache_name::IAM_POLICIES, max_entries),
             }),
@@ -214,27 +287,35 @@ impl CachingIamStore {
         }
     }
 
-    fn evict_key(&self, access_key_id: &str) {
-        self.state.invalidate(|state| {
-            state.keys.entries.remove(access_key_id);
-        });
-        self.signing_keys.evict(access_key_id);
-    }
-
-    fn evict_user_policies(&self, username: &str) {
-        self.state.invalidate(|state| {
-            state.policies.entries.remove(username);
-            state.users.entries.remove(username);
-        });
-    }
-
-    /// For deletions that cascade to entries this cache cannot enumerate.
-    fn evict_all(&self) {
-        self.state.invalidate(|state| {
-            state.keys.entries.remove_where(|_| true);
-            state.users.entries.remove_where(|_| true);
-            state.policies.entries.remove_where(|_| true);
-        });
+    /// Runs `operation` on its own task and returns its result. The task applies `eviction`
+    /// after the write, so the eviction runs even if the caller's future is dropped mid-write.
+    async fn mutate<R, Fut>(
+        &self,
+        eviction: Eviction,
+        operation: impl FnOnce(Arc<dyn IamStore>) -> Fut,
+    ) -> Result<R, String>
+    where
+        R: Send + 'static,
+        Fut: Future<Output = Result<R, String>> + Send + 'static,
+    {
+        let guard = EvictOnDrop {
+            state: Arc::clone(&self.state),
+            signing_keys: Arc::clone(&self.signing_keys),
+            eviction,
+        };
+        let write = operation(Arc::clone(&self.inner));
+        match tokio::spawn(async move {
+            let _guard = guard;
+            write.await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(join_error) => {
+                tracing::error!(error = %join_error, "IAM change did not finish");
+                Err("internal error".to_string())
+            }
+        }
     }
 }
 
@@ -244,21 +325,36 @@ impl IamStore for CachingIamStore {
         &self,
         access_key_id: &str,
     ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
+        if self
+            .state
+            .unknown_keys
+            .get_if(access_key_id, |expires_at| *expires_at > Instant::now())
+            .is_some()
+        {
+            return Ok(None);
+        }
         let inner = Arc::clone(&self.inner);
         let owned_id = access_key_id.to_string();
         let loaded = self
             .state
             .load(
                 |state| &state.keys,
-                |state, access_key_id, value, expires_at| {
-                    state
-                        .users
-                        .entries
-                        .insert(value.0.username.clone(), (value.0.clone(), expires_at));
-                    state
-                        .keys
-                        .entries
-                        .insert(access_key_id, (value, expires_at));
+                |state, access_key_id, loaded, started_at| match loaded {
+                    Some((user, key)) => {
+                        let expires_at = started_at + state.ttl;
+                        state
+                            .users
+                            .entries
+                            .insert(user.username.clone(), (Arc::clone(&user), expires_at));
+                        state
+                            .keys
+                            .entries
+                            .insert(access_key_id, ((user, key), expires_at));
+                    }
+                    None if access_key_id.len() <= MAX_UNKNOWN_KEY_LENGTH => state
+                        .unknown_keys
+                        .insert(access_key_id, started_at + UNKNOWN_KEY_TTL),
+                    None => {}
                 },
                 access_key_id,
                 async move {
@@ -299,11 +395,13 @@ impl IamStore for CachingIamStore {
             .state
             .load(
                 |state| &state.policies,
-                |state, username, policies, expires_at| {
-                    state
-                        .policies
-                        .entries
-                        .insert(username, (policies, expires_at));
+                |state, username, policies, started_at| {
+                    if let Some(policies) = policies {
+                        state
+                            .policies
+                            .entries
+                            .insert(username, (policies, started_at + state.ttl));
+                    }
                 },
                 &user.username,
                 async move {
@@ -330,19 +428,29 @@ impl IamStore for CachingIamStore {
     }
 
     async fn delete_user(&self, username: &str) -> Result<(), String> {
-        let result = self.inner.delete_user(username).await;
-        self.evict_all();
-        result
+        let username = username.to_string();
+        self.mutate(Eviction::AllEntries, move |inner| async move {
+            inner.delete_user(&username).await
+        })
+        .await
     }
 
     async fn create_access_key(&self, username: &str) -> Result<AccessKey, String> {
-        self.inner.create_access_key(username).await
+        let username = username.to_string();
+        self.mutate(Eviction::UnknownKeys, move |inner| async move {
+            inner.create_access_key(&username).await
+        })
+        .await
     }
 
     async fn delete_access_key(&self, username: &str, access_key_id: &str) -> Result<(), String> {
-        let result = self.inner.delete_access_key(username, access_key_id).await;
-        self.evict_key(access_key_id);
-        result
+        let username = username.to_string();
+        let access_key_id = access_key_id.to_string();
+        self.mutate(
+            Eviction::AccessKey(access_key_id.clone()),
+            move |inner| async move { inner.delete_access_key(&username, &access_key_id).await },
+        )
+        .await
     }
 
     async fn update_access_key_status(
@@ -351,12 +459,17 @@ impl IamStore for CachingIamStore {
         access_key_id: &str,
         status: KeyStatus,
     ) -> Result<(), String> {
-        let result = self
-            .inner
-            .update_access_key_status(username, access_key_id, status)
-            .await;
-        self.evict_key(access_key_id);
-        result
+        let username = username.to_string();
+        let access_key_id = access_key_id.to_string();
+        self.mutate(
+            Eviction::AccessKey(access_key_id.clone()),
+            move |inner| async move {
+                inner
+                    .update_access_key_status(&username, &access_key_id, status)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn put_user_policy(
@@ -365,30 +478,47 @@ impl IamStore for CachingIamStore {
         policy_name: &str,
         document: PolicyDocumentRaw,
     ) -> Result<(), String> {
-        let result = self
-            .inner
-            .put_user_policy(username, policy_name, document)
-            .await;
-        self.evict_user_policies(username);
-        result
+        let username = username.to_string();
+        let policy_name = policy_name.to_string();
+        self.mutate(
+            Eviction::UserPolicies(username.clone()),
+            move |inner| async move {
+                inner
+                    .put_user_policy(&username, &policy_name, document)
+                    .await
+            },
+        )
+        .await
     }
 
     async fn delete_user_policy(&self, username: &str, policy_name: &str) -> Result<(), String> {
-        let result = self.inner.delete_user_policy(username, policy_name).await;
-        self.evict_user_policies(username);
-        result
+        let username = username.to_string();
+        let policy_name = policy_name.to_string();
+        self.mutate(
+            Eviction::UserPolicies(username.clone()),
+            move |inner| async move { inner.delete_user_policy(&username, &policy_name).await },
+        )
+        .await
     }
 
     async fn attach_user_policy(&self, username: &str, policy_arn: &str) -> Result<(), String> {
-        let result = self.inner.attach_user_policy(username, policy_arn).await;
-        self.evict_user_policies(username);
-        result
+        let username = username.to_string();
+        let policy_arn = policy_arn.to_string();
+        self.mutate(
+            Eviction::UserPolicies(username.clone()),
+            move |inner| async move { inner.attach_user_policy(&username, &policy_arn).await },
+        )
+        .await
     }
 
     async fn detach_user_policy(&self, username: &str, policy_arn: &str) -> Result<(), String> {
-        let result = self.inner.detach_user_policy(username, policy_arn).await;
-        self.evict_user_policies(username);
-        result
+        let username = username.to_string();
+        let policy_arn = policy_arn.to_string();
+        self.mutate(
+            Eviction::UserPolicies(username.clone()),
+            move |inner| async move { inner.detach_user_policy(&username, &policy_arn).await },
+        )
+        .await
     }
 
     async fn create_managed_policy(
@@ -400,9 +530,11 @@ impl IamStore for CachingIamStore {
     }
 
     async fn delete_managed_policy(&self, name: &str) -> Result<(), String> {
-        let result = self.inner.delete_managed_policy(name).await;
-        self.evict_all();
-        result
+        let name = name.to_string();
+        self.mutate(Eviction::AllEntries, move |inner| async move {
+            inner.delete_managed_policy(&name).await
+        })
+        .await
     }
 
     async fn add_user_with_keys(
@@ -411,8 +543,14 @@ impl IamStore for CachingIamStore {
         access_key_id: &str,
         secret_access_key: &str,
     ) -> Result<IamUser, String> {
-        self.inner
-            .add_user_with_keys(username, access_key_id, secret_access_key)
-            .await
+        let username = username.to_string();
+        let access_key_id = access_key_id.to_string();
+        let secret_access_key = secret_access_key.to_string();
+        self.mutate(Eviction::UnknownKeys, move |inner| async move {
+            inner
+                .add_user_with_keys(&username, &access_key_id, &secret_access_key)
+                .await
+        })
+        .await
     }
 }

@@ -20,7 +20,7 @@ export async function apiFetch<T>(input: RequestInfo | URL, init?: RequestInit):
     credentials: 'same-origin',
     ...init,
     headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.headers ?? {}),
     },
   })

@@ -68,14 +68,23 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
             database_url,
         } => {
             let store = load_iam_store(&database_url).await?;
-            add_user(
-                store.as_ref(),
-                &username,
-                access_key.as_deref(),
-                secret_key.as_deref(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
+            if let (Some(access_key), Some(secret_key)) =
+                (access_key.as_deref(), secret_key.as_deref())
+            {
+                store
+                    .add_user_with_keys(&username, access_key, secret_key)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            } else {
+                store
+                    .create_user(&username)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                let _ = store
+                    .create_access_key(&username)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            }
             println!("✓ user {username} created");
         }
         UserCmd::List { database_url } => {
@@ -150,21 +159,6 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ managed policy attached");
         }
-    }
-    Ok(())
-}
-
-async fn add_user(
-    store: &dyn crate::iam::IamStore,
-    username: &str,
-    access_key: Option<&str>,
-    secret_key: Option<&str>,
-) -> Result<(), String> {
-    if let (Some(ak), Some(sk)) = (access_key, secret_key) {
-        store.add_user_with_keys(username, ak, sk).await?;
-    } else {
-        let user = store.create_user(username).await?;
-        let _ = store.create_access_key(&user.username).await?;
     }
     Ok(())
 }

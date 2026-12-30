@@ -45,7 +45,8 @@ pub async fn insert_version(
         diesel::update(
             object_versions::table
                 .filter(object_versions::bucket_id.eq(bucket_id))
-                .filter(object_versions::key.eq(&meta.key)),
+                .filter(object_versions::key.eq(&meta.key))
+                .filter(object_versions::is_current.eq(true)),
         )
         .set((
             object_versions::is_current.eq(false),
