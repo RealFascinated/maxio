@@ -58,7 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let app = server::build_router(state);
 
     let addr = format!("{}:{}", config.address, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = server::bind_nodelay_listener(&addr).await?;
     if config.access_key == "maxioadmin" && config.secret_key == "maxioadmin" {
         tracing::warn!(
             "WARNING: Using default credentials because insecure development mode is enabled."
