@@ -289,9 +289,7 @@ mod tests {
 
     async fn decode_payload(wire: Vec<u8>) -> std::io::Result<Vec<u8>> {
         let headers = aws_chunked_headers("STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
-        let mut decoded = decode_request_body(&headers, Body::from(wire))
-            .await
-            .unwrap();
+        let mut decoded = decode_request_body(&headers, Body::from(wire));
         let mut payload = Vec::new();
         decoded.reader.read_to_end(&mut payload).await?;
         Ok(payload)
@@ -341,9 +339,7 @@ mod tests {
     async fn trailers_are_captured_after_terminating_chunk() {
         let wire = b"3;chunk-signature=aa\r\nabc\r\n0;chunk-signature=bb\r\nx-amz-checksum-crc32:AAAA\r\nx-amz-trailer-signature:cc\r\n\r\n".to_vec();
         let headers = aws_chunked_headers("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER");
-        let mut decoded = decode_request_body(&headers, Body::from(wire))
-            .await
-            .unwrap();
+        let mut decoded = decode_request_body(&headers, Body::from(wire));
         let trailer_lines = decoded.trailer_lines_handle().unwrap();
         let mut payload = Vec::new();
         decoded.reader.read_to_end(&mut payload).await.unwrap();
