@@ -123,12 +123,17 @@ pub fn build_job_manager(
                     storage: Arc::clone(&storage),
                 }),
             ),
-            (JobKind::Lifecycle, Arc::new(LifecycleJob { storage })),
+            (
+                JobKind::Lifecycle,
+                Arc::new(LifecycleJob {
+                    storage: Arc::clone(&storage),
+                }),
+            ),
             (
                 JobKind::OrphanMetaRepair,
                 Arc::new(OrphanMetaRepairJob {
                     pool,
-                    meta,
+                    storage: Arc::clone(&storage),
                     data_dir: config.data_dir.clone(),
                     cache_dir: config.cache_dir.clone(),
                 }),

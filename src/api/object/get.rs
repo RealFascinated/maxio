@@ -88,7 +88,7 @@ pub(super) async fn open_requested_range(
     match version_id {
         Some(version_id) => state
             .storage
-            .open_version_range(bucket, key, version_id, meta, offset, length)
+            .open_version_range(bucket, key, meta, offset, length)
             .await
             .map_err(|error| object_error(error, key, Some(version_id))),
         None => state

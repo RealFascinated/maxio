@@ -707,6 +707,7 @@ impl CacheLayer {
             return Ok(());
         }
         self.reserve_space(size).await?;
+        let modified = fs::metadata(data_path).await?.modified()?;
         let cache_path = self.object_path(bucket, key);
         let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
         super::blob::retry_after_creating_dir(cache_dir, Some(data_path), || {
@@ -714,6 +715,8 @@ impl CacheLayer {
         })
         .await
         .map_err(StorageError::Io)?;
+        // Without the source's mtime a versioned read would take the copy for another version.
+        stamp_mtime(&cache_path, modified)?;
         if let Some(m) = &self.metrics {
             m.record_drive_read_op();
         }
@@ -1273,16 +1276,18 @@ struct ScannedFile {
 
 /// Sets a file's mtime. Copies take their source's mtime so `matches_data_file` can tell a copy
 /// from a later write.
-fn stamp_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
+pub(super) fn stamp_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
     std::fs::File::open(path)?.set_modified(modified)
+}
+
+/// Whether the data file at `data_path` exists and is a copy of the cache file.
+fn matches_data_file(cache_meta: &std::fs::Metadata, data_path: &Path) -> bool {
+    std::fs::metadata(data_path).is_ok_and(|data_meta| is_copy(cache_meta, &data_meta))
 }
 
 /// Whether the data file is a copy of the cache file: same length and same mtime. Filesystems
 /// with coarser timestamps may keep only part of the nanoseconds, so those are accepted too.
-fn matches_data_file(cache_meta: &std::fs::Metadata, data_path: &Path) -> bool {
-    let Ok(data_meta) = std::fs::metadata(data_path) else {
-        return false;
-    };
+pub(super) fn is_copy(cache_meta: &std::fs::Metadata, data_meta: &std::fs::Metadata) -> bool {
     if data_meta.len() != cache_meta.len() || data_meta.mtime() != cache_meta.mtime() {
         return false;
     }

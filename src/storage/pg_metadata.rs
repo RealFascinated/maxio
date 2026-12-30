@@ -643,13 +643,6 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        meta_op!(self, "insert_version", {
-            repos::insert_version(&self.ctx, bucket, meta, true).await?;
-            Ok(())
-        })
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,
@@ -660,6 +653,18 @@ impl MetadataStore for PgMetadataStore {
             self,
             "get_object_version_meta",
             repos::get_object_version_meta(&self.ctx, bucket, key, version_id).await
+        )
+    }
+
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<repos::ReplacedEntries, StorageError> {
+        meta_op!(
+            self,
+            "get_replaced_entries",
+            repos::get_replaced_entries(&self.ctx, bucket, key).await
         )
     }
 
@@ -676,27 +681,27 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: repos::KeyWrite<'_>,
+    ) -> Result<repos::CommitOutcome, StorageError> {
+        meta_op!(
+            self,
+            "commit_key_write",
+            repos::commit_key_write(&self.ctx, bucket, write).await
+        )
+    }
+
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError> {
+    ) -> Result<Vec<repos::DeletedVersion>, StorageError> {
         meta_op!(
             self,
             "delete_object_versions_batch",
             repos::delete_object_versions_batch(&self.ctx, bucket, pairs).await
-        )
-    }
-
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        meta_op!(
-            self,
-            "list_object_versions",
-            repos::list_object_versions(&self.ctx, bucket, prefix).await
         )
     }
 
@@ -720,18 +725,6 @@ impl MetadataStore for PgMetadataStore {
                 max_keys,
             )
             .await
-        )
-    }
-
-    async fn remove_current_object_meta(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        meta_op!(
-            self,
-            "remove_current_object_meta",
-            repos::remove_current_object(&self.ctx, bucket, key).await
         )
     }
 
