@@ -187,9 +187,8 @@ async fn test_iam_non_admin_denied() {
 
 #[tokio::test]
 async fn test_list_users_matches_get_user_for_each_user() {
-    let (_postgres, database_url) = start_postgres().await;
-    maxio::db::run_migrations(&database_url).await.unwrap();
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let database_url = start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let repo = IamRepo::new(pool);
