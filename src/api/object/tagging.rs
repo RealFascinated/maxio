@@ -174,43 +174,14 @@ async fn parse_tagging_body(body: Body) -> Result<HashMap<String, String>, S3Err
         .await
         .map_err(|e| S3Error::internal(e))?;
     let body_str = String::from_utf8_lossy(&bytes);
-
-    let mut tags = HashMap::new();
-    let mut reader = quick_xml::Reader::from_str(&body_str);
-    reader.config_mut().trim_text(true);
-    let mut current_key: Option<String> = None;
-    let mut in_key = false;
-    let mut in_value = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                "Key" => in_key = true,
-                "Value" => in_value = true,
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Text(e)) => {
-                let text = e.xml10_content().into_owned();
-                if in_key {
-                    current_key = Some(text);
-                    in_key = false;
-                } else if in_value {
-                    if let Some(k) = current_key.take() {
-                        tags.insert(k, text);
-                    }
-                    in_value = false;
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                "Key" => in_key = false,
-                "Value" => in_value = false,
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Eof) => break,
-            Err(_) => return Err(S3Error::malformed_xml()),
-            _ => {}
-        }
-    }
+    let tagging: Tagging =
+        quick_xml::de::from_str(&body_str).map_err(|_| S3Error::malformed_xml())?;
+    let tags: HashMap<String, String> = tagging
+        .tag_set
+        .tags
+        .into_iter()
+        .map(|tag| (tag.key, tag.value.trim().to_string()))
+        .collect();
 
     validate_tags(&tags)?;
     Ok(tags)

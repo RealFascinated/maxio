@@ -454,3 +454,69 @@ async fn test_multipart_etag_format() {
     assert!(etag.starts_with('"') && etag.ends_with('"'));
     assert!(etag.contains("-2"));
 }
+
+#[tokio::test]
+async fn test_multipart_complete_accepts_interleaved_parts() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
+    let create = s3_request(
+        "POST",
+        &format!("{}/mybucket/large.bin?uploads=", base_url),
+        vec![],
+    )
+    .await;
+    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+
+    let p1 = vec![b'a'; 5 * 1024 * 1024];
+    let p2 = b"tail".to_vec();
+    let r1 = s3_request(
+        "PUT",
+        &format!(
+            "{}/mybucket/large.bin?partNumber=1&uploadId={}",
+            base_url, upload_id
+        ),
+        p1.clone(),
+    )
+    .await;
+    let e1 = r1
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let r2 = s3_request(
+        "PUT",
+        &format!(
+            "{}/mybucket/large.bin?partNumber=2&uploadId={}",
+            base_url, upload_id
+        ),
+        p2.clone(),
+    )
+    .await;
+    let e2 = r2
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let complete_xml = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Comment>split</Comment><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+        e1, e2
+    );
+    let complete = s3_request(
+        "POST",
+        &format!("{}/mybucket/large.bin?uploadId={}", base_url, upload_id),
+        complete_xml.into_bytes(),
+    )
+    .await;
+    assert_eq!(complete.status(), 200);
+
+    let get = s3_request("GET", &format!("{}/mybucket/large.bin", base_url), vec![]).await;
+    let body = get.bytes().await.unwrap();
+    let mut expected = p1;
+    expected.extend_from_slice(&p2);
+    assert_eq!(body.as_ref(), expected.as_slice());
+}

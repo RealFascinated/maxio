@@ -2,8 +2,6 @@ import { ApiError, apiFetch } from './http'
 
 export interface AuthCapabilities {
   canCreateBucket: boolean
-  canListAllBuckets: boolean
-  canManageUsers: boolean
 }
 
 export interface AuthCheckResponse {

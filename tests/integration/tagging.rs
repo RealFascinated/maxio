@@ -218,3 +218,36 @@ async fn test_put_object_tagging_value_too_long() {
 }
 
 // UploadPartCopy: copy entire source object as a multipart part
+
+#[tokio::test]
+async fn test_put_object_tagging_unescapes_entity_refs_in_values() {
+    let base = start_server().await;
+    s3_request("PUT", &format!("{}/tag-bucket", base), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{}/tag-bucket/obj.txt", base),
+        b"hello".to_vec(),
+    )
+    .await;
+
+    let tagging_xml = r#"<Tagging><TagSet><Tag><Key>owner</Key><Value>R&amp;D &lt;core&gt; &quot;x&quot; &apos;y&apos; &#65;</Value></Tag></TagSet></Tagging>"#;
+    let resp = s3_request(
+        "PUT",
+        &format!("{}/tag-bucket/obj.txt?tagging", base),
+        tagging_xml.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+
+    let resp = s3_request(
+        "GET",
+        &format!("{}/tag-bucket/obj.txt?tagging", base),
+        vec![],
+    )
+    .await;
+    let body = resp.text().await.unwrap();
+    assert!(
+        body.contains("<Value>R&amp;D &lt;core&gt; \"x\" 'y' A</Value>"),
+        "body: {body}"
+    );
+}

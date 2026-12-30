@@ -1,8 +1,7 @@
 use axum::{Json, http::StatusCode};
 
-use crate::api::authz::{
-    BucketAuthContext, check_access, check_bucket_access, check_object_access,
-};
+use crate::api::authz::{check_access, check_bucket_access, check_object_access};
+use crate::db::repos::BucketAuthSnapshot;
 use crate::server::AppState;
 
 use super::error::ConsoleError;
@@ -10,32 +9,28 @@ use super::session::ConsoleSession;
 
 pub(crate) type ConsoleDeny = (StatusCode, Json<serde_json::Value>);
 
-pub(crate) fn console_forbidden() -> ConsoleDeny {
-    (
-        StatusCode::FORBIDDEN,
-        Json(serde_json::json!({"error": "Access Denied"})),
-    )
-}
-
 pub(crate) async fn console_check(
     state: &AppState,
     session: &ConsoleSession,
     action: &str,
     resource: &str,
-    bucket_policy: Option<&str>,
-    bucket_acl: Option<&crate::iam::Acl>,
 ) -> Result<(), ConsoleDeny> {
     crate::iam::authz::authorize(
         state,
         &session.principal(),
         action,
         resource,
-        bucket_policy,
-        bucket_acl,
+        None,
+        None,
         None,
     )
     .await
-    .map_err(|_| console_forbidden())
+    .map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Access Denied"})),
+        )
+    })
 }
 
 pub(crate) async fn console_can(
@@ -44,7 +39,7 @@ pub(crate) async fn console_can(
     action: &str,
     resource: &str,
 ) -> bool {
-    console_check(state, session, action, resource, None, None)
+    console_check(state, session, action, resource)
         .await
         .is_ok()
 }
@@ -75,12 +70,9 @@ pub(crate) async fn console_listed_bucket_can(
     state: &AppState,
     session: &ConsoleSession,
     bucket: &str,
-    auth: &BucketAuthContext,
+    auth: &BucketAuthSnapshot,
     action: &str,
 ) -> bool {
-    if session.is_root {
-        return true;
-    }
     let resource = crate::iam::authz::bucket_arn(bucket);
     check_access(state, &session.principal(), action, &resource, auth, None)
         .await
@@ -92,7 +84,7 @@ pub(crate) async fn console_listed_bucket_can_manage_settings(
     state: &AppState,
     session: &ConsoleSession,
     bucket: &str,
-    auth: &BucketAuthContext,
+    auth: &BucketAuthSnapshot,
 ) -> bool {
     for action in MANAGE_BUCKET_SETTINGS_ACTIONS {
         if console_listed_bucket_can(state, session, bucket, auth, action).await {
@@ -120,10 +112,8 @@ pub(crate) async fn session_capabilities(
     session: &ConsoleSession,
 ) -> serde_json::Value {
     serde_json::json!({
-        "canCreateBucket": session.is_root
-            || console_can(state, session, "s3:CreateBucket", "arn:aws:s3:::*").await,
-        "canListAllBuckets": session.is_root
-            || console_can(state, session, "s3:ListAllMyBuckets", "arn:aws:s3:::*").await,
+        "canCreateBucket": console_can(state, session, "s3:CreateBucket", "arn:aws:s3:::*").await,
+        "canListAllBuckets": console_can(state, session, "s3:ListAllMyBuckets", "arn:aws:s3:::*").await,
         "canManageUsers": session.is_root,
     })
 }

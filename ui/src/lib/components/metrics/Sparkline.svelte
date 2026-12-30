@@ -1,14 +1,11 @@
 <script lang="ts">
-  import { cn } from '$lib/utils'
-
   interface Props {
     /** `null` marks a sample with no data; it breaks the line instead of plotting zero. */
     values: (number | null)[]
     color?: string
-    class?: string
   }
 
-  let { values, color = 'var(--chart-1)', class: className }: Props = $props()
+  let { values, color = 'var(--chart-1)' }: Props = $props()
 
   const width = 100
   const height = 28
@@ -43,7 +40,7 @@
 <svg
   viewBox="0 0 {width} {height}"
   preserveAspectRatio="none"
-  class={cn('h-7 w-full overflow-visible', className)}
+  class="h-7 w-full overflow-visible"
   aria-hidden="true"
 >
   {#if paths}

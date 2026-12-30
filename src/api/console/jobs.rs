@@ -13,20 +13,11 @@ use crate::server::AppState;
 use crate::storage::StorageError;
 
 use super::access::console_bucket_check;
-use super::error::ConsoleError;
+use super::error::{ConsoleError, storage_status_error_response};
 use super::session::ConsoleSession;
 
 const DEFAULT_LIST_LIMIT: i64 = 50;
 const MAX_LIST_LIMIT: i64 = 200;
-
-fn job_error_response(e: StorageError) -> Response {
-    let status = match e {
-        StorageError::NotFound(_) => StatusCode::NOT_FOUND,
-        StorageError::InvalidKey(_) => StatusCode::CONFLICT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(serde_json::json!({"error": e.to_string()}))).into_response()
-}
 
 /// Bucket-scoped jobs follow the bucket's settings permissions (compression has no S3 action of
 /// its own, so it borrows the versioning ones); every other job is root-only.
@@ -78,7 +69,7 @@ pub async fn list_jobs(
         .await
     {
         Ok(jobs) => (StatusCode::OK, Json(serde_json::json!({"jobs": jobs}))).into_response(),
-        Err(e) => job_error_response(e),
+        Err(e) => storage_status_error_response(e),
     }
 }
 
@@ -89,7 +80,7 @@ pub async fn get_job(
 ) -> Response {
     let job = match state.jobs.get(id).await {
         Ok(job) => job,
-        Err(e) => return job_error_response(e),
+        Err(e) => return storage_status_error_response(e),
     };
     if let Err(resp) = authorize(
         &state,
@@ -136,7 +127,7 @@ pub async fn start_job(
             tracing::info!(kind = body.kind.as_str(), id = %job.id, "job started via console");
             (StatusCode::OK, Json(serde_json::json!({"job": job}))).into_response()
         }
-        Err(e) => job_error_response(e),
+        Err(e) => storage_status_error_response(e),
     }
 }
 
@@ -147,7 +138,7 @@ pub async fn cancel_job(
 ) -> Response {
     let job = match state.jobs.get(id).await {
         Ok(job) => job,
-        Err(e) => return job_error_response(e),
+        Err(e) => return storage_status_error_response(e),
     };
     if let Err(resp) = authorize(&state, &session, Some(job.kind), job.scope.as_deref(), true).await
     {
@@ -156,6 +147,6 @@ pub async fn cancel_job(
     if state.jobs.cancel(id) {
         (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
     } else {
-        job_error_response(StorageError::NotFound("job is not running".into()))
+        storage_status_error_response(StorageError::NotFound("job is not running".into()))
     }
 }

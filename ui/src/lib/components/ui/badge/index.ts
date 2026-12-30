@@ -2,7 +2,6 @@ import Root, { type BadgeProps, type BadgeVariant, badgeVariants } from "./badge
 
 export {
 	Root,
-	type BadgeProps as Props,
 	Root as Badge,
 	badgeVariants,
 	type BadgeProps,

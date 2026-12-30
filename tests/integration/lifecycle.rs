@@ -49,6 +49,91 @@ async fn test_put_get_delete_bucket_lifecycle() {
 }
 
 #[tokio::test]
+async fn test_non_owner_iam_user_cannot_change_bucket_lifecycle() {
+    let base_url = start_server().await;
+    let bucket = "lc-owner-bucket";
+
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let owner_config = br#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>expire-logs</ID>
+    <Status>Enabled</Status>
+    <Filter><Prefix>logs/</Prefix></Filter>
+    <Expiration><Days>30</Days></Expiration>
+  </Rule>
+</LifecycleConfiguration>"#;
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}?lifecycle", base_url),
+            owner_config.to_vec(),
+        )
+        .await
+        .status(),
+        200
+    );
+
+    assert_eq!(
+        iam_action(
+            &base_url,
+            &[("Action", "CreateUser"), ("UserName", "mallory")]
+        )
+        .await
+        .status(),
+        200
+    );
+    let key_resp = iam_action(
+        &base_url,
+        &[("Action", "CreateAccessKey"), ("UserName", "mallory")],
+    )
+    .await;
+    let key_body = key_resp.text().await.unwrap();
+    let access_key_id = extract_xml_tag(&key_body, "AccessKeyId").unwrap();
+    let secret = extract_xml_tag(&key_body, "SecretAccessKey").unwrap();
+
+    let attacker_config =
+        br#"<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Rule>
+    <ID>expire-everything</ID>
+    <Status>Enabled</Status>
+    <Filter><Prefix></Prefix></Filter>
+    <Expiration><Days>1</Days></Expiration>
+  </Rule>
+</LifecycleConfiguration>"#;
+    let put = s3_request_as(
+        "PUT",
+        &format!("{}/{bucket}?lifecycle", base_url),
+        attacker_config.to_vec(),
+        &access_key_id,
+        &secret,
+    )
+    .await;
+    assert_eq!(put.status(), 403);
+
+    let del = s3_request_as(
+        "DELETE",
+        &format!("{}/{bucket}?lifecycle", base_url),
+        vec![],
+        &access_key_id,
+        &secret,
+    )
+    .await;
+    assert_eq!(del.status(), 403);
+
+    let get = s3_request("GET", &format!("{}/{bucket}?lifecycle", base_url), vec![]).await;
+    assert_eq!(get.status(), 200);
+    let body = get.text().await.unwrap();
+    assert!(body.contains("<ID>expire-logs</ID>"));
+    assert!(!body.contains("expire-everything"));
+}
+
+#[tokio::test]
 async fn test_console_lifecycle_json_round_trip() {
     let base_url = start_server().await;
     let bucket = "lc-console-bucket";
