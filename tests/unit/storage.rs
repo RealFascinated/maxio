@@ -7,14 +7,34 @@ use std::time::Duration;
 
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
-use maxio::storage::blob::{BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, stream_to_writer};
+use maxio::storage::blob::{
+    BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, publish_part_file, stream_to_writer,
+};
 use maxio::storage::cache::{CacheLayer, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
 use maxio::storage::disk_cache_state::DiskCacheState;
-use maxio::storage::{ObjectMeta, PartMeta, validate_bucket_name};
+use maxio::storage::{ByteStream, ObjectMeta, PartMeta, validate_bucket_name};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, BufWriter, ReadBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+/// Stages and publishes a part the way an upload does; returns its etag and size.
+async fn write_test_part(
+    blobs: &BlobStorage,
+    bucket: &str,
+    upload_id: &str,
+    part_number: u32,
+    body: ByteStream,
+) -> (String, u64) {
+    let staged = blobs.stage_part(bucket, body, None).await.unwrap();
+    let result = (staged.etag.clone(), staged.size);
+    let part_path = blobs.part_path(bucket, upload_id, part_number);
+    publish_part_file(part_path, blobs.new_temp_path(bucket), staged)
+        .await
+        .unwrap()
+        .commit();
+    result
+}
 
 #[test]
 fn rejects_path_like_bucket_names() {
@@ -671,16 +691,14 @@ async fn assemble_multipart_single_part_renames_without_copy() {
     let payload = b"single-part-payload".to_vec();
 
     blobs.ensure_upload_dir(bucket, upload_id).await.unwrap();
-    let (etag, size, _, _) = blobs
-        .write_part(
-            bucket,
-            upload_id,
-            1,
-            Box::pin(std::io::Cursor::new(payload.clone())),
-            None,
-        )
-        .await
-        .unwrap();
+    let (etag, size) = write_test_part(
+        &blobs,
+        bucket,
+        upload_id,
+        1,
+        Box::pin(std::io::Cursor::new(payload.clone())),
+    )
+    .await;
     assert_eq!(size, payload.len() as u64);
 
     let part_path = blobs.part_path(bucket, upload_id, 1);
@@ -810,16 +828,14 @@ async fn blob_fresh_multipart_temp_survives_sweep_and_publishes() {
     blobs.ensure_upload_dir(bucket, upload_id).await.unwrap();
     let mut part_metas = Vec::new();
     for (part_number, payload) in [(1, &first_part), (2, &second_part)] {
-        let (etag, size, _, _) = blobs
-            .write_part(
-                bucket,
-                upload_id,
-                part_number,
-                Box::pin(std::io::Cursor::new(payload.clone())),
-                None,
-            )
-            .await
-            .unwrap();
+        let (etag, size) = write_test_part(
+            &blobs,
+            bucket,
+            upload_id,
+            part_number,
+            Box::pin(std::io::Cursor::new(payload.clone())),
+        )
+        .await;
         part_metas.push(PartMeta {
             part_number,
             etag,
