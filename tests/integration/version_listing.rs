@@ -260,18 +260,21 @@ async fn paged_walk_matches_single_page_with_pre_versioning_objects() {
     .text()
     .await
     .unwrap();
-    let expected: Vec<(String, String, bool)> = entries(&single_page)
-        .into_iter()
-        .map(|entry| (entry.key, entry.version_id, entry.is_latest))
-        .collect();
-    assert_eq!(expected.len(), 11);
-
-    for max_keys in [1, 2, 3, 5] {
-        let walked: Vec<(String, String, bool)> = walk_version_pages(&base_url, bucket, max_keys)
-            .await
+    // A response lists its delete markers after its versions, so the order of the entries depends on
+    // where the pages end. Sorting keeps repeated and missing entries visible.
+    let sorted = |listed: Vec<Entry>| {
+        let mut listed: Vec<(String, String, bool)> = listed
             .into_iter()
             .map(|entry| (entry.key, entry.version_id, entry.is_latest))
             .collect();
+        listed.sort();
+        listed
+    };
+    let expected = sorted(entries(&single_page));
+    assert_eq!(expected.len(), 11);
+
+    for max_keys in [1, 2, 3, 5] {
+        let walked = sorted(walk_version_pages(&base_url, bucket, max_keys).await);
         assert_eq!(walked, expected, "max-keys={max_keys}");
     }
 }
