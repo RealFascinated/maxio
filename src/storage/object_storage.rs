@@ -810,8 +810,7 @@ impl ObjectStorage {
                 let published =
                     publish_file_over_previous(staged.temp, part_path, backup_path).await?;
                 if let Err(error) = meta.upsert_part(&upload_id_owned, &committed_part).await {
-                    meta.invalidate_part(&upload_id_owned, committed_part.part_number)
-                        .await;
+                    meta.invalidate_parts(&upload_id_owned).await;
                     settle_failed_write("upsert_part", error, || {
                         let meta = Arc::clone(&meta);
                         let upload_id = upload_id_owned.clone();

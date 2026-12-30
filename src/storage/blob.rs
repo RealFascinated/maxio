@@ -229,7 +229,9 @@ impl BlobStorage {
                     cache.discard_stale_entry(bucket, key).await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    cache.remove_entry(bucket, key).await;
+                    // Not `remove_entry`: a write may have published this key since the lookup,
+                    // and its queued removal could drop that write's dirty mark.
+                    cache.discard_stale_entry(bucket, key).await;
                 }
                 Err(_) => {}
             }

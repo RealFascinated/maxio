@@ -332,8 +332,8 @@ impl MetadataStore for RacingMetadataStore {
         self.inner.invalidate_object(bucket, key).await
     }
 
-    async fn invalidate_part(&self, upload_id: &str, part_number: u32) {
-        self.inner.invalidate_part(upload_id, part_number).await
+    async fn invalidate_parts(&self, upload_id: &str) {
+        self.inner.invalidate_parts(upload_id).await
     }
 
     async fn get_part_uncached(

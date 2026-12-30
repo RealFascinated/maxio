@@ -421,3 +421,112 @@ async fn lost_reply_on_part_breaks_complete() {
         .await;
     assert!(done.is_ok(), "complete failed: {:?}", done.err());
 }
+
+#[tokio::test]
+async fn lost_part_reply_keeps_the_other_parts_listed() {
+    for fault in [WriteFault::LoseReply, WriteFault::FailBeforeWrite] {
+        let fixture = fixture(false).await;
+        let storage = &fixture.storage;
+        let (upload_id, _old_etag) = upload_first_part(storage, b"aaaa").await;
+        storage
+            .upload_part(
+                BUCKET,
+                &upload_id,
+                2,
+                Box::pin(std::io::Cursor::new(b"cccc".to_vec())),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        fixture.plan.fail_next_part_write(fault);
+        let _ = storage
+            .upload_part(
+                BUCKET,
+                &upload_id,
+                1,
+                Box::pin(std::io::Cursor::new(b"bbbb".to_vec())),
+                None,
+                Default::default(),
+            )
+            .await;
+
+        let (parts, _) = storage
+            .list_parts(BUCKET, &upload_id, None, 1000)
+            .await
+            .unwrap();
+        let numbers: Vec<u32> = parts.iter().map(|part| part.part_number).collect();
+        assert_eq!(numbers, vec![1, 2]);
+    }
+}
+
+/// A restarted server has no cached upload. The first part it takes must not hide the parts
+/// uploaded before the restart, or completing the upload fails with a missing part.
+#[tokio::test]
+async fn part_uploaded_after_a_restart_keeps_earlier_parts_listed() {
+    let (_postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let mut stores = Vec::new();
+    for _ in 0..2 {
+        let pool = maxio::db::create_pool(&database_url, Default::default())
+            .await
+            .unwrap();
+        stores.push(PgMetadataStore::new(
+            Arc::new(pool),
+            maxio::config::MemoryCacheLimits::default(),
+        ));
+    }
+    let (before_restart, after_restart) = (&stores[0], &stores[1]);
+    before_restart
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: BUCKET.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: None,
+            policy: None,
+        })
+        .await
+        .unwrap();
+    let upload = maxio::storage::MultipartUploadMeta {
+        upload_id: "restart-upload".to_string(),
+        bucket: BUCKET.to_string(),
+        key: KEY.to_string(),
+        content_type: "text/plain".to_string(),
+        initiated: "2026-06-07T00:00:00.000Z".to_string(),
+        checksum_algorithm: None,
+    };
+    let part = |part_number: u32| maxio::storage::PartMeta {
+        part_number,
+        etag: format!("\"etag-{part_number}\""),
+        size: 4,
+        last_modified: "2026-06-07T00:00:00.000Z".to_string(),
+        checksum_algorithm: None,
+        checksum_value: None,
+    };
+    before_restart
+        .create_multipart_upload(&upload)
+        .await
+        .unwrap();
+    before_restart
+        .upsert_part(&upload.upload_id, &part(1))
+        .await
+        .unwrap();
+
+    after_restart
+        .get_multipart_upload(&upload.upload_id)
+        .await
+        .unwrap();
+    after_restart
+        .upsert_part(&upload.upload_id, &part(2))
+        .await
+        .unwrap();
+    let (_, parts) = after_restart
+        .load_multipart_session(&upload.upload_id)
+        .await
+        .unwrap();
+    let numbers: Vec<u32> = parts.iter().map(|part| part.part_number).collect();
+    assert_eq!(numbers, vec![1, 2]);
+}

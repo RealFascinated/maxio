@@ -140,7 +140,7 @@ pub async fn insert_multipart_upload(
         .await
         .map_err(db_err)?;
 
-    ctx.multipart_cache().insert_upload(meta.clone());
+    ctx.multipart_cache().insert_new_upload(meta.clone());
     Ok(())
 }
 
@@ -156,7 +156,7 @@ pub async fn get_multipart_upload(
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
-    ctx.multipart_cache().insert_upload(meta.clone());
+    ctx.multipart_cache().insert_existing_upload(meta.clone());
     Ok(meta)
 }
 
@@ -177,9 +177,13 @@ pub async fn load_multipart_session(
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
+    if ctx.multipart_cache().revision(upload_id).is_none() {
+        ctx.multipart_cache().insert_existing_upload(meta.clone());
+    }
+    let revision = ctx.multipart_cache().revision(upload_id);
     let parts = load_parts_rows(&mut conn, upload_id).await?;
     ctx.multipart_cache()
-        .install_session(meta.clone(), parts.clone());
+        .install_parts(upload_id, revision, &parts);
     Ok((meta, parts))
 }
 
@@ -275,11 +279,10 @@ pub async fn list_parts(ctx: &DbContext, upload_id: &str) -> Result<Vec<PartMeta
 
     ctx.multipart_cache().record_parts_miss();
     let mut conn = get_conn(ctx.pool()).await?;
+    let revision = ctx.multipart_cache().revision(upload_id);
     let parts = load_parts_rows(&mut conn, upload_id).await?;
-    if let Ok(row) = load_multipart_upload_row(&mut conn, upload_id).await {
-        let meta = row_to_multipart_meta(upload_id, row);
-        ctx.multipart_cache().install_session(meta, parts.clone());
-    }
+    ctx.multipart_cache()
+        .install_parts(upload_id, revision, &parts);
     Ok(parts)
 }
 

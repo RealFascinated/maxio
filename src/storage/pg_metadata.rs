@@ -463,10 +463,8 @@ impl MetadataStore for PgMetadataStore {
         self.ctx.object_read_cache().remove(bucket, key);
     }
 
-    async fn invalidate_part(&self, upload_id: &str, part_number: u32) {
-        self.ctx
-            .multipart_cache()
-            .remove_part(upload_id, part_number);
+    async fn invalidate_parts(&self, upload_id: &str) {
+        self.ctx.multipart_cache().forget_parts(upload_id);
     }
 
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
