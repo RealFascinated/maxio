@@ -635,6 +635,55 @@ async fn test_upload_part_wrong_trailer_checksum_keeps_existing_part() {
 }
 
 #[tokio::test]
+async fn test_create_multipart_upload_invalid_bucket_name_is_invalid_argument() {
+    let base_url = start_server().await;
+    let create = s3_request(
+        "POST",
+        &format!("{}/a.-b/large.bin?uploads=", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(create.status(), 400);
+    let body = create.text().await.unwrap();
+    assert!(body.contains("<Code>InvalidArgument</Code>"), "{body}");
+}
+
+#[tokio::test]
+async fn test_upload_part_malformed_chunk_header_is_invalid_request() {
+    let base_url = start_server().await;
+    let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
+    let part_url = format!(
+        "{}/parts/large.bin?partNumber=1&uploadId={upload_id}",
+        base_url
+    );
+
+    let rejected = s3_put_aws_chunked_raw(
+        &part_url,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        b"zz;chunk-signature=abc\r\nhello\r\n".to_vec(),
+    )
+    .await;
+    assert_eq!(rejected.status(), 400);
+    assert!(rejected.text().await.unwrap().contains("InvalidRequest"));
+}
+
+#[tokio::test]
+async fn test_upload_part_short_raw_body_is_incomplete_body() {
+    let base_url = start_server().await;
+    let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
+    let part_url = format!(
+        "{}/parts/large.bin?partNumber=1&uploadId={upload_id}",
+        base_url
+    );
+
+    let (status, body) = s3_put_short_body(&part_url, &[b'x'; 100], 10).await;
+    assert_eq!(status, 400);
+    assert!(body.contains("IncompleteBody"), "{body}");
+}
+
+#[tokio::test]
 async fn test_upload_part_truncated_chunked_body_keeps_existing_part() {
     let base_url = start_server().await;
     let upload_id = create_multipart_upload(&base_url, "parts", "large.bin").await;
