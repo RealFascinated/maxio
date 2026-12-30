@@ -5,10 +5,12 @@ use axum::{
     response::IntoResponse,
 };
 
+use crate::api::authz::BucketAuthContext;
 use crate::server::AppState;
 
 use super::access::{
-    console_bucket_can, console_bucket_can_manage_settings, console_bucket_check, console_check,
+    console_bucket_check, console_check, console_listed_bucket_can,
+    console_listed_bucket_can_manage_settings,
 };
 use super::session::ConsoleSession;
 
@@ -18,25 +20,38 @@ pub async fn list_buckets(
 ) -> impl IntoResponse {
     match state.storage.list_buckets().await {
         Ok(buckets) => {
-            let buckets =
-                crate::iam::authz::filter_buckets_by_access(&state, &session.principal(), buckets)
-                    .await;
+            let buckets = match crate::iam::authz::filter_buckets_by_access(
+                &state,
+                &session.principal(),
+                buckets,
+            )
+            .await
+            {
+                Ok(buckets) => buckets,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
             let mut list = Vec::with_capacity(buckets.len());
             for b in buckets {
+                let public_read = crate::iam::policy::policy_has_public_read(b.policy.as_deref());
+                let auth = BucketAuthContext {
+                    policy: b.policy,
+                    acl: b.acl,
+                    owner_id: b.owner_id,
+                    owner_display_name: b.owner_display_name,
+                };
                 let can_delete =
-                    console_bucket_can(&state, &session, &b.name, "s3:DeleteBucket").await;
+                    console_listed_bucket_can(&state, &session, &b.name, &auth, "s3:DeleteBucket")
+                        .await;
                 let can_manage_settings =
-                    console_bucket_can_manage_settings(&state, &session, &b.name).await;
+                    console_listed_bucket_can_manage_settings(&state, &session, &b.name, &auth)
+                        .await;
                 let stat = state.stats.get(&b.name);
-                let public_read = crate::iam::policy::policy_has_public_read(
-                    state
-                        .storage
-                        .get_bucket_policy(&b.name)
-                        .await
-                        .ok()
-                        .flatten()
-                        .as_deref(),
-                );
                 list.push(serde_json::json!({
                     "name": b.name,
                     "createdAt": b.created_at,
@@ -133,7 +148,7 @@ pub async fn delete_bucket_api(
             .into_response(),
         Err(crate::storage::StorageError::BucketNotEmpty) => (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error": "Bucket is not empty"})),
+            Json(serde_json::json!({"error": "Bucket is not empty: delete its objects and old versions first"})),
         )
             .into_response(),
         Err(e) => (

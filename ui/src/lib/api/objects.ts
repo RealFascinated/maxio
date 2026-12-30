@@ -131,12 +131,7 @@ export async function deleteFolder(bucket: string, name: string): Promise<{ ok: 
   })
 }
 
-export interface DeleteFoldersResult {
-  deleted: number
-  failed: string[]
-}
-
-export async function deleteFolders(bucket: string, prefixes: string[]): Promise<DeleteFoldersResult> {
+export async function deleteFolders(bucket: string, prefixes: string[]): Promise<DeleteObjectsResult> {
   const failed: string[] = []
   let deleted = 0
   for (const prefix of prefixes) {
@@ -155,6 +150,8 @@ export async function presignObject(bucket: string, key: string, expires: number
   return apiFetch<{ url: string }>(`/api/buckets/${encodeURIComponent(bucket)}/objects/${encodeObjectKey(key)}?presign=1&expires=${expires}`)
 }
 
-export function downloadUrl(bucket: string, key: string): string {
-  return `/api/buckets/${encodeURIComponent(bucket)}/objects/${encodeObjectKey(key)}?download=1`
+/** Attachment download URL for an object; `versionId` selects one version of a versioned object. */
+export function downloadUrl(bucket: string, key: string, versionId?: string): string {
+  const versionQuery = versionId ? `&versionId=${encodeURIComponent(versionId)}` : ''
+  return `/api/buckets/${encodeURIComponent(bucket)}/objects/${encodeObjectKey(key)}?download=1${versionQuery}`
 }

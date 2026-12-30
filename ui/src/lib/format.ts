@@ -1,9 +1,5 @@
 export function formatDate(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString()
-  } catch {
-    return iso
-  }
+  return new Date(iso).toLocaleString()
 }
 
 export function formatUptime(seconds: number): string {
@@ -42,16 +38,6 @@ export function formatLatency(seconds: number | null | undefined): { value: stri
     return { value: parseFloat(seconds.toFixed(2)).toLocaleString(), unit: 's' }
   }
   return { value: formatDuration(seconds), unit: '' }
-}
-
-export function formatIops(value: number): string {
-  return parseFloat(Math.max(0, value).toFixed(1)).toLocaleString()
-}
-
-export function hitRate(hits: number, misses: number): string {
-  const total = hits + misses
-  if (total === 0) return '—'
-  return `${((hits / total) * 100).toFixed(1)}%`
 }
 
 /** Snake-case id → Title Case label (e.g. `get_object` → `Get Object`). */

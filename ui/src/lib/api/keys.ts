@@ -9,7 +9,6 @@ export const authKeys = {
 export const bucketKeys = {
   all: ['buckets'] as const,
   list: () => [...bucketKeys.all, 'list'] as const,
-  detail: (bucket: string) => [...bucketKeys.all, 'detail', bucket] as const,
 }
 
 export const objectKeys = {
@@ -45,14 +44,11 @@ export const settingsKeys = {
 export const userKeys = {
   all: ['users'] as const,
   list: () => [...userKeys.all, 'list'] as const,
-  userPolicy: (username: string, policyName: string) =>
-    [...userKeys.all, 'policy', username, policyName] as const,
 }
 
 export const policyKeys = {
   all: ['policies'] as const,
   list: () => [...policyKeys.all, 'list'] as const,
-  detail: (name: string) => [...policyKeys.all, 'detail', name] as const,
 }
 
 export const metricsKeys = {
@@ -69,5 +65,4 @@ export const maintenanceKeys = {
 export const jobKeys = {
   all: ['jobs'] as const,
   list: (params: ListJobsParams = {}) => [...jobKeys.all, 'list', params] as const,
-  detail: (id: string) => [...jobKeys.all, 'detail', id] as const,
 }

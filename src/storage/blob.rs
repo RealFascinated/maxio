@@ -6,15 +6,18 @@ use crate::metrics::MetricsRegistry;
 use crate::storage::checksum::ChecksumHasher;
 use rand::RngExt;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 pub const IO_BUFFER_SIZE: usize = 256 * 1024;
 pub(crate) const SMALL_OBJECT_THRESHOLD: u64 = 256 * 1024;
 const SMALL_WRITE_READ_CHUNK: usize = 8192;
+/// Temp files not modified for this long are crash leftovers; younger ones may belong to a write in progress.
+pub const TEMP_SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
@@ -149,7 +152,7 @@ impl BlobStorage {
             .unwrap_or(&self.buckets_dir)
     }
 
-    fn write_buckets_dir(&self) -> Result<&Path, StorageError> {
+    pub(crate) fn write_buckets_dir(&self) -> Result<&Path, StorageError> {
         if let Some(cache) = &self.cache {
             if cache.writeback() {
                 return Ok(cache.buckets_dir());
@@ -307,6 +310,7 @@ impl BlobStorage {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
         self.ensure_object_parent_dir(&obj_path).await?;
+        let write_path = temp_payload_path(write_base, bucket);
 
         if let Some(size) = content_length {
             if size > SMALL_OBJECT_THRESHOLD {
@@ -314,6 +318,7 @@ impl BlobStorage {
                     .write_flat_object_temp_streaming(
                         bucket,
                         obj_path,
+                        write_path,
                         Vec::new(),
                         body,
                         checksum,
@@ -326,7 +331,14 @@ impl BlobStorage {
                 .await
                 .map_err(StorageError::Io)?;
             return self
-                .write_flat_object_temp_buffered(bucket, obj_path, data, checksum, compression)
+                .write_flat_object_temp_buffered(
+                    bucket,
+                    obj_path,
+                    write_path,
+                    data,
+                    checksum,
+                    compression,
+                )
                 .await;
         }
 
@@ -343,6 +355,7 @@ impl BlobStorage {
                     .write_flat_object_temp_streaming(
                         bucket,
                         obj_path,
+                        write_path,
                         prefix,
                         body,
                         checksum,
@@ -352,14 +365,22 @@ impl BlobStorage {
             }
         }
 
-        self.write_flat_object_temp_buffered(bucket, obj_path, prefix, checksum, compression)
-            .await
+        self.write_flat_object_temp_buffered(
+            bucket,
+            obj_path,
+            write_path,
+            prefix,
+            checksum,
+            compression,
+        )
+        .await
     }
 
     async fn write_flat_object_temp_buffered(
         &self,
         bucket: &str,
         obj_path: PathBuf,
+        write_path: PathBuf,
         data: Vec<u8>,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
@@ -368,12 +389,12 @@ impl BlobStorage {
         let started = crate::perf::start();
         let (etag, checksum_algorithm, checksum_value) = digest_flat_write(&data, checksum)?;
 
-        let write_path = temp_sibling_path(&obj_path);
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
         let compressed = (compression == Compression::Lz4)
             .then(|| compression::compress_buffered(&data))
             .flatten();
-        fs::write(&write_path, compressed.as_deref().unwrap_or(&data))
+        let payload = compressed.as_deref().unwrap_or(&data);
+        retry_after_creating_uploads_dir(&write_path, |path| fs::write(path, payload))
             .await
             .map_err(StorageError::Io)?;
 
@@ -396,16 +417,17 @@ impl BlobStorage {
         &self,
         bucket: &str,
         obj_path: PathBuf,
+        write_path: PathBuf,
         mut prefix: Vec<u8>,
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
     ) -> Result<WrittenPayload, StorageError> {
-        let write_path = temp_sibling_path(&obj_path);
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
 
         let write_started = Instant::now();
-        let file = fs::File::create(&write_path).await?;
+        let file =
+            retry_after_creating_uploads_dir(&write_path, |path| fs::File::create(path)).await?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
         let mut hasher = EtagMd5::new();
         let mut checksum_hasher = checksum
@@ -487,19 +509,23 @@ impl BlobStorage {
         Ok(object_path_in(self.write_buckets_dir()?, bucket, key))
     }
 
-    /// Streams `source` (`plain_size` bytes) through the LZ4 encoder into a temp file next to
-    /// `final_path`. Returns `None` (and leaves nothing behind) when compression would not
-    /// make the file smaller.
+    /// Streams `source` (`plain_size` bytes) through the LZ4 encoder into a temp file in the
+    /// bucket's `.uploads` under `buckets_base`, which must be the base directory `final_path`
+    /// lives under so the later rename stays on one filesystem. Returns `None` (and leaves
+    /// nothing behind) when compression would not make the file smaller.
     pub async fn compress_to_temp(
         &self,
+        bucket: &str,
+        buckets_base: &Path,
         final_path: &Path,
         mut source: ByteStream,
         plain_size: u64,
     ) -> Result<Option<CompressedTemp>, StorageError> {
         self.ensure_object_parent_dir(final_path).await?;
-        let tmp_path = temp_sibling_path(final_path);
+        let tmp_path = temp_payload_path(buckets_base, bucket);
         let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
-        let file = fs::File::create(&tmp_path).await?;
+        let file =
+            retry_after_creating_uploads_dir(&tmp_path, |path| fs::File::create(path)).await?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
         let mut encoder = PayloadEncoder::new(Compression::Lz4);
         let mut buf = vec![0u8; IO_BUFFER_SIZE];
@@ -815,14 +841,15 @@ impl BlobStorage {
         if let Some(parent) = obj_path.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let tmp_obj_path = temp_sibling_path(&obj_path);
+        let tmp_obj_path = temp_payload_path(write_base, bucket);
         let mut tmp_obj_guard = TempPathGuard::new(tmp_obj_path.clone());
 
         let mut compressed_size = None;
         let (total_size, etag) = if parts.len() == 1 && compression == Compression::None {
             let part = &parts[0];
             let part_path = self.part_path(bucket, upload_id, part.part_number);
-            fs::rename(&part_path, &tmp_obj_path)
+            let source_path = part_path.as_path();
+            retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::rename(source_path, path))
                 .await
                 .map_err(StorageError::Io)?;
             let raw_md5 = hex::decode(part.etag.trim_matches('"'))
@@ -832,7 +859,9 @@ impl BlobStorage {
             let etag = format!("\"{}-1\"", hex::encode(etag_hasher.finalize()));
             (part.size, etag)
         } else {
-            let out = fs::File::create(&tmp_obj_path).await?;
+            let out =
+                retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::File::create(path))
+                    .await?;
             let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, out);
             let mut encoder = PayloadEncoder::new(compression);
             let mut total_size = 0u64;
@@ -1012,7 +1041,9 @@ fn collect_subdirs_post_order(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+        // `.uploads` holds live temps; pruning it could pull the directory out from under a write.
+        let is_uploads_dir = path.file_name().is_some_and(|name| name == ".uploads");
+        if !is_uploads_dir && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
             collect_subdirs_post_order(&path, out);
             out.push(path);
         }
@@ -1089,9 +1120,35 @@ fn finalize_flat_write_hashes(
     Ok((etag, checksum_algorithm, checksum_value))
 }
 
-fn temp_sibling_path(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()))
+/// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the
+/// bucket's `.uploads` rather than beside their final key so the sweep finds leftovers at any
+/// key depth. Pure path arithmetic: nothing is created until the caller writes the temp.
+pub(crate) fn temp_payload_path(buckets_base: &Path, bucket: &str) -> PathBuf {
+    buckets_base
+        .join(bucket)
+        .join(".uploads")
+        .join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()))
+}
+
+/// Runs `operation` on `temp_path`. The bucket's `.uploads` is created and the operation retried
+/// once only when the first attempt reports it missing (new bucket, or pruned), so the common
+/// case is a single filesystem call. Callers arm a `TempPathGuard` on `temp_path` beforehand.
+pub(crate) async fn retry_after_creating_uploads_dir<T, Fut>(
+    temp_path: &Path,
+    operation: impl Fn(PathBuf) -> Fut,
+) -> std::io::Result<T>
+where
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    match operation(temp_path.to_path_buf()).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(uploads_dir) = temp_path.parent() {
+                fs::create_dir_all(uploads_dir).await?;
+            }
+            operation(temp_path.to_path_buf()).await
+        }
+        result => result,
+    }
 }
 
 struct TempPathGuard {
@@ -1159,6 +1216,19 @@ async fn remove_dir_all_if_exists(path: &Path) -> Result<(), StorageError> {
     }
 }
 
+/// True when `entry` was last modified at least `TEMP_SWEEP_MIN_AGE` ago. Unreadable or future
+/// timestamps count as fresh, so an unknown temp is kept rather than deleted.
+async fn is_stale_temp(entry: &fs::DirEntry) -> bool {
+    let Ok(metadata) = entry.metadata().await else {
+        return false;
+    };
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= TEMP_SWEEP_MIN_AGE)
+}
+
 async fn sweep_temp_files(dir: &Path) -> u64 {
     let mut removed = 0u64;
     let mut entries = match fs::read_dir(dir).await {
@@ -1167,7 +1237,7 @@ async fn sweep_temp_files(dir: &Path) -> u64 {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(".maxio-tmp-") {
+        if !name.starts_with(".maxio-tmp-") || !is_stale_temp(&entry).await {
             continue;
         }
         let path = entry.path();

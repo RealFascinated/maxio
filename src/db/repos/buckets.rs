@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use crate::db::schema::{bucket_acl_grants, bucket_cors_rules, bucket_policies, buckets, objects};
+use crate::db::schema::{
+    bucket_acl_grants, bucket_cors_rules, bucket_policies, buckets, object_versions, objects,
+};
 use crate::db::{CachedBucketEntry, DbContext};
 use crate::iam::Acl;
 use crate::storage::{BucketMeta, CorsRule, StorageError, validate_bucket_name};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
@@ -116,27 +118,48 @@ pub async fn delete_bucket(ctx: &DbContext, name: &str) -> Result<bool, StorageE
         Err(e) => return Err(e),
     };
 
-    let count: i64 = objects::table
-        .filter(objects::bucket_id.eq(bucket_id))
-        .count()
-        .get_result(&mut conn)
+    // The row lock makes a concurrent PUT's FK insert (which needs KEY SHARE on this row)
+    // wait for this transaction. Each statement below then runs on a fresh snapshot,
+    // so the emptiness check sees every PUT committed before the lock was granted.
+    // The inner Result is the domain outcome; the outer one is a database failure.
+    let outcome = conn
+        .transaction::<Result<bool, StorageError>, diesel::result::Error, _>(async |conn| {
+            let locked = buckets::table
+                .filter(buckets::id.eq(bucket_id))
+                .select(buckets::id)
+                .for_update()
+                .first::<Uuid>(conn)
+                .await
+                .optional()?;
+            if locked.is_none() {
+                return Ok(Ok(false));
+            }
+
+            let (has_objects, has_versions): (bool, bool) = diesel::select((
+                diesel::dsl::exists(objects::table.filter(objects::bucket_id.eq(bucket_id))),
+                diesel::dsl::exists(
+                    object_versions::table.filter(object_versions::bucket_id.eq(bucket_id)),
+                ),
+            ))
+            .get_result(conn)
+            .await?;
+            if has_objects || has_versions {
+                return Ok(Err(StorageError::BucketNotEmpty));
+            }
+
+            let deleted = diesel::delete(buckets::table.filter(buckets::id.eq(bucket_id)))
+                .execute(conn)
+                .await?;
+            Ok(Ok(deleted > 0))
+        })
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)??;
 
-    if count > 0 {
-        return Err(StorageError::BucketNotEmpty);
-    }
-
-    let deleted = diesel::delete(buckets::table.filter(buckets::id.eq(bucket_id)))
-        .execute(&mut conn)
-        .await
-        .map_err(db_err)?;
-
-    if deleted > 0 {
+    if outcome {
         ctx.bucket_cache().remove(name);
         ctx.object_read_cache().remove_bucket(name);
     }
-    Ok(deleted > 0)
+    Ok(outcome)
 }
 
 pub async fn list_buckets(ctx: &DbContext) -> Result<Vec<BucketMeta>, StorageError> {

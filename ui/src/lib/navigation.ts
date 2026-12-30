@@ -38,7 +38,3 @@ export function isRootOnlyPath(pathname: string): boolean {
     pathname === routes.serverSettings()
   )
 }
-
-export function isBucketsNavActive(pathname: string): boolean {
-  return !isRootOnlyPath(pathname)
-}

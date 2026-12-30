@@ -34,18 +34,9 @@
     queryFn: listBuckets,
   }))
 
-  const accessibleBuckets = $derived.by(() => {
-    const fromApi = bucketsQuery.data?.buckets.map((b) => b.name) ?? []
-    const seen = new Set<string>()
-    const out: string[] = []
-    for (const name of [...buckets, ...fromApi]) {
-      if (!seen.has(name)) {
-        seen.add(name)
-        out.push(name)
-      }
-    }
-    return out
-  })
+  const accessibleBuckets = $derived([
+    ...new Set([...buckets, ...(bucketsQuery.data?.buckets.map((bucket) => bucket.name) ?? [])]),
+  ])
 
   const contextBucket = $derived(buckets[0])
 
@@ -77,14 +68,17 @@
     syncFromValue(value)
   })
 
+  /** Writes the compact form back to `value` and notifies the parent; `onchange` fires last. */
+  function publish(doc: PolicyDocument) {
+    lastSyncedValue = value = serializePolicyDocument(doc)
+    onchange?.(value)
+  }
+
   function emitDocument(doc: PolicyDocument) {
     document = doc
-    const compact = serializePolicyDocument(doc)
-    lastSyncedValue = compact
-    value = compact
     jsonText = serializePolicyDocument(doc, true)
     jsonIssues = validatePolicyDocument(doc, variant, contextBucket)
-    onchange?.(compact)
+    publish(doc)
   }
 
   function formatJson() {
@@ -106,10 +100,7 @@
         return
       }
       document = result.doc
-      const compact = serializePolicyDocument(result.doc)
-      lastSyncedValue = compact
-      value = compact
-      onchange?.(compact)
+      publish(result.doc)
     } else if (document) {
       jsonText = serializePolicyDocument(document, true)
       jsonIssues = validatePolicyDocument(document, variant, contextBucket)
@@ -122,10 +113,7 @@
     const result = validatePolicyText(text, variant, contextBucket)
     jsonIssues = result.issues
     if (result.doc && isPolicyValid(result)) {
-      const compact = serializePolicyDocument(result.doc)
-      lastSyncedValue = compact
-      value = compact
-      onchange?.(value)
+      publish(result.doc)
     }
   }
 </script>

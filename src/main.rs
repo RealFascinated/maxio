@@ -1,37 +1,8 @@
-#![allow(
-    clippy::collapsible_if,
-    clippy::redundant_closure,
-    clippy::redundant_pattern_matching,
-    clippy::needless_borrows_for_generic_args,
-    clippy::io_other_error,
-    clippy::if_same_then_else,
-    clippy::manual_pattern_char_comparison,
-    clippy::derivable_impls,
-    clippy::items_after_test_module,
-    clippy::overly_complex_bool_expr,
-    clippy::too_many_arguments,
-    clippy::new_without_default,
-    clippy::needless_bool,
-    clippy::collapsible_else_if
-)]
-
-mod api;
-mod app;
-mod auth;
-mod cache;
 mod cli;
-mod config;
-mod db;
-mod embedded;
-mod error;
-mod iam;
-mod jobs;
-mod metrics;
-mod perf;
-mod server;
-mod stats;
-mod storage;
-mod xml;
+#[cfg(unix)]
+mod fd_limit;
+
+use maxio::{app, config, db, iam, server, storage};
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -57,12 +28,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    if config.access_key == "maxioadmin"
-        && config.secret_key == "maxioadmin"
-        && !config.allow_insecure_dev
-    {
-        anyhow::bail!(
+    #[cfg(unix)]
+    fd_limit::raise_open_file_limit();
+
+    if config.access_key == "maxioadmin" && config.secret_key == "maxioadmin" {
+        anyhow::ensure!(
+            config.allow_insecure_dev,
             "refusing to start with default credentials in production; set MAXIO_ACCESS_KEY/MAXIO_SECRET_KEY or use --allow-insecure-dev for local development"
+        );
+        tracing::warn!(
+            "WARNING: Using default credentials because insecure development mode is enabled."
         );
     }
 

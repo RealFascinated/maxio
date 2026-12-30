@@ -12,12 +12,14 @@ use crate::iam::types::{
 use chrono::Utc;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::{db_err, format_ts, get_conn, parse_ts};
 use crate::storage::StorageError;
 
 type ManagedPolicyStatementRow = (
+    String,
     Option<String>,
     String,
     Vec<String>,
@@ -41,28 +43,32 @@ impl IamRepo {
     ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
         let mut conn = get_conn(&self.pool).await?;
 
-        let row: Option<(String, String, String, String, chrono::DateTime<Utc>)> =
-            iam_access_keys::table
-                .inner_join(iam_users::table)
-                .filter(iam_access_keys::access_key_id.eq(access_key_id))
-                .filter(iam_access_keys::status.eq("Active"))
-                .select((
-                    iam_users::username,
-                    iam_users::user_id,
-                    iam_access_keys::access_key_id,
-                    iam_access_keys::secret_access_key,
-                    iam_access_keys::created_at,
-                ))
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(db_err)?;
+        let row: Option<(String, String, String, chrono::DateTime<Utc>)> = iam_access_keys::table
+            .inner_join(iam_users::table)
+            .filter(iam_access_keys::access_key_id.eq(access_key_id))
+            .filter(iam_access_keys::status.eq("Active"))
+            .select((
+                iam_users::username,
+                iam_access_keys::access_key_id,
+                iam_access_keys::secret_access_key,
+                iam_access_keys::created_at,
+            ))
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(db_err)?;
 
-        let Some((username, user_id, key_id, secret, created_at)) = row else {
+        let Some((username, key_id, secret, created_at)) = row else {
             return Ok(None);
         };
 
-        let user = self.load_user(&mut conn, &username, user_id).await?;
+        let Some(user) = load_users(&mut conn, Some(&username))
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
         let key = AccessKey {
             access_key_id: key_id,
             secret_access_key: secret,
@@ -92,51 +98,54 @@ impl IamRepo {
 
     pub async fn get_user(&self, username: &str) -> Result<Option<IamUser>, StorageError> {
         let mut conn = get_conn(&self.pool).await?;
-        let row: Option<(String, chrono::DateTime<Utc>)> = iam_users::table
-            .filter(iam_users::username.eq(username))
-            .select((iam_users::user_id, iam_users::created_at))
-            .first(&mut conn)
-            .await
-            .optional()
-            .map_err(db_err)?;
-
-        let Some((user_id, _)) = row else {
-            return Ok(None);
-        };
-        Ok(Some(self.load_user(&mut conn, username, user_id).await?))
+        Ok(load_users(&mut conn, Some(username))
+            .await?
+            .into_iter()
+            .next())
     }
 
     pub async fn list_users(&self) -> Result<Vec<IamUser>, StorageError> {
         let mut conn = get_conn(&self.pool).await?;
-        let rows: Vec<(String, String)> = iam_users::table
-            .select((iam_users::username, iam_users::user_id))
-            .order(iam_users::username.asc())
-            .load(&mut conn)
-            .await
-            .map_err(db_err)?;
-
-        let mut users = Vec::with_capacity(rows.len());
-        for (username, user_id) in rows {
-            users.push(self.load_user(&mut conn, &username, user_id).await?);
-        }
-        Ok(users)
+        load_users(&mut conn, None).await
     }
 
+    /// Returns the user's inline documents followed by the attached managed documents, in
+    /// `attached_policies` order. Managed policies are read in two queries however many are
+    /// attached; any failure fails the whole load, so a `Deny` is never silently missing.
     pub async fn effective_policies(
         &self,
         user: &IamUser,
     ) -> Result<Vec<PolicyDocument>, StorageError> {
-        let mut docs = Vec::new();
-        for inline in &user.inline_policies {
-            if let Ok(doc) = parse_policy_document(&inline.document) {
-                docs.push(doc);
-            }
+        let mut docs: Vec<PolicyDocument> = user
+            .inline_policies
+            .iter()
+            .filter_map(|inline| parse_policy_document(&inline.document).ok())
+            .collect();
+        if user.attached_policies.is_empty() {
+            return Ok(docs);
         }
-        for arn in &user.attached_policies {
-            if let Some(policy) = self.get_managed_policy_by_arn(arn).await? {
-                if let Ok(doc) = parse_policy_document(&policy.document) {
-                    docs.push(doc);
-                }
+
+        let mut conn = get_conn(&self.pool).await?;
+        let names_by_arn: HashMap<String, String> = iam_managed_policies::table
+            .filter(iam_managed_policies::arn.eq_any(&user.attached_policies))
+            .select((iam_managed_policies::arn, iam_managed_policies::policy_name))
+            .load::<(String, String)>(&mut conn)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+        let names: Vec<String> = names_by_arn.values().cloned().collect();
+        let mut statements_by_policy =
+            load_managed_policy_statements(&mut conn, Some(&names)).await?;
+
+        for name in user
+            .attached_policies
+            .iter()
+            .filter_map(|arn| names_by_arn.get(arn))
+        {
+            let document = policy_document(statements_by_policy.remove(name).unwrap_or_default());
+            if let Ok(doc) = parse_policy_document(&document) {
+                docs.push(doc);
             }
         }
         Ok(docs)
@@ -190,18 +199,22 @@ impl IamRepo {
                 .await
                 .map_err(db_err)?;
 
-        let mut policies = Vec::with_capacity(rows.len());
-        for (policy_id, policy_name, arn, created_at) in rows {
-            let document = load_managed_policy_document(&mut conn, &policy_name).await?;
-            policies.push(ManagedPolicy {
-                policy_id,
-                policy_name,
-                arn,
-                created_at: format_ts(created_at),
-                document,
-            });
-        }
-        Ok(policies)
+        let mut statements_by_policy = load_managed_policy_statements(&mut conn, None).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(policy_id, policy_name, arn, created_at)| {
+                let statements = statements_by_policy
+                    .remove(&policy_name)
+                    .unwrap_or_default();
+                ManagedPolicy {
+                    policy_id,
+                    policy_name,
+                    arn,
+                    created_at: format_ts(created_at),
+                    document: policy_document(statements),
+                }
+            })
+            .collect())
     }
 
     pub async fn create_user(&self, username: &str) -> Result<IamUser, String> {
@@ -557,128 +570,150 @@ impl IamRepo {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "user not found".into())
     }
+}
 
-    async fn get_managed_policy_by_arn(
-        &self,
-        arn: &str,
-    ) -> Result<Option<ManagedPolicy>, StorageError> {
-        let mut conn = get_conn(&self.pool).await?;
-        let row: Option<(String, String, String, chrono::DateTime<Utc>)> =
-            iam_managed_policies::table
-                .filter(iam_managed_policies::arn.eq(arn))
-                .select((
-                    iam_managed_policies::policy_id,
-                    iam_managed_policies::policy_name,
-                    iam_managed_policies::arn,
-                    iam_managed_policies::created_at,
-                ))
-                .first(&mut conn)
-                .await
-                .optional()
-                .map_err(db_err)?;
+/// Loads IAM users with their access keys, inline policies and attached policy ARNs.
+///
+/// Uses a fixed number of queries regardless of user count: each child table is read once
+/// and its rows are bucketed by username in memory. Pass `None` to load every user (ordered
+/// by username) or `Some(username)` to load one user.
+async fn load_users(
+    conn: &mut diesel_async::AsyncPgConnection,
+    only_username: Option<&str>,
+) -> Result<Vec<IamUser>, StorageError> {
+    let mut users_query = iam_users::table
+        .select((
+            iam_users::username,
+            iam_users::user_id,
+            iam_users::created_at,
+        ))
+        .order(iam_users::username.asc())
+        .into_boxed();
+    if let Some(username) = only_username {
+        users_query = users_query.filter(iam_users::username.eq(username));
+    }
+    let user_rows: Vec<(String, String, chrono::DateTime<Utc>)> =
+        users_query.load(conn).await.map_err(db_err)?;
 
-        let Some((policy_id, policy_name, arn, created_at)) = row else {
-            return Ok(None);
-        };
+    let mut keys_query = iam_access_keys::table
+        .select((
+            iam_access_keys::user_username,
+            iam_access_keys::access_key_id,
+            iam_access_keys::secret_access_key,
+            iam_access_keys::status,
+            iam_access_keys::created_at,
+        ))
+        .into_boxed();
+    if let Some(username) = only_username {
+        keys_query = keys_query.filter(iam_access_keys::user_username.eq(username));
+    }
+    let key_rows: Vec<(String, String, String, String, chrono::DateTime<Utc>)> =
+        keys_query.load(conn).await.map_err(db_err)?;
 
-        let document = load_managed_policy_document(&mut conn, &policy_name).await?;
-        Ok(Some(ManagedPolicy {
-            policy_id,
-            policy_name,
-            arn,
-            created_at: format_ts(created_at),
-            document,
-        }))
+    let mut access_keys_by_user: HashMap<String, Vec<AccessKey>> = HashMap::new();
+    for (username, access_key_id, secret_access_key, status, created) in key_rows {
+        access_keys_by_user
+            .entry(username)
+            .or_default()
+            .push(AccessKey {
+                access_key_id,
+                secret_access_key,
+                status: match status.as_str() {
+                    "Active" => KeyStatus::Active,
+                    _ => KeyStatus::Inactive,
+                },
+                created_at: format_ts(created),
+            });
     }
 
-    async fn load_user(
-        &self,
-        conn: &mut diesel_async::AsyncPgConnection,
-        username: &str,
-        user_id: String,
-    ) -> Result<IamUser, StorageError> {
-        let created_at: chrono::DateTime<Utc> = iam_users::table
-            .filter(iam_users::username.eq(username))
-            .select(iam_users::created_at)
-            .first(conn)
-            .await
-            .map_err(db_err)?;
+    let mut inline_query = iam_user_inline_policies::table
+        .select((
+            iam_user_inline_policies::user_username,
+            iam_user_inline_policies::policy_name,
+            iam_user_inline_policies::document,
+        ))
+        .into_boxed();
+    if let Some(username) = only_username {
+        inline_query = inline_query.filter(iam_user_inline_policies::user_username.eq(username));
+    }
+    let inline_rows: Vec<(String, String, serde_json::Value)> =
+        inline_query.load(conn).await.map_err(db_err)?;
 
-        let key_rows: Vec<(String, String, String, chrono::DateTime<Utc>)> = iam_access_keys::table
-            .filter(iam_access_keys::user_username.eq(username))
-            .select((
-                iam_access_keys::access_key_id,
-                iam_access_keys::secret_access_key,
-                iam_access_keys::status,
-                iam_access_keys::created_at,
-            ))
+    let mut inline_policies_by_user: HashMap<String, Vec<InlinePolicy>> = HashMap::new();
+    for (username, policy_name, document) in inline_rows {
+        if let Ok(document) = serde_json::from_value::<PolicyDocumentRaw>(document) {
+            inline_policies_by_user
+                .entry(username)
+                .or_default()
+                .push(InlinePolicy {
+                    policy_name,
+                    document,
+                });
+        }
+    }
+
+    let mut attachment_query = iam_user_policy_attachments::table
+        .select((
+            iam_user_policy_attachments::user_username,
+            iam_user_policy_attachments::policy_name,
+        ))
+        .into_boxed();
+    if let Some(username) = only_username {
+        attachment_query =
+            attachment_query.filter(iam_user_policy_attachments::user_username.eq(username));
+    }
+    let attachment_rows: Vec<(String, String)> =
+        attachment_query.load(conn).await.map_err(db_err)?;
+
+    let mut usernames_by_policy: HashMap<String, Vec<String>> = HashMap::new();
+    for (username, policy_name) in attachment_rows {
+        usernames_by_policy
+            .entry(policy_name)
+            .or_default()
+            .push(username);
+    }
+
+    let mut arns_by_user: HashMap<String, Vec<String>> = HashMap::new();
+    if !usernames_by_policy.is_empty() {
+        let attached_names: Vec<String> = usernames_by_policy.keys().cloned().collect();
+        let managed_rows: Vec<(String, String)> = iam_managed_policies::table
+            .filter(iam_managed_policies::policy_name.eq_any(attached_names))
+            .select((iam_managed_policies::policy_name, iam_managed_policies::arn))
             .load(conn)
             .await
             .map_err(db_err)?;
 
-        let access_keys = key_rows
-            .into_iter()
-            .map(
-                |(access_key_id, secret_access_key, status, created)| AccessKey {
-                    access_key_id,
-                    secret_access_key,
-                    status: match status.as_str() {
-                        "Active" => KeyStatus::Active,
-                        _ => KeyStatus::Inactive,
-                    },
-                    created_at: format_ts(created),
-                },
-            )
-            .collect();
+        for (policy_name, arn) in managed_rows {
+            if let Some(usernames) = usernames_by_policy.get(&policy_name) {
+                for username in usernames {
+                    arns_by_user
+                        .entry(username.clone())
+                        .or_default()
+                        .push(arn.clone());
+                }
+            }
+        }
+    }
 
-        let inline_rows: Vec<(String, serde_json::Value)> = iam_user_inline_policies::table
-            .filter(iam_user_inline_policies::user_username.eq(username))
-            .select((
-                iam_user_inline_policies::policy_name,
-                iam_user_inline_policies::document,
-            ))
-            .load(conn)
-            .await
-            .map_err(db_err)?;
-
-        let inline_policies = inline_rows
-            .into_iter()
-            .filter_map(|(policy_name, document)| {
-                serde_json::from_value::<PolicyDocumentRaw>(document)
-                    .ok()
-                    .map(|doc| InlinePolicy {
-                        policy_name,
-                        document: doc,
-                    })
-            })
-            .collect();
-
-        let attached_names: Vec<String> = iam_user_policy_attachments::table
-            .filter(iam_user_policy_attachments::user_username.eq(username))
-            .select(iam_user_policy_attachments::policy_name)
-            .load(conn)
-            .await
-            .map_err(db_err)?;
-
-        let attached_policies: Vec<String> = if attached_names.is_empty() {
-            vec![]
-        } else {
-            iam_managed_policies::table
-                .filter(iam_managed_policies::policy_name.eq_any(attached_names))
-                .select(iam_managed_policies::arn)
-                .load(conn)
-                .await
-                .map_err(db_err)?
-        };
-
-        Ok(IamUser {
+    Ok(user_rows
+        .into_iter()
+        .map(|(username, user_id, created_at)| IamUser {
+            access_keys: access_keys_by_user.remove(&username).unwrap_or_default(),
+            inline_policies: inline_policies_by_user
+                .remove(&username)
+                .unwrap_or_default(),
+            attached_policies: arns_by_user.remove(&username).unwrap_or_default(),
             user_id,
-            username: username.to_string(),
+            username,
             created_at: format_ts(created_at),
-            access_keys,
-            inline_policies,
-            attached_policies,
         })
+        .collect())
+}
+
+fn policy_document(statement: Vec<StatementRaw>) -> PolicyDocumentRaw {
+    PolicyDocumentRaw {
+        version: "2012-10-17".to_string(),
+        statement,
     }
 }
 
@@ -686,9 +721,22 @@ async fn load_managed_policy_document(
     conn: &mut diesel_async::AsyncPgConnection,
     policy_name: &str,
 ) -> Result<PolicyDocumentRaw, StorageError> {
-    let rows: Vec<ManagedPolicyStatementRow> = iam_managed_policy_statements::table
-        .filter(iam_managed_policy_statements::policy_name.eq(policy_name))
+    let mut statements_by_policy =
+        load_managed_policy_statements(conn, Some(&[policy_name.to_string()])).await?;
+    Ok(policy_document(
+        statements_by_policy.remove(policy_name).unwrap_or_default(),
+    ))
+}
+
+/// Loads managed policy statements (all policies, or the named ones) in a single query, bucketed
+/// by policy name.
+async fn load_managed_policy_statements(
+    conn: &mut diesel_async::AsyncPgConnection,
+    only_policy_names: Option<&[String]>,
+) -> Result<HashMap<String, Vec<StatementRaw>>, StorageError> {
+    let mut statements_query = iam_managed_policy_statements::table
         .select((
+            iam_managed_policy_statements::policy_name,
             iam_managed_policy_statements::sid,
             iam_managed_policy_statements::effect,
             iam_managed_policy_statements::actions,
@@ -696,28 +744,28 @@ async fn load_managed_policy_document(
             iam_managed_policy_statements::principal,
             iam_managed_policy_statements::condition,
         ))
-        .load(conn)
-        .await
-        .map_err(db_err)?;
+        .into_boxed();
+    if let Some(policy_names) = only_policy_names {
+        statements_query = statements_query
+            .filter(iam_managed_policy_statements::policy_name.eq_any(policy_names));
+    }
+    let rows: Vec<ManagedPolicyStatementRow> = statements_query.load(conn).await.map_err(db_err)?;
 
-    let statement = rows
-        .into_iter()
-        .map(
-            |(sid, effect, actions, resources, principal, condition)| StatementRaw {
+    let mut statements_by_policy: HashMap<String, Vec<StatementRaw>> = HashMap::new();
+    for (policy_name, sid, effect, actions, resources, principal, condition) in rows {
+        statements_by_policy
+            .entry(policy_name)
+            .or_default()
+            .push(StatementRaw {
                 sid,
                 effect,
                 action: actions,
                 resource: resources,
                 principal: principal.and_then(|v| serde_json::from_value(v).ok()),
                 condition,
-            },
-        )
-        .collect();
-
-    Ok(PolicyDocumentRaw {
-        version: "2012-10-17".to_string(),
-        statement,
-    })
+            });
+    }
+    Ok(statements_by_policy)
 }
 
 async fn store_managed_policy_statements(
