@@ -6,13 +6,12 @@
   type Props = {
     open?: boolean
     title: string
-    description?: string
     onClose?: () => void
     children?: import('svelte').Snippet
     footer?: import('svelte').Snippet
   }
 
-  let { open = $bindable(false), title, description, onClose, children, footer }: Props = $props()
+  let { open = $bindable(false), title, onClose, children, footer }: Props = $props()
 
   function handleOpenChange(next: boolean) {
     if (next) return
@@ -32,11 +31,6 @@
       <div class="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-2.5">
         <div class="flex min-w-0 items-baseline gap-2">
           <DialogPrimitive.Title class="truncate text-sm font-semibold">{title}</DialogPrimitive.Title>
-          {#if description}
-            <DialogPrimitive.Description class="truncate text-xs text-muted-foreground">
-              {description}
-            </DialogPrimitive.Description>
-          {/if}
         </div>
         <DialogPrimitive.Close>
           {#snippet child({ props })}

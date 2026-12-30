@@ -70,7 +70,7 @@
       <Table.Header>
         <Table.Row class="hover:bg-transparent">
           {#each columns as column (column.key)}
-            {@const active = sortKey === column.key}
+            {const active = $derived(sortKey === column.key)}
             <Table.Head
               class={column.numeric ? 'text-right' : undefined}
               aria-sort={active ? (sortDesc ? 'descending' : 'ascending') : 'none'}
@@ -91,7 +91,7 @@
       </Table.Header>
       <Table.Body>
         {#each rows as op (op.operation)}
-          {@const slow = (op.p99Seconds ?? 0) > slowSeconds}
+          {const slow = $derived((op.p99Seconds ?? 0) > slowSeconds)}
           <Table.Row>
             <Table.Cell class="font-medium">{formatOperationName(op.operation)}</Table.Cell>
             <Table.Cell>

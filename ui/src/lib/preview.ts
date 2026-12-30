@@ -29,7 +29,6 @@ function isJsonFilename(filename: string): boolean {
 
 export function previewKind(contentType: string, filename = ''): PreviewKind {
   const ct = normalize(contentType)
-  if (!ct && filename && isJsonFilename(filename)) return 'text'
 
   // SVG renders safely via <img> (no script execution in that context).
   if (ct.startsWith('image/')) return 'image'
@@ -62,15 +61,7 @@ export function jsonDocumentText(document: unknown): string {
 }
 
 /** Pretty-print JSON when the value parses; otherwise return null. */
-export function tryPrettyJson(text: unknown): string | null {
-  if (text !== null && typeof text === 'object') {
-    try {
-      return JSON.stringify(text, null, 2)
-    } catch {
-      return null
-    }
-  }
-  if (typeof text !== 'string') return null
+export function tryPrettyJson(text: string): string | null {
   const trimmed = text.trim()
   if (!trimmed) return null
   try {
