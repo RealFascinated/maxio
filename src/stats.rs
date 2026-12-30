@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -21,15 +22,24 @@ pub struct BucketStat {
     pub stored_bytes: i64,
 }
 
+/// One refresh worth of stats, kept in query order with an index for name lookups.
+#[derive(Default)]
+struct BucketStatsSnapshot {
+    /// Stats in the order the SQL query returned them, so `get_all` keeps its output order.
+    ordered: Vec<BucketStat>,
+    /// Position of each bucket in `ordered`; avoids a linear scan per `get`.
+    position_by_name: HashMap<String, usize>,
+}
+
 pub struct BucketStatsCache {
-    snapshot: RwLock<Vec<BucketStat>>,
+    snapshot: RwLock<BucketStatsSnapshot>,
 }
 
 impl BucketStatsCache {
     /// Create the cache and spawn the hourly background refresh task.
     pub fn new(db_pool: Arc<DbPool>) -> Arc<Self> {
         let cache = Arc::new(Self {
-            snapshot: RwLock::new(Vec::new()),
+            snapshot: RwLock::new(BucketStatsSnapshot::default()),
         });
         let cache2 = Arc::clone(&cache);
         tokio::spawn(async move {
@@ -46,7 +56,15 @@ impl BucketStatsCache {
                             stats.len(),
                             elapsed.as_secs_f64() * 1000.0,
                         );
-                        *cache2.snapshot.write().unwrap() = stats;
+                        let position_by_name = stats
+                            .iter()
+                            .enumerate()
+                            .map(|(position, stat)| (stat.name.clone(), position))
+                            .collect();
+                        *cache2.snapshot.write().unwrap() = BucketStatsSnapshot {
+                            ordered: stats,
+                            position_by_name,
+                        };
                     }
                     Err(e) => {
                         tracing::warn!("bucket stats refresh failed: {}", e);
@@ -57,19 +75,18 @@ impl BucketStatsCache {
         cache
     }
 
-    /// Return a snapshot of all bucket stats (cheap clone behind a read lock).
+    /// Return a snapshot of all bucket stats in query order (cheap clone behind a read lock).
     pub fn get_all(&self) -> Vec<BucketStat> {
-        self.snapshot.read().unwrap().clone()
+        self.snapshot.read().unwrap().ordered.clone()
     }
 
-    /// Look up stats for a single bucket by name.
+    /// Look up stats for a single bucket by name in constant time.
     pub fn get(&self, bucket: &str) -> Option<BucketStat> {
-        self.snapshot
-            .read()
-            .unwrap()
-            .iter()
-            .find(|s| s.name == bucket)
-            .cloned()
+        let snapshot = self.snapshot.read().unwrap();
+        snapshot
+            .position_by_name
+            .get(bucket)
+            .map(|&position| snapshot.ordered[position].clone())
     }
 }
 
