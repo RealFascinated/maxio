@@ -545,3 +545,39 @@ async fn test_put_object_wrong_content_md5_on_compressed_bucket_keeps_existing()
     )
     .await;
 }
+
+#[tokio::test]
+async fn test_range_of_compressed_old_version_reads_that_version() {
+    let base_url = start_server().await;
+    let bucket = "lz4-old-range";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    enable_compression(&base_url, bucket).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+
+    let old = compressible(400_000);
+    let current: Vec<u8> = old.iter().map(|byte| byte ^ 0x5a).collect();
+    let put_old = s3_request("PUT", &format!("{base_url}/{bucket}/k"), old.clone()).await;
+    let old_version = put_old.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    s3_request("PUT", &format!("{base_url}/{bucket}/k"), current).await;
+
+    let range = s3_request_with_headers(
+        "GET",
+        &format!("{base_url}/{bucket}/k?versionId={old_version}"),
+        vec![],
+        vec![("range", "bytes=123456-234567")],
+    )
+    .await;
+    assert_eq!(range.status(), 206);
+    assert_eq!(
+        range.bytes().await.unwrap().as_ref(),
+        &old[123_456..=234_567]
+    );
+}

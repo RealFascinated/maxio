@@ -1088,6 +1088,20 @@ impl BlobStorage {
         version_id: &str,
         meta: &ObjectMeta,
     ) -> Result<ByteStream, StorageError> {
+        self.open_version_range(bucket, key, version_id, meta, 0, meta.size)
+            .await
+    }
+
+    /// Byte-range counterpart of `open_version`; reads the version's own data file, compressed or not.
+    pub async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError> {
         let ver_data_path = self.version_data_path(bucket, key, version_id);
         let len = fs::metadata(&ver_data_path)
             .await
@@ -1100,10 +1114,16 @@ impl BlobStorage {
             })?
             .len();
         if meta.is_compressed_len(len) {
-            return compression::open_range(&ver_data_path, len, meta.size, 0, meta.size).await;
+            return compression::open_range(&ver_data_path, len, meta.size, offset, length).await;
         }
-        let file = fs::File::open(&ver_data_path).await?;
-        Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, file)))
+        let mut file = fs::File::open(&ver_data_path).await?;
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(StorageError::Io)?;
+        Ok(Box::pin(BufReader::with_capacity(
+            IO_BUFFER_SIZE,
+            file.take(length),
+        )))
     }
 
     pub async fn restore_current_from_version(
