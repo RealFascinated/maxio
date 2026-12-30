@@ -17,10 +17,10 @@ use super::{
     parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db, resolve_bucket_id,
 };
 
-fn object_has_side_tables(meta: &ObjectMeta) -> bool {
-    meta.tags.as_ref().is_some_and(|t| !t.is_empty())
-        || meta.acl.is_some()
-        || (meta.checksum_algorithm.is_some() && meta.checksum_value.is_some())
+/// Tags and ACL grants need one row per entry, so those PUTs skip the batcher. A checksum is a
+/// single row the batcher can insert itself.
+fn has_tags_or_acl(meta: &ObjectMeta) -> bool {
+    meta.tags.as_ref().is_some_and(|t| !t.is_empty()) || meta.acl.is_some()
 }
 
 pub async fn upsert_object(
@@ -38,7 +38,7 @@ pub async fn upsert_object(
         resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
     };
     let last_modified = parse_ts(&meta.last_modified)?;
-    if object_has_side_tables(meta) {
+    if has_tags_or_acl(meta) {
         let mut conn = get_conn(ctx.pool()).await?;
         do_upsert_object(&mut conn, bucket_id, meta, last_modified).await?;
     } else {
