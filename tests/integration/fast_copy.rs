@@ -787,6 +787,7 @@ async fn put(storage: &Arc<dyn Storage>, bucket: &str, key: &str, bytes: &[u8]) 
             None,
             None,
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();
