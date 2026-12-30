@@ -18,9 +18,6 @@ impl EtagMd5 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
         // SAFETY: ctx is initialized; data pointer is valid for data.len() bytes.
         unsafe {
             MD5_Update(&mut self.ctx, data.as_ptr().cast(), data.len());
