@@ -37,6 +37,8 @@
   /** localStorage key for recently used item ids. Existing users' data depends on this exact string. */
   const RECENT_KEY = 'command-palette:recent'
   const RECENT_LIMIT = 5
+  /** Rows rendered at once; typing searches every item, so large lists stay findable. */
+  const RESULT_LIMIT = 50
 
   let query = $state('')
   let activeIndex = $state(0)
@@ -59,7 +61,7 @@
         if (byLabel) scored.push({ item, indices: byLabel.indices, score: byLabel.score })
         else if (byKeywords) scored.push({ item, indices: [], score: byKeywords.score - 15 })
       }
-      return scored.sort((a, b) => b.score - a.score).slice(0, 50)
+      return scored.sort((a, b) => b.score - a.score).slice(0, RESULT_LIMIT)
     }
     const recent = recentIds
       .map((id) => items.find((item) => item.id === id))
@@ -68,7 +70,7 @@
     const ordered = [
       ...recent.map((item) => ({ item, heading: 'Recent' })),
       ...items.filter((item) => !recentSet.has(item.id)).map((item) => ({ item, heading: item.group })),
-    ]
+    ].slice(0, RESULT_LIMIT)
     return ordered.map((entry, index) => ({
       item: entry.item,
       indices: [],
