@@ -43,6 +43,8 @@ mod cors;
 mod default_buckets;
 #[path = "integration/delete_objects.rs"]
 mod delete_objects;
+#[path = "integration/fast_copy.rs"]
+mod fast_copy;
 #[path = "integration/folder_marker.rs"]
 mod folder_marker;
 #[path = "integration/iam.rs"]

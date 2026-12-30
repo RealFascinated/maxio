@@ -276,7 +276,7 @@ impl ObjectStorage {
         Ok((prep.owner_id, prep.owner_display_name))
     }
 
-    fn now_ts() -> String {
+    pub(super) fn now_ts() -> String {
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
@@ -285,7 +285,7 @@ impl ObjectStorage {
     /// Publishes a written payload and records its row, keeping the previous file until the row is
     /// written. Runs in its own task so a dropped request cannot stop the swap between the rename
     /// and the row write, nor leave the previous file unrestored.
-    async fn finalize_written_object(
+    pub(super) async fn finalize_written_object(
         &self,
         bucket: &str,
         key: &str,
@@ -1499,6 +1499,34 @@ impl Storage for ObjectStorage {
         bucket: &str,
     ) -> Result<crate::db::repos::BucketAuthSnapshot, StorageError> {
         self.meta.fetch_bucket_auth_context(bucket).await
+    }
+
+    async fn copy_stored_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        destination_bucket: &str,
+        destination_key: &str,
+        content_type: Option<&str>,
+        requested_checksum: Option<ChecksumAlgorithm>,
+    ) -> Result<Option<PutResult>, StorageError> {
+        let t = std::time::Instant::now();
+        let result = self
+            .copy_stored_object_inner(
+                source_bucket,
+                source_key,
+                source_version_id,
+                destination_bucket,
+                destination_key,
+                content_type,
+                requested_checksum,
+            )
+            .await;
+        if let Ok(Some(put)) = &result {
+            self.record("put_object", t.elapsed(), put.size);
+        }
+        result
     }
 
     async fn put_object(

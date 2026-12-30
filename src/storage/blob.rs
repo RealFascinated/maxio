@@ -1126,6 +1126,32 @@ impl BlobStorage {
         )))
     }
 
+    /// Opens the stored file a copy of `meta` reads, with its metadata. A versioned source reads
+    /// its version's file. Otherwise, under write-back, the cache file is used when its length
+    /// fits `meta` (it may hold the only copy of a dirty object); else the flat file. `None` when
+    /// no candidate exists.
+    pub async fn open_stored_for_copy(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        meta: &ObjectMeta,
+    ) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
+        if let Some(version_id) = version_id {
+            return open_file_if_present(&self.version_data_path(bucket, key, version_id)).await;
+        }
+        if let Some(cache) = self.cache.as_ref().filter(|cache| cache.writeback()) {
+            if let Some((file, file_metadata)) =
+                open_file_if_present(&cache.object_path(bucket, key)).await?
+            {
+                if meta.accepts_stored_len(file_metadata.len()) {
+                    return Ok(Some((file, file_metadata)));
+                }
+            }
+        }
+        open_file_if_present(&self.object_path(bucket, key)).await
+    }
+
     pub async fn restore_current_from_version(
         &self,
         bucket: &str,
@@ -1301,6 +1327,19 @@ pub async fn verify_folder_marker_body(
     Ok(())
 }
 
+/// Opens `path` and reads its metadata, or returns `None` when it does not exist.
+async fn open_file_if_present(
+    path: &Path,
+) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
+    let file = match fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StorageError::Io(error)),
+    };
+    let metadata = file.metadata().await.map_err(StorageError::Io)?;
+    Ok(Some((file, metadata)))
+}
+
 /// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the
 /// bucket's `.uploads` rather than beside their final key so the sweep finds leftovers at any
 /// key depth. Pure path arithmetic: nothing is created until the caller writes the temp.
@@ -1408,7 +1447,8 @@ impl TempPathGuard {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    /// Keeps the file once it has been handed to a publish that will remove it on failure.
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
