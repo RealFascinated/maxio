@@ -345,7 +345,13 @@ async fn multipart_complete_row_failure_keeps_old_bytes() {
         put(&fixture.storage, KEY, b"aaaa").await.unwrap();
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let part = storage
@@ -379,7 +385,13 @@ async fn multipart_complete_lost_reply_serves_new_bytes() {
         put(&fixture.storage, KEY, b"aaaa").await.unwrap();
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let part = storage
@@ -411,7 +423,13 @@ async fn multipart_complete_lost_reply_serves_new_bytes() {
 /// Starts a multipart upload with part 1 holding `first`, returning the upload id and part etag.
 async fn upload_first_part(storage: &Arc<dyn Storage>, first: &[u8]) -> (String, String) {
     let upload = storage
-        .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+        .create_multipart_upload(
+            BUCKET,
+            KEY,
+            "text/plain",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     let part = storage
@@ -646,7 +664,13 @@ async fn lost_reply_on_part_breaks_complete() {
     let fixture = fixture(false).await;
     let upload = fixture
         .storage
-        .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+        .create_multipart_upload(
+            BUCKET,
+            KEY,
+            "text/plain",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     let part = |bytes: &'static [u8]| {
@@ -744,6 +768,7 @@ async fn part_uploaded_after_a_restart_keeps_earlier_parts_listed() {
         content_type: "text/plain".to_string(),
         initiated: "2026-06-07T00:00:00.000Z".to_string(),
         checksum_algorithm: None,
+        side_rows: Default::default(),
     };
     let part = |part_number: u32| maxio::storage::PartMeta {
         part_number,
@@ -818,7 +843,13 @@ async fn multipart_single_part_row_failure_then_retry_completes() {
         let fixture = fixture(writeback).await;
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, PHOTO_KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                PHOTO_KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
@@ -849,7 +880,13 @@ async fn multipart_dropped_complete_still_finishes() {
         let fixture = fixture(writeback).await;
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
@@ -876,7 +913,13 @@ async fn multipart_repeated_complete_returns_same_result_without_new_version() {
             .await
             .unwrap();
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
@@ -907,7 +950,13 @@ async fn multipart_complete_with_other_parts_or_key_is_no_such_upload() {
         let fixture = fixture(writeback).await;
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
@@ -939,7 +988,13 @@ async fn multipart_abort_racing_complete_has_one_winner() {
         let fixture = fixture(writeback).await;
         let storage = &fixture.storage;
         let upload = storage
-            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .create_multipart_upload(
+                BUCKET,
+                KEY,
+                "text/plain",
+                None,
+                maxio::storage::ObjectSideRows::default(),
+            )
             .await
             .unwrap();
         let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;

@@ -21,6 +21,7 @@ pub use object_storage::ObjectStorage;
 pub use pg_metadata::PgMetadataStore;
 pub use traits::Storage;
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
 use tokio::io::AsyncRead;
@@ -106,7 +107,7 @@ impl BucketMeta {
 
 /// Tags and ACL a PUT stores with the object. They are written in the same transaction as the
 /// object row, so a concurrent writer of the key never sees the object without its own tags.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObjectSideRows {
     pub tags: Option<HashMap<String, String>>,
     pub acl: Option<crate::iam::Acl>,
@@ -181,6 +182,8 @@ pub struct MultipartUploadMeta {
     pub content_type: String,
     pub initiated: String,
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    /// Tags and ACL the create request asked for; applied to the object when the upload completes.
+    pub side_rows: ObjectSideRows,
 }
 
 #[derive(Debug, Clone)]

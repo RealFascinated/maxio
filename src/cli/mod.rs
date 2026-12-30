@@ -98,6 +98,15 @@ pub async fn execute(cli: Cli) -> anyhow::Result<Option<Config>> {
     }
 }
 
+/// Warns on stderr that a running server applies an access change only after its IAM cache
+/// expires. Stderr keeps stdout unchanged for scripts.
+pub(crate) fn print_iam_cache_notice() {
+    eprintln!(
+        "note: a running MaxIO server applies this within {} minutes",
+        crate::iam::IAM_CACHE_TTL.as_secs() / 60
+    );
+}
+
 pub(crate) async fn load_iam_store(
     database_url: &str,
 ) -> anyhow::Result<std::sync::Arc<dyn crate::iam::IamStore>> {

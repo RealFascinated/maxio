@@ -580,3 +580,151 @@ async fn test_upload_part_truncated_chunked_body_keeps_existing_part() {
     )
     .await;
 }
+
+/// Starts a multipart upload for `key` with `headers`, returning its UploadId and the create status.
+async fn create_multipart_upload_with_headers(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+    headers: Vec<(&str, &str)>,
+) -> (u16, String) {
+    let create = s3_request_with_headers(
+        "POST",
+        &format!("{}/{bucket}/{key}?uploads=", base_url),
+        vec![],
+        headers,
+    )
+    .await;
+    let status = create.status().as_u16();
+    let body = create.text().await.unwrap();
+    (
+        status,
+        extract_xml_tag(&body, "UploadId").unwrap_or_default(),
+    )
+}
+
+#[tokio::test]
+async fn test_multipart_complete_keeps_tags_from_create() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/mp-tags", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let (status, upload_id) = create_multipart_upload_with_headers(
+        &base_url,
+        "mp-tags",
+        "tagged.bin",
+        vec![("x-amz-tagging", "env=prod&team=platform")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let part_etag = upload_single_part(
+        &format!(
+            "{}/mp-tags/tagged.bin?partNumber=1&uploadId={upload_id}",
+            base_url
+        ),
+        b"tagged body",
+    )
+    .await;
+
+    assert_completed_upload_reads_back(
+        &base_url,
+        "mp-tags",
+        "tagged.bin",
+        &upload_id,
+        &part_etag,
+        b"tagged body",
+    )
+    .await;
+
+    let tagging = s3_request(
+        "GET",
+        &format!("{}/mp-tags/tagged.bin?tagging", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(tagging.status(), 200);
+    let body = tagging.text().await.unwrap();
+    assert!(body.contains("<Key>env</Key>"));
+    assert!(body.contains("<Value>prod</Value>"));
+    assert!(body.contains("<Key>team</Key>"));
+    assert!(body.contains("<Value>platform</Value>"));
+}
+
+#[tokio::test]
+async fn test_multipart_complete_keeps_canned_acl_from_create() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/mp-acl", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let (status, upload_id) = create_multipart_upload_with_headers(
+        &base_url,
+        "mp-acl",
+        "public.bin",
+        vec![("x-amz-acl", "public-read")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let part_etag = upload_single_part(
+        &format!(
+            "{}/mp-acl/public.bin?partNumber=1&uploadId={upload_id}",
+            base_url
+        ),
+        b"public body",
+    )
+    .await;
+
+    assert_completed_upload_reads_back(
+        &base_url,
+        "mp-acl",
+        "public.bin",
+        &upload_id,
+        &part_etag,
+        b"public body",
+    )
+    .await;
+
+    let acl = s3_request(
+        "GET",
+        &format!("{}/mp-acl/public.bin?acl", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(acl.status(), 200);
+    let body = acl.text().await.unwrap();
+    assert!(body.contains("AllUsers"));
+    assert!(body.contains("READ"));
+}
+
+#[tokio::test]
+async fn test_multipart_create_rejects_invalid_tagging_and_acl_headers() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/mp-bad", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let (bad_tagging_status, _) = create_multipart_upload_with_headers(
+        &base_url,
+        "mp-bad",
+        "bad-tags.bin",
+        vec![("x-amz-tagging", "not-a-pair")],
+    )
+    .await;
+    assert_eq!(bad_tagging_status, 400);
+
+    let (bad_acl_status, _) = create_multipart_upload_with_headers(
+        &base_url,
+        "mp-bad",
+        "bad-acl.bin",
+        vec![("x-amz-acl", "not-a-canned-acl")],
+    )
+    .await;
+    assert_eq!(bad_acl_status, 400);
+}

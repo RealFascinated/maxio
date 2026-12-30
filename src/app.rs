@@ -70,7 +70,7 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
     let pg_iam = Arc::new(PgIamStore::new(pool.clone()));
     let user_store: Arc<dyn IamStore> = Arc::new(CachingIamStore::new(
         pg_iam,
-        Duration::from_secs(5 * 60),
+        crate::iam::IAM_CACHE_TTL,
         Arc::clone(&signing_key_cache),
         Some(Arc::clone(&metrics)),
         cache_limits.iam_max_entries,

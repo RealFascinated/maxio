@@ -1,6 +1,6 @@
 use clap::Subcommand;
 
-use crate::cli::load_iam_store;
+use crate::cli::{load_iam_store, print_iam_cache_notice};
 use crate::iam::policy::parse_writable_policy;
 
 #[derive(Subcommand, Debug)]
@@ -67,6 +67,7 @@ pub async fn run(cmd: PolicyCmd) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ policy deleted");
+            print_iam_cache_notice();
         }
     }
     Ok(())
