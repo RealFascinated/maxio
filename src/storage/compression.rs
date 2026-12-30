@@ -113,11 +113,11 @@ impl BlockEncoder {
             self.pending = block;
             self.pending.clear();
         }
-        let mut blocks = data.chunks_exact(BLOCK_SIZE);
-        for block in &mut blocks {
+        let (blocks, remainder) = data.as_chunks::<BLOCK_SIZE>();
+        for block in blocks {
             self.emit(block, out);
         }
-        self.pending.extend_from_slice(blocks.remainder());
+        self.pending.extend_from_slice(remainder);
     }
 
     /// Flushes the trailing partial block and the table. Returns the total stored size.
@@ -241,8 +241,10 @@ fn corrupt(message: &str) -> std::io::Error {
 
 fn parse_table(tail: &[u8], count: usize) -> Vec<u32> {
     tail[..count * 4]
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
         .collect()
 }
 

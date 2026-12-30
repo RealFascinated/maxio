@@ -17,6 +17,17 @@ async fn enable_compression(base_url: &str, bucket: &str) {
     assert_eq!(set.status(), 200);
 }
 
+async fn disable_compression(base_url: &str, bucket: &str) {
+    let (status, body) = console_request(
+        base_url,
+        reqwest::Method::PUT,
+        &format!("/api/buckets/{bucket}/compression"),
+        Some(serde_json::json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
 fn stored_len(data_dir: &str, bucket: &str, key: &str) -> u64 {
     std::fs::metadata(format!("{data_dir}/buckets/{bucket}/{key}"))
         .unwrap()
@@ -59,6 +70,7 @@ async fn test_compression_only_applies_to_new_objects() {
     let base_url = start_server().await;
     let bucket = "lz4-new-only";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    disable_compression(&base_url, bucket).await;
     let data = compressible(100_000);
     s3_request("PUT", &format!("{base_url}/{bucket}/before"), data.clone()).await;
     enable_compression(&base_url, bucket).await;
@@ -77,6 +89,7 @@ async fn test_already_compressed_formats_are_stored_raw_and_skipped_by_the_job()
     let base_url = start_server().await;
     let bucket = "lz4-skip-formats";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    disable_compression(&base_url, bucket).await;
     let data = compressible(100_000);
     s3_request(
         "PUT",
@@ -127,6 +140,7 @@ async fn test_compressed_multipart_copy_and_versions() {
     let bucket = "lz4-multipart";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
     s3_request("PUT", &format!("{base_url}/plain-copy"), vec![]).await;
+    disable_compression(&base_url, "plain-copy").await;
     enable_compression(&base_url, bucket).await;
 
     let create = s3_request(
@@ -291,6 +305,7 @@ async fn test_compress_existing_objects_job() {
     let base_url = start_server().await;
     let bucket = "lz4-rewrite";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    disable_compression(&base_url, bucket).await;
 
     let compressible_data = compressible(1_500_000);
     let small = compressible(500);
@@ -370,6 +385,7 @@ async fn test_compress_existing_versions() {
     let base_url = start_server().await;
     let bucket = "lz4-rewrite-versions";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    disable_compression(&base_url, bucket).await;
     s3_request(
         "PUT",
         &format!("{base_url}/{bucket}?versioning"),
@@ -439,5 +455,47 @@ async fn test_rewrite_job_rejects_second_start_and_survives_overwrites() {
             1 => assert_eq!(get.status(), 404),
             _ => assert_eq!(get.bytes().await.unwrap().as_ref(), data.as_slice()),
         }
+    }
+}
+
+async fn compression_enabled(base_url: &str, bucket: &str) -> bool {
+    let (status, body) = console_request(
+        base_url,
+        reqwest::Method::GET,
+        &format!("/api/buckets/{bucket}/compression"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    body["enabled"].as_bool().unwrap()
+}
+
+#[tokio::test]
+async fn test_new_buckets_default_to_compression_enabled() {
+    let base_url = start_server().await;
+    let s3_bucket = "lz4-default-s3";
+    s3_request("PUT", &format!("{base_url}/{s3_bucket}"), vec![]).await;
+    let console_bucket = "lz4-default-console";
+    let (create_status, body) = console_request(
+        &base_url,
+        reqwest::Method::POST,
+        "/api/buckets",
+        Some(serde_json::json!({"name": console_bucket})),
+    )
+    .await;
+    assert!(create_status.is_success(), "{body}");
+
+    for bucket in [s3_bucket, console_bucket] {
+        assert!(compression_enabled(&base_url, bucket).await, "{bucket}");
+
+        let (status, body) = console_request(
+            &base_url,
+            reqwest::Method::PUT,
+            &format!("/api/buckets/{bucket}/compression"),
+            Some(serde_json::json!({"enabled": false})),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(!compression_enabled(&base_url, bucket).await, "{bucket}");
     }
 }

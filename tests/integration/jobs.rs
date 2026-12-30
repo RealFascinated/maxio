@@ -99,6 +99,14 @@ async fn test_job_scope_is_validated() {
 async fn test_compress_job_requires_compression_enabled() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{base_url}/plain-bucket"), vec![]).await;
+    let (disable_status, disable_body) = jobs_request(
+        &base_url,
+        reqwest::Method::PUT,
+        "/api/buckets/plain-bucket/compression",
+        Some(serde_json::json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(disable_status, 200, "{disable_body}");
 
     let (status, body) = jobs_request(
         &base_url,
