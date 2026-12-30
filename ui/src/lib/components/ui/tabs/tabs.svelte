@@ -63,7 +63,7 @@
 	onkeydown={handleKeydown}
 >
 	{#each items as item (item.value)}
-		{@const active = item.value === value}
+		{const active = $derived(item.value === value)}
 		<svelte:element
 			this={item.href ? "a" : "button"}
 			role="tab"

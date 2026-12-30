@@ -107,7 +107,7 @@
     />
     <Table.Body>
       {#each table.getRowModel().rows as row (row.id)}
-        {@const version = row.original}
+        {const version = $derived(row.original)}
         <Table.Row class={version.isDeleteMarker ? 'text-muted-foreground' : ''}>
           <Table.Cell class="px-1.5 font-mono">
             <span class="inline-flex items-center gap-1.5">

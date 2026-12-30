@@ -874,7 +874,7 @@
             </Table.Row>
           {/each}
           {#each files as file (file.key)}
-            {@const RowIcon = fileIconFor(file.contentType, file.key)}
+            {const RowIcon = $derived(fileIconFor(file.contentType, file.key))}
             <Table.Row
               class="cursor-pointer"
               data-state={selectedKeys.has(file.key) || detailFile?.key === file.key ? 'selected' : undefined}

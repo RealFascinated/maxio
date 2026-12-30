@@ -30,6 +30,10 @@ export default defineConfig({
     }),
     tailwindcss(),
   ],
+  build: {
+    // The console's Content-Security-Policy blocks `data:` fonts, so always emit fonts as files.
+    assetsInlineLimit: (filePath) => (/\.woff2?$/.test(filePath) ? false : undefined),
+  },
   server: {
     proxy: {
       // Everything outside the Vite/SvelteKit paths goes to the backend: the console API,

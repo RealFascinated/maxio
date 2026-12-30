@@ -109,8 +109,8 @@
       {:else}
         <div class="max-h-48 divide-y divide-border overflow-y-auto">
           {#each accessibleBuckets as name (name)}
-            {@const hasBucket = resources.includes(bucketArn(name))}
-            {@const hasObject = resources.includes(objectArn(name))}
+            {const hasBucket = $derived(resources.includes(bucketArn(name)))}
+            {const hasObject = $derived(resources.includes(objectArn(name)))}
             <div class="flex h-8 items-center justify-between gap-2">
               <span class="min-w-0 truncate text-sm">{name}</span>
               <div class="flex shrink-0 gap-1">

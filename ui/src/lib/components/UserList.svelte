@@ -395,8 +395,8 @@
             {/each}
           {:else}
             {#each table.getRowModel().rows as row (row.id)}
-              {@const user = row.original}
-              {@const names = policyNames(user)}
+              {const user = $derived(row.original)}
+              {const names = $derived(policyNames(user))}
               <Table.Row
                 class="cursor-pointer"
                 data-state={selectedUsername === user.username ? 'selected' : undefined}
@@ -471,7 +471,7 @@
   onClose={() => (selectedUsername = null)}
 >
   {#if selectedUser}
-    {@const user = selectedUser}
+    {const user = $derived(selectedUser)}
     <div class="flex flex-col gap-6">
       <dl class="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1">
         <dt class="text-muted-foreground">User ID</dt>
@@ -569,7 +569,7 @@
   {/if}
   {#snippet footer()}
     {#if selectedUser}
-      {@const user = selectedUser}
+      {const user = $derived(selectedUser)}
       <Button variant="destructive" class="mr-auto" onclick={() => (userToDelete = user.username)}>
         <Trash2 />Delete user
       </Button>
