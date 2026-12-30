@@ -286,7 +286,7 @@ impl BlobStorage {
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path.clone(), len);
+            cache.fill_in_background(bucket, key, data_path.clone());
         }
 
         Ok((data_path, len))

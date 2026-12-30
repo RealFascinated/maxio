@@ -2128,7 +2128,7 @@ async fn cache_clean_restart_does_not_reflush_flushed_or_filled_files() {
         .await
         .unwrap();
     tokio::fs::write(&filled_source, b"source!").await.unwrap();
-    layer.fill_in_background("bucket-a", "filled.txt", filled_source, 7);
+    layer.fill_in_background("bucket-a", "filled.txt", filled_source);
     wait_for_cache_file(&layer.object_path("bucket-a", "filled.txt"), b"source!").await;
     layer.flush_dirty().await.unwrap();
     layer.save_index().await.unwrap();
