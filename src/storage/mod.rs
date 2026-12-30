@@ -11,6 +11,7 @@ pub mod object_storage;
 pub mod orphans;
 pub mod pg_metadata;
 pub mod traits;
+mod upload_locks;
 
 pub use checksum::ChecksumAlgorithm;
 pub use lifecycle::{LifecycleAction, LifecycleRule};
@@ -36,6 +37,7 @@ pub fn validate_bucket_name(name: &str) -> Result<(), StorageError> {
     }
 }
 
+#[derive(Clone)]
 pub struct PutResult {
     pub size: u64,
     pub etag: String,

@@ -139,7 +139,7 @@ pub async fn complete_multipart_upload(
 
     let result = state
         .storage
-        .complete_multipart_upload(&bucket, upload_id, &parts)
+        .complete_multipart_upload(&bucket, &key, upload_id, &parts)
         .await
         .map_err(map_storage_err)?;
 

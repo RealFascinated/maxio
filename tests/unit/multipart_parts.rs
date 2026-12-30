@@ -85,7 +85,7 @@ async fn complete_and_read(storage: &dyn Storage, upload_id: &str) -> Vec<u8> {
         .map(|part| (part.part_number, part.etag.clone()))
         .collect();
     storage
-        .complete_multipart_upload(BUCKET, upload_id, &requested)
+        .complete_multipart_upload(BUCKET, KEY, upload_id, &requested)
         .await
         .unwrap();
     let (mut body, _) = storage.get_object(BUCKET, KEY).await.unwrap();
