@@ -8,7 +8,10 @@ pub mod schema;
 pub use bucket_cache::{BucketCache, CachedBucketEntry};
 pub use context::DbContext;
 
+use std::time::Duration;
+
 use diesel::connection::CacheSize;
+use diesel::{ConnectionError, ConnectionResult};
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::pooled_connection::deadpool::Pool;
 use diesel_async::pooled_connection::{
@@ -23,6 +26,25 @@ use crate::config::PoolSettings;
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("src/db/migrations");
 
 pub type DbPool = Pool<AsyncPgConnection>;
+
+/// How long one connection attempt may wait for the database to answer its handshake.
+const DATABASE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens a connection, failing if the server accepts TCP but never answers.
+///
+/// `AsyncPgConnection::establish` has no timeout of its own, so a stalled database (e.g. a
+/// paused container) would otherwise hang startup and pool checkouts forever.
+async fn establish_with_timeout(
+    database_url: &str,
+    timeout: Duration,
+) -> ConnectionResult<AsyncPgConnection> {
+    match tokio::time::timeout(timeout, AsyncPgConnection::establish(database_url)).await {
+        Ok(connection) => connection,
+        Err(_elapsed) => Err(ConnectionError::BadConnection(format!(
+            "database did not respond within {timeout:?}"
+        ))),
+    }
+}
 
 pub async fn create_pool(
     database_url: &str,
@@ -39,7 +61,7 @@ pub async fn create_pool(
     manager_config.recycling_method = RecyclingMethod::Fast;
     manager_config.custom_setup = Box::new(move |url| {
         async move {
-            let mut conn = AsyncPgConnection::establish(url).await?;
+            let mut conn = establish_with_timeout(url, DATABASE_CONNECT_TIMEOUT).await?;
             conn.set_prepared_statement_cache_size(cache_size);
             Ok(conn)
         }
@@ -57,7 +79,7 @@ pub async fn create_pool(
 }
 
 pub async fn run_migrations(database_url: &str) -> Result<(), anyhow::Error> {
-    let conn = AsyncPgConnection::establish(database_url).await?;
+    let conn = establish_with_timeout(database_url, DATABASE_CONNECT_TIMEOUT).await?;
     tokio::task::spawn_blocking(move || {
         let mut wrapper: AsyncConnectionWrapper<AsyncPgConnection> =
             AsyncConnectionWrapper::from(conn);
@@ -79,4 +101,36 @@ pub async fn health_check(pool: &DbPool) -> bool {
     RunQueryDsl::execute(sql_query("SELECT 1"), &mut conn)
         .await
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn establish_fails_when_database_accepts_but_never_responds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // Keep accepted sockets open without ever replying, like a stalled database.
+        tokio::spawn(async move {
+            let mut held_sockets = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held_sockets.push(socket);
+            }
+        });
+
+        let database_url = format!("postgres://maxio:maxio@{address}/maxio");
+        let error = establish_with_timeout(&database_url, Duration::from_millis(200))
+            .await
+            .err()
+            .expect("connecting to a silent server must fail");
+
+        assert!(
+            error
+                .to_string()
+                .contains("database did not respond within 200ms"),
+            "unexpected error: {error}"
+        );
+    }
 }
