@@ -368,6 +368,144 @@ async fn test_orphan_meta_scan_and_delete() {
 }
 
 #[tokio::test]
+async fn orphan_scan_fails_when_the_bucket_directory_is_missing() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "unmounted-bucket".to_string(),
+            created_at: "2026-06-08T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"unmounted".to_vec()));
+    storage
+        .put_object(
+            "unmounted-bucket",
+            "data.txt",
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    tokio::fs::remove_dir_all(tmp.path().join("buckets").join("unmounted-bucket"))
+        .await
+        .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let error = maxio::storage::orphans::scan_orphaned_meta(Arc::new(pool), &blobs, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unmounted-bucket"));
+
+    assert!(
+        storage
+            .head_object("unmounted-bucket", "data.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn orphan_repair_still_removes_a_missing_file_in_an_existing_bucket_directory() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "existing-bucket".to_string(),
+            created_at: "2026-06-08T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    for key in ["kept.txt", "missing.txt"] {
+        let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"repair".to_vec()));
+        storage
+            .put_object(
+                "existing-bucket",
+                key,
+                "text/plain",
+                body,
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    tokio::fs::remove_file(
+        tmp.path()
+            .join("buckets")
+            .join("existing-bucket")
+            .join("missing.txt"),
+    )
+    .await
+    .unwrap();
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let orphans = maxio::storage::orphans::scan_orphaned_meta(Arc::new(pool.clone()), &blobs, None)
+        .await
+        .unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].key, "missing.txt");
+
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let removed = maxio::storage::orphans::delete_orphaned_meta(meta.as_ref(), &orphans)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        storage
+            .head_object("existing-bucket", "kept.txt")
+            .await
+            .is_ok()
+    );
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
 async fn test_lifecycle_sweep_expires_current_objects() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
