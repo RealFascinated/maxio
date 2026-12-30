@@ -3,6 +3,7 @@ pub mod cache;
 pub mod checksum;
 pub mod compression;
 pub mod compression_job;
+mod copy;
 pub mod disk_cache_state;
 pub mod hashing;
 pub mod lifecycle;
@@ -134,6 +135,14 @@ impl BucketMeta {
             policy: None,
         }
     }
+}
+
+/// Tags and ACL a PUT stores with the object. They are written in the same transaction as the
+/// object row, so a concurrent writer of the key never sees the object without its own tags.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectSideRows {
+    pub tags: Option<HashMap<String, String>>,
+    pub acl: Option<crate::iam::Acl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

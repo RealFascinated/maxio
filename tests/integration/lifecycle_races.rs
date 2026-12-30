@@ -15,6 +15,7 @@ use maxio::storage::LifecycleRule;
 use maxio::storage::MetadataStore;
 use maxio::storage::MultipartUploadMeta;
 use maxio::storage::ObjectMeta;
+use maxio::storage::ObjectSideRows;
 use maxio::storage::ObjectStorage;
 use maxio::storage::PartMeta;
 use maxio::storage::PgMetadataStore;
@@ -170,6 +171,7 @@ impl Harness {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap()
@@ -840,6 +842,7 @@ async fn sweep_keeps_object_overwritten_after_listing() {
                     None,
                     None,
                     Default::default(),
+                    ObjectSideRows::default(),
                 )
                 .await
                 .unwrap();
@@ -1144,6 +1147,7 @@ async fn guard_sweep_holds_page_lock_through_recheck_and_delete() {
                         None,
                         None,
                         Default::default(),
+                        ObjectSideRows::default(),
                     )
                     .await
                     .unwrap();
@@ -1285,6 +1289,7 @@ async fn delete_objects_leaves_version_keys_unlocked_while_markers_delete() {
                         None,
                         None,
                         Default::default(),
+                        ObjectSideRows::default(),
                     )
                     .await
                     .unwrap();
@@ -1372,6 +1377,7 @@ async fn sweep_releases_chunk_locks_before_next_chunk() {
                         None,
                         None,
                         Default::default(),
+                        ObjectSideRows::default(),
                     )
                     .await
                     .unwrap();
@@ -1633,6 +1639,7 @@ async fn delete_objects_version_batch_releases_chunk_locks_before_next_chunk() {
                         None,
                         None,
                         Default::default(),
+                        ObjectSideRows::default(),
                     )
                     .await
                     .unwrap();

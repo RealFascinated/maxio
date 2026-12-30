@@ -1,5 +1,6 @@
 //! Overwriting an object must never leave its file and its row disagreeing.
 
+use maxio::storage::ObjectSideRows;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,6 +83,7 @@ async fn put(
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
 }

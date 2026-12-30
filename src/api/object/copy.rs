@@ -1,3 +1,4 @@
+use crate::storage::ObjectSideRows;
 use std::collections::HashMap;
 
 use axum::{
@@ -12,7 +13,7 @@ use crate::api::multipart;
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::StorageError;
+use crate::storage::{ChecksumAlgorithm, PutResult, StorageError};
 use crate::xml::{
     response::to_xml,
     types::{CopyObjectResult, CopyPartResult},
@@ -214,6 +215,44 @@ pub(super) async fn copy_object(
     check_object_access(&state, &principal, src_bucket, src_key, "s3:GetObject").await?;
     check_object_access(&state, &principal, &bucket, &key, "s3:PutObject").await?;
 
+    // The stored file is copied when the directive and checksum header are ones we understand.
+    // Anything else takes the normal path below, which keeps its error order.
+    let requested_checksum = match headers.get("x-amz-checksum-algorithm") {
+        None => Some(None),
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(ChecksumAlgorithm::from_header_str)
+            .map(Some),
+    };
+    let fast_directive = match headers
+        .get("x-amz-metadata-directive")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("COPY")
+    {
+        "COPY" => Some(None),
+        "REPLACE" => Some(Some(replaced_content_type(&headers))),
+        _ => None,
+    };
+    if let (Some(replacement), Some(requested)) = (fast_directive, requested_checksum) {
+        let fast = state
+            .storage
+            .copy_stored_object(
+                src_bucket,
+                src_key,
+                source.version_id.as_deref(),
+                &bucket,
+                &key,
+                replacement.as_deref(),
+                requested,
+            )
+            .await
+            .map_err(|error| copy_write_error(&bucket, error))?;
+        if let Some(result) = fast {
+            return copy_response(result, &source);
+        }
+    }
+
     let (reader, src_meta) = match source.version_id.as_deref() {
         Some(version_id) => {
             state
@@ -233,11 +272,7 @@ pub(super) async fn copy_object(
 
     let content_type = match directive {
         "COPY" => src_meta.content_type.clone(),
-        "REPLACE" => headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_string(),
+        "REPLACE" => replaced_content_type(&headers),
         _ => {
             return Err(S3Error::invalid_argument(
                 "invalid x-amz-metadata-directive",
@@ -259,14 +294,34 @@ pub(super) async fn copy_object(
             checksum,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+        .map_err(|error| copy_write_error(&bucket, error))?;
 
+    copy_response(result, &source)
+}
+
+/// The content type a REPLACE copy stores: the request's `content-type`, else the S3 default.
+fn replaced_content_type(headers: &HeaderMap) -> String {
+    headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string()
+}
+
+/// Maps a failed destination write to the S3 error a copy reports.
+fn copy_write_error(bucket: &str, error: StorageError) -> S3Error {
+    match error {
+        StorageError::NotFound(_) => S3Error::no_such_bucket(bucket),
+        StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
+        _ => S3Error::internal(error),
+    }
+}
+
+/// The CopyObjectResult response for a copy that wrote `result`.
+fn copy_response(result: PutResult, source: &CopySource) -> Result<Response<Body>, S3Error> {
     let xml = to_xml(&CopyObjectResult {
         etag: result.etag,
         last_modified: result.last_modified,
