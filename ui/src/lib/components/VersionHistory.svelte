@@ -111,19 +111,19 @@
         <Table.Row class={version.isDeleteMarker ? 'text-muted-foreground' : ''}>
           <Table.Cell class="px-1.5 font-mono">
             <span class="inline-flex items-center gap-1.5">
-              {#if version.versionId}
+              {#if version.versionId === 'null'}
+                <span>null</span>
+              {:else}
                 <Tooltip.Root>
                   <Tooltip.Trigger>
                     {#snippet child({ props })}
-                      <span {...props}>…{version.versionId!.slice(-8)}</span>
+                      <span {...props}>…{version.versionId.slice(-8)}</span>
                     {/snippet}
                   </Tooltip.Trigger>
                   <Tooltip.Content class="font-mono">{version.versionId}</Tooltip.Content>
                 </Tooltip.Root>
-              {:else}
-                <span>null</span>
               {/if}
-              {#if row.index === 0}<Tag>latest</Tag>{/if}
+              {#if version.isLatest}<Tag>latest</Tag>{/if}
               {#if version.isDeleteMarker}<Tag>delete marker</Tag>{/if}
             </span>
           </Table.Cell>
@@ -133,20 +133,18 @@
           </Table.Cell>
           <Table.Cell class="px-1">
             <div class="flex items-center justify-end">
-              {#if !version.isDeleteMarker && version.versionId}
+              {#if !version.isDeleteMarker}
                 <IconAction
                   label="Download version"
                   icon={Download}
-                  onclick={() => downloadVersion(version.versionId!)}
+                  onclick={() => downloadVersion(version.versionId)}
                 />
               {/if}
-              {#if version.versionId}
-                <IconAction
-                  label="Delete version"
-                  icon={Trash2}
-                  onclick={() => (versionToDelete = version.versionId)}
-                />
-              {/if}
+              <IconAction
+                label="Delete version"
+                icon={Trash2}
+                onclick={() => (versionToDelete = version.versionId)}
+              />
             </div>
           </Table.Cell>
         </Table.Row>

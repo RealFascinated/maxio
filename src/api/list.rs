@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use axum::{
     body::Body,
@@ -350,11 +350,11 @@ async fn list_object_versions(
 
     let mut versions = Vec::new();
     let mut delete_markers = Vec::new();
-    let mut keys_seen = HashSet::new();
 
-    for v in &page.items {
+    for listed in &page.items {
+        let v = &listed.meta;
         let vid = v.version_id.as_deref().unwrap_or("null");
-        let is_latest = keys_seen.insert(v.key.as_str());
+        let is_latest = listed.is_latest;
         if v.is_delete_marker {
             delete_markers.push(DeleteMarkerEntry {
                 key: v.key.clone(),

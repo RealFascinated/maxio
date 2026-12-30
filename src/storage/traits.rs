@@ -53,6 +53,13 @@ pub trait Storage: Send + Sync {
         bucket: &str,
         state: crate::storage::VersioningState,
     ) -> Result<(), StorageError>;
+    /// Deletes the orphaned metadata rows that are still missing their bytes, under each row's key
+    /// lock. Returns how many rows were deleted.
+    async fn repair_orphaned_meta(
+        &self,
+        cache_dir: Option<&str>,
+        orphans: &[crate::db::repos::MetaBlobRef],
+    ) -> Result<u64, StorageError>;
     async fn get_compression(
         &self,
         bucket: &str,
@@ -237,7 +244,6 @@ pub trait Storage: Send + Sync {
         &self,
         bucket: &str,
         key: &str,
-        version_id: &str,
         meta: &ObjectMeta,
         offset: u64,
         length: u64,
@@ -254,11 +260,6 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<DeleteResult, StorageError>;
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError>;
     async fn list_object_versions_page(
         &self,
         bucket: &str,

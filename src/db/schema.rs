@@ -119,6 +119,7 @@ diesel::table! {
         compressed_size -> Nullable<Int8>,
         is_current -> Bool,
         noncurrent_since -> Nullable<Timestamptz>,
+        null_order -> Nullable<Text>,
     }
 }
 

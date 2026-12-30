@@ -14,27 +14,15 @@ use maxio::storage::{
     BucketMeta, ByteStream, ChecksumAlgorithm, MetadataStore, ObjectStorage, PgMetadataStore,
     Storage,
 };
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::postgres::Postgres;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 
 const BUCKET: &str = "bucket-a";
 const KEY: &str = "object.bin";
 
-/// Returns the storage and the Postgres container, which must outlive the storage.
-async fn test_storage(
-    data_dir: &str,
-) -> (Arc<dyn Storage>, testcontainers::ContainerAsync<Postgres>) {
-    let postgres = Postgres::default()
-        .with_tag("18-alpine")
-        .start()
-        .await
-        .unwrap();
-    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
-    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    maxio::db::run_migrations(&database_url).await.unwrap();
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+/// Returns the storage and the URL of its database, which tests use for direct SQL.
+async fn test_storage(data_dir: &str) -> (Arc<dyn Storage>, String) {
+    let database_url = crate::postgres::start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
@@ -51,7 +39,7 @@ async fn test_storage(
         ))
         .await
         .unwrap();
-    (storage, postgres)
+    (storage, database_url)
 }
 
 /// Body that delivers `prefix` and then fails, like a client connection dropped mid-upload.
@@ -119,7 +107,7 @@ async fn new_upload(storage: &dyn Storage) -> String {
 #[tokio::test]
 async fn dropped_part_reupload_keeps_previous_part() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, _postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let (storage, _) = test_storage(data_dir.path().to_str().unwrap()).await;
     let upload_id = new_upload(storage.as_ref()).await;
     let original = vec![0x41; 64 * 1024];
     storage
@@ -156,7 +144,7 @@ async fn dropped_part_reupload_keeps_previous_part() {
 #[tokio::test]
 async fn checksum_mismatch_reupload_keeps_previous_part() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, _postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let (storage, _) = test_storage(data_dir.path().to_str().unwrap()).await;
     let upload_id = new_upload(storage.as_ref()).await;
     let original = vec![0x43; 64 * 1024];
     storage
@@ -193,7 +181,7 @@ async fn checksum_mismatch_reupload_keeps_previous_part() {
 #[tokio::test]
 async fn overlapping_uploads_of_one_part_leave_file_and_row_agreeing() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, _postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let (storage, _) = test_storage(data_dir.path().to_str().unwrap()).await;
     let upload_id = new_upload(storage.as_ref()).await;
     // The first slow chunk is larger than the writer's buffer, so it reaches the file before the pause.
     let slow_payload = vec![0x51; 512 * 1024];
@@ -261,10 +249,8 @@ async fn overlapping_uploads_of_one_part_leave_file_and_row_agreeing() {
 const FAILING_PART_SIZE: usize = 7777;
 
 /// Makes every `multipart_parts` row write wait 300 ms, and rejects parts of `FAILING_PART_SIZE`.
-async fn slow_part_row_writes(postgres: &testcontainers::ContainerAsync<Postgres>) {
-    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
-    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    let mut connection = AsyncPgConnection::establish(&database_url).await.unwrap();
+async fn slow_part_row_writes(database_url: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
     diesel::sql_query(format!(
         "CREATE FUNCTION slow_part_row() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -290,8 +276,8 @@ async fn slow_part_row_writes(postgres: &testcontainers::ContainerAsync<Postgres
 #[tokio::test]
 async fn different_parts_of_one_upload_write_rows_concurrently() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
-    slow_part_row_writes(&postgres).await;
+    let (storage, database_url) = test_storage(data_dir.path().to_str().unwrap()).await;
+    slow_part_row_writes(&database_url).await;
     let upload_id = new_upload(storage.as_ref()).await;
 
     let started = std::time::Instant::now();
@@ -321,7 +307,7 @@ async fn different_parts_of_one_upload_write_rows_concurrently() {
 #[tokio::test]
 async fn upload_part_recreates_missing_upload_directory() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, _postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let (storage, _) = test_storage(data_dir.path().to_str().unwrap()).await;
     let upload_id = new_upload(storage.as_ref()).await;
     std::fs::remove_dir_all(
         data_dir
@@ -355,7 +341,7 @@ async fn upload_part_recreates_missing_upload_directory() {
 #[tokio::test]
 async fn failed_row_write_on_reupload_restores_previous_part() {
     let data_dir = tempfile::TempDir::new().unwrap();
-    let (storage, postgres) = test_storage(data_dir.path().to_str().unwrap()).await;
+    let (storage, database_url) = test_storage(data_dir.path().to_str().unwrap()).await;
     let upload_id = new_upload(storage.as_ref()).await;
     let original = vec![0x46; 64 * 1024];
     storage
@@ -369,7 +355,7 @@ async fn failed_row_write_on_reupload_restores_previous_part() {
         )
         .await
         .unwrap();
-    slow_part_row_writes(&postgres).await;
+    slow_part_row_writes(&database_url).await;
 
     let retry = storage
         .upload_part(

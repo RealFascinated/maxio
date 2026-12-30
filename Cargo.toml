@@ -12,9 +12,11 @@ categories = ["web-programming::http-server", "filesystem"]
 [dependencies]
 # HTTP server
 axum = "0.8"
+socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 http = "1"
 bytes = "1"
+tower-http = { version = "0.7", features = ["compression-gzip", "compression-br"] }
 
 # XML
 quick-xml = { version = "0.43", features = ["serialize"] }
@@ -58,6 +60,9 @@ prometheus = { version = "0.14", features = ["process"] }
 diesel = { version = "2.4", features = ["postgres", "chrono", "uuid", "serde_json"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool", "async-connection-wrapper", "tokio"] }
 diesel_migrations = "2.4"
+# Already in the lock as diesel-async's transitive deps; named here for connection options and the pool runtime.
+tokio-postgres = "0.7.19"
+deadpool = { version = "0.13.1", features = ["rt_tokio_1"] }
 async-trait = "0.1"
 lru = "0.19"
 crc-fast = "1.10.0"
@@ -68,9 +73,10 @@ lz4_flex = "1.0.1"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "gzip", "brotli"] }
 tempfile = "3"
-testcontainers = "0.29"
+testcontainers = { version = "0.29", features = ["watchdog"] }
+libc = "0.2"
 testcontainers-modules = { version = "0.16", features = ["postgres"] }
 
 [profile.dev]

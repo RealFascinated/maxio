@@ -1,9 +1,12 @@
 use axum::Router;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Version, header};
 use axum::routing::get;
 use axum::routing::post;
 use std::sync::Arc;
+use tokio::net::TcpListener;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 
 use crate::api::console::{LoginRateLimiter, RevokedSessions, console_router};
 use crate::api::cors::cors_middleware;
@@ -60,15 +63,20 @@ pub fn build_router(state: AppState) -> Router {
                 auth_middleware,
             ));
 
+    let console_api = console_router(state.clone()).layer(response_compression_layer());
+    let ui_routes = Router::new()
+        .route("/ui", get(ui_handler))
+        .route("/ui/", get(ui_handler))
+        .route("/ui/{*path}", get(ui_handler))
+        .layer(response_compression_layer());
+
     Router::new()
-        .nest("/api", console_router(state.clone()))
+        .nest("/api", console_api)
         .merge(iam_routes)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_handler))
-        .route("/ui", get(ui_handler))
-        .route("/ui/", get(ui_handler))
-        .route("/ui/{*path}", get(ui_handler))
+        .merge(ui_routes)
         .merge(s3_routes)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -77,6 +85,36 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(axum::middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+/// Binds `address` for `axum::serve` with TCP_NODELAY on the listening socket.
+///
+/// Without it, Nagle's algorithm holds a response body written after its headers until the
+/// client ACKs the headers, and delayed ACKs stall that on kept-alive connections by ~40 ms.
+/// If setting the option fails, the listener is still returned, just without the fix.
+pub async fn bind_nodelay_listener(address: &str) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(address).await?;
+    // Accepted connections inherit the option on Linux.
+    if let Err(error) = socket2::SockRef::from(&listener).set_tcp_nodelay(true) {
+        tracing::warn!("failed to set TCP_NODELAY on listening socket: {error}");
+    }
+    Ok(listener)
+}
+
+/// Gzip/brotli for the UI and console API only. S3 responses are left alone so clients get
+/// exact bytes, and attachment downloads are skipped because object bytes are streamed as-is.
+/// Range (206) responses are never compressed by tower-http itself, since they carry Content-Range.
+fn response_compression_layer() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(DefaultPredicate::new().and(not_attachment_response))
+}
+
+fn not_attachment_response(
+    _status: StatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    !headers.contains_key(header::CONTENT_DISPOSITION)
 }
 
 async fn healthz() -> StatusCode {
