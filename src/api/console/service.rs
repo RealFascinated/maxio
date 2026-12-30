@@ -4,9 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::signature_v4;
 use crate::config::Config;
-use crate::storage::{
-    BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys, list_objects_all,
-};
+use crate::storage::{BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys};
 
 use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult, PresignResult};
 
