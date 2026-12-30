@@ -78,6 +78,8 @@ mod policy;
 mod presigned;
 #[path = "integration/range.rs"]
 mod range;
+#[path = "integration/response_compression.rs"]
+mod response_compression;
 #[path = "integration/server.rs"]
 mod server;
 #[path = "integration/storage.rs"]
