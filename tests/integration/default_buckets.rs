@@ -84,3 +84,11 @@ async fn test_empty_default_buckets() {
     let body = resp.text().await.unwrap();
     assert!(!body.contains("<Name>"), "No buckets should be listed");
 }
+
+#[tokio::test]
+async fn test_default_buckets_single() {
+    let base_url = start_server_with_default_buckets("only-one").await;
+
+    let resp = s3_request("HEAD", &format!("{}/only-one", base_url), vec![]).await;
+    assert_eq!(resp.status(), 200);
+}

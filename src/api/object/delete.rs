@@ -156,6 +156,12 @@ pub async fn delete_objects(
                 }
                 if dr.is_delete_marker {
                     deleted_xml.push_str("<DeleteMarker>true</DeleteMarker>");
+                    if let Some(vid) = &dr.version_id {
+                        deleted_xml.push_str(&format!(
+                            "<DeleteMarkerVersionId>{}</DeleteMarkerVersionId>",
+                            vid
+                        ));
+                    }
                 }
                 deleted_xml.push_str("</Deleted>");
             }

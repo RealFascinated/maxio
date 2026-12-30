@@ -341,6 +341,158 @@ async fn test_compress_existing_versions() {
 }
 
 #[tokio::test]
+async fn compression_compresses_a_noncurrent_null_version() {
+    let (handle, _storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "lz4-noncurrent-null";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    set_compression(&base_url, bucket, false).await;
+    let original = compressible(200_000);
+    s3_request("PUT", &format!("{base_url}/{bucket}/k"), original.clone()).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    // The enabled overwrite demotes the unversioned object to a noncurrent null version.
+    let replacement: Vec<u8> = compressible(250_000).iter().map(|b| b ^ 0x33).collect();
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}/k"),
+        replacement.clone(),
+    )
+    .await;
+
+    let job = run_rewrite_job(&base_url, bucket).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    // The noncurrent null, the current version and the current object.
+    assert_eq!(job["detail"]["compressed"], 3, "{job}");
+
+    let versions_dir = format!("{}/buckets/{bucket}/.versions/k", handle.data_dir());
+    let null_file = std::fs::read_dir(&versions_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("null-"))
+        })
+        .expect("noncurrent null payload");
+    assert!(std::fs::metadata(null_file).unwrap().len() < original.len() as u64);
+
+    let null = s3_request(
+        "GET",
+        &format!("{base_url}/{bucket}/k?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(null.bytes().await.unwrap().as_ref(), original.as_slice());
+    let cur = s3_request("GET", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(cur.bytes().await.unwrap().as_ref(), replacement.as_slice());
+}
+
+#[tokio::test]
+async fn compression_skips_a_promoted_null_in_the_versions_phase() {
+    let (handle, storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "lz4-promoted-null";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    set_compression(&base_url, bucket, false).await;
+    let original = compressible(200_000);
+    s3_request("PUT", &format!("{base_url}/{bucket}/k"), original.clone()).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+
+    // The null is the current object, so the versions phase leaves it to the object phase.
+    let outcome = storage.compress_version(bucket, "k", "null").await.unwrap();
+    assert!(matches!(
+        outcome,
+        maxio::storage::compression_job::CompressOutcome::Skipped
+    ));
+    let cur = s3_request("GET", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(cur.bytes().await.unwrap().as_ref(), original.as_slice());
+}
+
+#[tokio::test]
+async fn compressing_current_version_keeps_its_bytes_readable() {
+    let (handle, _storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "lz4-current-version";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    set_compression(&base_url, bucket, false).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    let current = compressible(200_000);
+    let put = s3_request("PUT", &format!("{base_url}/{bucket}/k"), current.clone()).await;
+    let vid = put.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let job = run_rewrite_job(&base_url, bucket).await;
+    assert_eq!(job["status"], "completed", "{job}");
+
+    let cur = s3_request("GET", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(cur.bytes().await.unwrap().as_ref(), current.as_slice());
+    let by_id = s3_request(
+        "GET",
+        &format!("{base_url}/{bucket}/k?versionId={vid}"),
+        vec![],
+    )
+    .await;
+    assert_eq!(by_id.bytes().await.unwrap().as_ref(), current.as_slice());
+}
+
+#[tokio::test]
+async fn compressing_a_current_version_records_its_size_on_the_current_row() {
+    let (handle, storage, metadata) = start_server_with_metadata().await;
+    let base_url = handle.to_string();
+    let bucket = "lz4-current-row-size";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    set_compression(&base_url, bucket, false).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    let data = compressible(200_000);
+    let put = s3_request("PUT", &format!("{base_url}/{bucket}/k"), data.clone()).await;
+    let vid = put.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // Only the versions phase runs, so the current row can only learn the size from this call.
+    let outcome = storage.compress_version(bucket, "k", &vid).await.unwrap();
+    assert!(matches!(
+        outcome,
+        maxio::storage::compression_job::CompressOutcome::Compressed { .. }
+    ));
+    let version_file = format!(
+        "{}/buckets/{bucket}/.versions/k/{vid}.data",
+        handle.data_dir()
+    );
+    let stored_len = std::fs::metadata(version_file).unwrap().len();
+    assert!(stored_len < data.len() as u64 / 2);
+
+    let current = metadata.get_object_meta(bucket, "k").await.unwrap();
+    assert_eq!(current.compressed_size, Some(stored_len));
+    assert!(current.accepts_stored_len(stored_len));
+    let cur = s3_request("GET", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(cur.bytes().await.unwrap().as_ref(), data.as_slice());
+}
+
+#[tokio::test]
 async fn test_rewrite_job_rejects_second_start_and_survives_overwrites() {
     let base_url = start_server().await;
     let bucket = "lz4-rewrite-race";

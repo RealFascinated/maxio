@@ -50,6 +50,15 @@ async fn test_object_acl_get_after_put() {
         200
     );
 
+    let put_private = s3_request_with_headers(
+        "PUT",
+        &format!("{}/{bucket}/file.txt?acl", base_url),
+        vec![],
+        vec![("x-amz-acl", "private")],
+    )
+    .await;
+    assert_eq!(put_private.status(), 200);
+
     let put_acl = s3_request_with_headers(
         "PUT",
         &format!("{}/{bucket}/file.txt?acl", base_url),
