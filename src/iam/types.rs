@@ -116,25 +116,23 @@ pub fn managed_policy_arn(name: &str) -> String {
     )
 }
 
-pub fn generate_user_id() -> String {
+fn prefixed_id(prefix: &str) -> String {
     format!(
-        "AIDA{}",
+        "{prefix}{}",
         uuid::Uuid::new_v4().simple().to_string()[..16].to_uppercase()
     )
+}
+
+pub fn generate_user_id() -> String {
+    prefixed_id("AIDA")
 }
 
 pub fn generate_policy_id() -> String {
-    format!(
-        "ANPA{}",
-        uuid::Uuid::new_v4().simple().to_string()[..16].to_uppercase()
-    )
+    prefixed_id("ANPA")
 }
 
 pub fn generate_access_key_id() -> String {
-    format!(
-        "AKIA{}",
-        uuid::Uuid::new_v4().simple().to_string()[..16].to_uppercase()
-    )
+    prefixed_id("AKIA")
 }
 
 pub fn generate_secret_access_key() -> String {

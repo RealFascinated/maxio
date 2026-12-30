@@ -9,10 +9,10 @@ use crate::api::bucket::apply_bucket_policy;
 use crate::error::S3Error;
 use crate::server::AppState;
 use crate::storage::compression::Compression;
-use crate::storage::{LifecycleRule, StorageError, VersioningState};
+use crate::storage::{LifecycleRule, VersioningState};
 
 use super::access::console_bucket_check;
-use super::error::s3_error_to_response;
+use super::error::{error_response, s3_error_to_response, storage_status_error_response};
 use super::session::ConsoleSession;
 
 pub async fn get_versioning(
@@ -32,11 +32,7 @@ pub async fn get_versioning(
             Json(serde_json::json!({"enabled": state == VersioningState::Enabled})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -68,11 +64,7 @@ pub async fn set_versioning(
         .await
     {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -94,11 +86,7 @@ pub async fn get_compression(
             Json(serde_json::json!({"enabled": compression == Compression::Lz4})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -129,21 +117,8 @@ pub async fn set_compression(
             tracing::info!(bucket = %bucket, compression = compression.as_str(), "bucket compression changed");
             (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-}
-
-fn compression_error_response(e: StorageError) -> axum::response::Response {
-    let status = match e {
-        StorageError::NotFound(_) => StatusCode::NOT_FOUND,
-        StorageError::InvalidKey(_) => StatusCode::CONFLICT,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(serde_json::json!({"error": e.to_string()}))).into_response()
 }
 
 pub async fn get_compression_estimate(
@@ -159,7 +134,7 @@ pub async fn get_compression_estimate(
 
     match state.storage.estimate_compression(&bucket).await {
         Ok(estimate) => (StatusCode::OK, Json(estimate)).into_response(),
-        Err(e) => compression_error_response(e),
+        Err(e) => storage_status_error_response(e),
     }
 }
 
@@ -182,11 +157,7 @@ pub async fn get_public(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -214,11 +185,7 @@ pub async fn get_cors(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -248,11 +215,7 @@ pub async fn set_cors(
 
     match result {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -269,11 +232,7 @@ pub async fn set_public(
     let existing = match state.storage.get_bucket_policy(&bucket).await {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     };
     let policy = match crate::iam::policy::merge_public_access_policy(
@@ -284,11 +243,7 @@ pub async fn set_public(
     ) {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
+            return error_response(StatusCode::BAD_REQUEST, e);
         }
     };
     match apply_bucket_policy(&state, &bucket, &policy).await {
@@ -312,11 +267,7 @@ pub async fn get_policy(
             Json(serde_json::json!({ "document": policy })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -355,11 +306,7 @@ pub async fn delete_policy(
     let existing = match state.storage.get_bucket_policy(&bucket).await {
         Ok(p) => p,
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     };
     if existing.is_none() {
@@ -368,11 +315,7 @@ pub async fn delete_policy(
 
     match state.storage.delete_bucket_policy(&bucket).await {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -389,11 +332,7 @@ pub async fn get_lifecycle(
 
     match state.storage.get_bucket_lifecycle(&bucket).await {
         Ok(rules) => (StatusCode::OK, Json(serde_json::json!({"rules": rules}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -416,18 +355,13 @@ pub async fn set_lifecycle(
 
     for rule in &body.rules {
         if rule.id.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Rule ID is required"})),
-            )
-                .into_response();
+            return error_response(StatusCode::BAD_REQUEST, "Rule ID is required");
         }
         if rule.actions.is_empty() {
-            return (
+            return error_response(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("Rule {} must have at least one action", rule.id)})),
-            )
-                .into_response();
+                format!("Rule {} must have at least one action", rule.id),
+            );
         }
     }
 
@@ -437,10 +371,6 @@ pub async fn set_lifecycle(
         .await
     {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

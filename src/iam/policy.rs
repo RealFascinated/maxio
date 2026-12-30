@@ -163,19 +163,9 @@ pub fn resource_allowed_for_bucket(resource: &str, bucket: &str) -> bool {
     if resource == "*" {
         return true;
     }
-    const PREFIX: &str = "arn:aws:s3:::";
-    if !resource.starts_with(PREFIX) {
-        return false;
-    }
-    let rest = &resource[PREFIX.len()..];
-    if rest.is_empty() {
-        return false;
-    }
-    let bucket_part = rest.split('/').next().unwrap_or(rest);
-    if bucket_part == bucket {
-        return true;
-    }
-    glob_match(bucket_part, bucket)
+    resource
+        .strip_prefix("arn:aws:s3:::")
+        .is_some_and(|rest| glob_match(rest.split('/').next().unwrap_or(rest), bucket))
 }
 
 /// Validate a bucket policy document before PutBucketPolicy.
@@ -268,7 +258,11 @@ fn eval_document(
 
     for stmt in &doc.statements {
         if is_bucket_policy {
-            if stmt.principal.is_none() || !principal_matches(&stmt.principal, principal) {
+            if !stmt
+                .principal
+                .as_ref()
+                .is_some_and(|spec| principal_matches(spec, principal))
+            {
                 continue;
             }
         } else if stmt.principal.is_some() {
@@ -276,10 +270,10 @@ fn eval_document(
             continue;
         }
 
-        if !action_matches(action, &stmt.actions) {
+        if !any_glob_match(action, &stmt.actions) {
             continue;
         }
-        if !resource_matches(resource, &stmt.resources) {
+        if !any_glob_match(resource, &stmt.resources) {
             continue;
         }
 
@@ -298,10 +292,7 @@ fn eval_document(
     }
 }
 
-fn principal_matches(spec: &Option<PrincipalSpec>, principal: &Principal) -> bool {
-    let Some(spec) = spec else {
-        return true;
-    };
+fn principal_matches(spec: &PrincipalSpec, principal: &Principal) -> bool {
     match spec {
         PrincipalSpec::Star(s) if s == "*" => true,
         PrincipalSpec::Map(map) => {
@@ -318,12 +309,9 @@ fn principal_matches(spec: &Option<PrincipalSpec>, principal: &Principal) -> boo
     }
 }
 
-fn action_matches(action: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|p| glob_match(p, action))
-}
-
-fn resource_matches(resource: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|p| glob_match(p, resource))
+/// Whether any of the glob `patterns` matches `value`.
+fn any_glob_match(value: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|p| glob_match(p, value))
 }
 
 /// Matches `value` against an IAM-style glob: `*` matches any run (including empty and `/`),
@@ -376,32 +364,15 @@ fn glob_match(pattern: &str, value: &str) -> bool {
     }
 }
 
-/// Build a bucket policy document for console public read/list toggles.
-pub fn public_read_policy(bucket: &str) -> PolicyDocumentRaw {
-    PolicyDocumentRaw {
-        version: "2012-10-17".to_string(),
-        statement: vec![StatementRaw {
-            sid: Some("PublicRead".to_string()),
-            effect: "Allow".to_string(),
-            action: vec!["s3:GetObject".to_string()],
-            resource: vec![format!("arn:aws:s3:::{bucket}/*")],
-            principal: Some(PrincipalSpec::Star("*".to_string())),
-            condition: None,
-        }],
-    }
-}
-
-pub fn public_list_policy(bucket: &str) -> PolicyDocumentRaw {
-    PolicyDocumentRaw {
-        version: "2012-10-17".to_string(),
-        statement: vec![StatementRaw {
-            sid: Some("PublicList".to_string()),
-            effect: "Allow".to_string(),
-            action: vec!["s3:ListBucket".to_string()],
-            resource: vec![format!("arn:aws:s3:::{bucket}")],
-            principal: Some(PrincipalSpec::Star("*".to_string())),
-            condition: None,
-        }],
+/// Statement granting anonymous `action` on `resource`, for the console public read/list toggles.
+fn public_statement(sid: &str, action: &str, resource: String) -> StatementRaw {
+    StatementRaw {
+        sid: Some(sid.to_string()),
+        effect: "Allow".to_string(),
+        action: vec![action.to_string()],
+        resource: vec![resource],
+        principal: Some(PrincipalSpec::Star("*".to_string())),
+        condition: None,
     }
 }
 
@@ -421,10 +392,18 @@ pub fn merge_public_access_policy(
     });
 
     if public_read {
-        statements.extend(public_read_policy(bucket).statement);
+        statements.push(public_statement(
+            "PublicRead",
+            "s3:GetObject",
+            format!("arn:aws:s3:::{bucket}/*"),
+        ));
     }
     if public_list {
-        statements.extend(public_list_policy(bucket).statement);
+        statements.push(public_statement(
+            "PublicList",
+            "s3:ListBucket",
+            format!("arn:aws:s3:::{bucket}"),
+        ));
     }
 
     let doc = PolicyDocumentRaw {
@@ -436,7 +415,8 @@ pub fn merge_public_access_policy(
     Ok(json)
 }
 
-pub fn policy_has_public_read(policy_json: Option<&str>) -> bool {
+/// Whether the policy grants anonymous `action`, directly or through a wildcard.
+fn has_public_grant(policy_json: Option<&str>, action: &str) -> bool {
     policy_json
         .and_then(|p| parse_policy_json(p).ok())
         .map(|doc| {
@@ -444,26 +424,21 @@ pub fn policy_has_public_read(policy_json: Option<&str>) -> bool {
                 s.effect == Effect::Allow
                     && s.actions
                         .iter()
-                        .any(|a| a == "s3:GetObject" || a == "s3:*" || a == "*")
+                        .any(|a| a == action || a == "s3:*" || a == "*")
                     && s.principal.is_some()
             })
         })
         .unwrap_or(false)
 }
 
+/// Whether the bucket policy grants anonymous read (`s3:GetObject`) access.
+pub fn policy_has_public_read(policy_json: Option<&str>) -> bool {
+    has_public_grant(policy_json, "s3:GetObject")
+}
+
+/// Whether the bucket policy grants anonymous listing (`s3:ListBucket`) access.
 pub fn policy_has_public_list(policy_json: Option<&str>) -> bool {
-    policy_json
-        .and_then(|p| parse_policy_json(p).ok())
-        .map(|doc| {
-            doc.statements.iter().any(|s| {
-                s.effect == Effect::Allow
-                    && s.actions
-                        .iter()
-                        .any(|a| a == "s3:ListBucket" || a == "s3:*" || a == "*")
-                    && s.principal.is_some()
-            })
-        })
-        .unwrap_or(false)
+    has_public_grant(policy_json, "s3:ListBucket")
 }
 
 #[cfg(test)]

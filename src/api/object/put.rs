@@ -29,8 +29,7 @@ pub async fn put_object(
     let headers = req.headers().clone();
     let body = req.into_body();
     if params.contains_key("acl") {
-        return acl::handle_object_put_acl(state, bucket, key, params, headers, body, principal)
-            .await;
+        return acl::handle_object_put_acl(state, bucket, key, headers, body, principal).await;
     }
     if params.contains_key("uploadId") && headers.contains_key("x-amz-copy-source") {
         return upload_part_copy(
