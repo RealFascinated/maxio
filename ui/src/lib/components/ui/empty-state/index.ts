@@ -1,3 +1,1 @@
-import Root from "./empty-state.svelte";
-
-export { Root, Root as EmptyState };
+export { default as EmptyState } from "./empty-state.svelte";

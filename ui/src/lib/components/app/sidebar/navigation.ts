@@ -5,7 +5,7 @@ import BarChart2 from 'lucide-svelte/icons/bar-chart-2'
 import ClipboardList from 'lucide-svelte/icons/clipboard-list'
 import Settings from 'lucide-svelte/icons/settings'
 import type { LucideIcon } from '$lib/lucide'
-import { isBucketsNavActive, routes } from '$lib/navigation'
+import { isRootOnlyPath, routes } from '$lib/navigation'
 
 export interface SidebarNavEntry {
   id: string
@@ -28,8 +28,9 @@ interface NavItemDef {
   icon: LucideIcon
   href: string
   placement?: 'main' | 'footer'
-  visible?: (ctx: NavContext) => boolean
-  isActive: (ctx: NavContext) => boolean
+  rootOnly?: boolean
+  /** Defaults to an exact pathname match on `href`. */
+  isActive?: (ctx: NavContext) => boolean
 }
 
 const mainNavItems: NavItemDef[] = [
@@ -38,39 +39,36 @@ const mainNavItems: NavItemDef[] = [
     label: 'Buckets',
     icon: Database,
     href: routes.home(),
-    isActive: (ctx) => isBucketsNavActive(ctx.pathname),
+    // Buckets also covers every bucket and object page, not just the home route.
+    isActive: (ctx) => !isRootOnlyPath(ctx.pathname),
   },
   {
     id: 'users',
     label: 'Users',
     icon: UsersIcon,
     href: routes.users(),
-    visible: (ctx) => ctx.isRootUser,
-    isActive: (ctx) => ctx.pathname === routes.users(),
+    rootOnly: true,
   },
   {
     id: 'policies',
     label: 'Policies',
     icon: Shield,
     href: routes.policies(),
-    visible: (ctx) => ctx.isRootUser,
-    isActive: (ctx) => ctx.pathname === routes.policies(),
+    rootOnly: true,
   },
   {
     id: 'metrics',
     label: 'Metrics',
     icon: BarChart2,
     href: routes.metrics(),
-    visible: (ctx) => ctx.isRootUser,
-    isActive: (ctx) => ctx.pathname === routes.metrics(),
+    rootOnly: true,
   },
   {
     id: 'jobs',
     label: 'Jobs',
     icon: ClipboardList,
     href: routes.jobs(),
-    visible: (ctx) => ctx.isRootUser,
-    isActive: (ctx) => ctx.pathname === routes.jobs(),
+    rootOnly: true,
   },
   {
     id: 'settings',
@@ -78,20 +76,19 @@ const mainNavItems: NavItemDef[] = [
     icon: Settings,
     href: routes.serverSettings(),
     placement: 'footer',
-    visible: (ctx) => ctx.isRootUser,
-    isActive: (ctx) => ctx.pathname === routes.serverSettings(),
+    rootOnly: true,
   },
 ]
 
 export function buildSidebarNavItems(ctx: NavContext): SidebarNavEntry[] {
   return mainNavItems
-    .filter((item) => item.visible?.(ctx) ?? true)
+    .filter((item) => !item.rootOnly || ctx.isRootUser)
     .map((item) => ({
       id: item.id,
       label: item.label,
       icon: item.icon,
       href: item.href,
-      active: item.isActive(ctx),
+      active: item.isActive?.(ctx) ?? ctx.pathname === item.href,
       placement: item.placement ?? 'main',
     }))
 }

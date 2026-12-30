@@ -1,3 +1,1 @@
-import Root from "./tag.svelte";
-
-export { Root, Root as Tag };
+export { default as Tag } from "./tag.svelte";

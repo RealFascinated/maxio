@@ -1,3 +1,1 @@
-import Root from "./stat-tile.svelte";
-
-export { Root, Root as StatTile };
+export { default as StatTile } from "./stat-tile.svelte";
