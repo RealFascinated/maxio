@@ -30,11 +30,13 @@ impl SigningKeyCache {
         secret_key: &str,
     ) -> Vec<u8> {
         let key = access_key_id.to_string();
-        if let Some((cached_date, cached_region, derived)) = self.entries.lookup(&key) {
-            if cached_date == date && cached_region == region {
-                self.entries.record_hit();
-                return derived;
-            }
+        if let Some((_, _, derived)) = self
+            .entries
+            .get_if(&key, |(cached_date, cached_region, _)| {
+                cached_date == date && cached_region == region
+            })
+        {
+            return derived;
         }
         self.entries.record_miss();
         let derived = super::signature_v4::derive_signing_key(secret_key, date, region);

@@ -1,16 +1,10 @@
 use axum::http::HeaderMap;
-use hmac::{KeyInit, Mac};
-use sha2::{Digest, Sha256};
 
 use crate::auth::signature_v4;
 use crate::config::Config;
-use crate::storage::{
-    BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys, list_objects_all,
-};
+use crate::storage::{ObjectMeta, Storage, StorageError, list_objects_all};
 
-use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult, PresignResult};
-
-type HmacSha256 = hmac::Hmac<Sha256>;
+use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult};
 
 pub const CONSOLE_DELETE_BATCH: usize = 1000;
 
@@ -21,120 +15,89 @@ pub struct PresignContext<'a> {
     pub secret_key: String,
 }
 
-pub struct ConsoleService<'a> {
-    pub storage: &'a dyn Storage,
+pub async fn ensure_bucket(storage: &dyn Storage, bucket: &str) -> Result<(), StorageError> {
+    match storage.head_bucket(bucket).await? {
+        true => Ok(()),
+        false => Err(StorageError::NotFound(bucket.to_string())),
+    }
 }
 
-impl ConsoleService<'_> {
-    pub async fn ensure_bucket(&self, bucket: &str) -> Result<(), StorageError> {
-        match self.storage.head_bucket(bucket).await? {
-            true => Ok(()),
-            false => Err(StorageError::NotFound(bucket.to_string())),
+pub async fn get_object_metadata(
+    storage: &dyn Storage,
+    bucket: &str,
+    key: &str,
+) -> Result<ObjectMeta, StorageError> {
+    let mut meta = storage.head_object(bucket, key).await?;
+    if let Ok(tags) = storage.get_object_tagging(bucket, key).await {
+        if !tags.is_empty() {
+            meta.tags = Some(tags);
         }
     }
+    Ok(meta)
+}
 
-    pub async fn get_object_metadata(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<ObjectMeta, StorageError> {
-        let mut meta = self.storage.head_object(bucket, key).await?;
-        if let Ok(tags) = self.storage.get_object_tagging(bucket, key).await {
-            if !tags.is_empty() {
-                meta.tags = Some(tags);
-            }
+pub async fn get_object(
+    storage: &dyn Storage,
+    bucket: &str,
+    key: &str,
+    op: ObjectGetOp,
+    presign: Option<PresignContext<'_>>,
+) -> Result<ObjectGetResult, StorageError> {
+    match op {
+        ObjectGetOp::Metadata => {
+            let meta = get_object_metadata(storage, bucket, key).await?;
+            Ok(ObjectGetResult::Metadata(meta))
         }
-        Ok(meta)
-    }
-
-    pub async fn get_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        op: ObjectGetOp,
-        presign: Option<PresignContext<'_>>,
-    ) -> Result<ObjectGetResult, StorageError> {
-        match op {
-            ObjectGetOp::Metadata => {
-                let meta = self.get_object_metadata(bucket, key).await?;
-                Ok(ObjectGetResult::Metadata(meta))
-            }
-            ObjectGetOp::Download => {
-                let (reader, meta) = self.storage.get_object(bucket, key).await?;
-                Ok(ObjectGetResult::Attachment { reader, meta })
-            }
-            ObjectGetOp::DownloadVersion { version_id } => {
-                let (reader, meta) = self
-                    .storage
-                    .get_object_version(bucket, key, &version_id)
-                    .await?;
-                Ok(ObjectGetResult::Attachment { reader, meta })
-            }
-            ObjectGetOp::Presign { expires_secs } => {
-                self.storage.head_object(bucket, key).await?;
-                let ctx = presign.ok_or_else(|| {
-                    StorageError::InvalidKey("presign credentials required".into())
-                })?;
-                let url = build_presigned_url(
-                    ctx.headers,
-                    ctx.config,
-                    &ctx.access_key,
-                    &ctx.secret_key,
-                    bucket,
-                    key,
-                    expires_secs,
-                );
-                Ok(ObjectGetResult::Presign(PresignResult {
-                    url,
-                    expires_secs,
-                }))
-            }
+        ObjectGetOp::Download => {
+            let (reader, meta) = storage.get_object(bucket, key).await?;
+            Ok(ObjectGetResult::Attachment { reader, meta })
+        }
+        ObjectGetOp::DownloadVersion { version_id } => {
+            let (reader, meta) = storage.get_object_version(bucket, key, &version_id).await?;
+            Ok(ObjectGetResult::Attachment { reader, meta })
+        }
+        ObjectGetOp::Presign { expires_secs } => {
+            storage.head_object(bucket, key).await?;
+            let ctx = presign
+                .ok_or_else(|| StorageError::InvalidKey("presign credentials required".into()))?;
+            let url = build_presigned_url(
+                ctx.headers,
+                ctx.config,
+                &ctx.access_key,
+                &ctx.secret_key,
+                bucket,
+                key,
+                expires_secs,
+            );
+            Ok(ObjectGetResult::Presign { url, expires_secs })
         }
     }
+}
 
-    pub async fn delete_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        op: ObjectDeleteOp,
-    ) -> Result<(), StorageError> {
-        match op {
-            ObjectDeleteOp::Current => {
-                self.storage.delete_object(bucket, key).await?;
-            }
-            ObjectDeleteOp::Version { version_id } => {
-                self.storage
-                    .delete_object_version(bucket, key, &version_id)
-                    .await?;
-            }
+pub async fn delete_object(
+    storage: &dyn Storage,
+    bucket: &str,
+    key: &str,
+    op: ObjectDeleteOp,
+) -> Result<(), StorageError> {
+    match op {
+        ObjectDeleteOp::Current => {
+            storage.delete_object(bucket, key).await?;
         }
-        Ok(())
+        ObjectDeleteOp::Version { version_id } => {
+            storage
+                .delete_object_version(bucket, key, &version_id)
+                .await?;
+        }
     }
-
-    pub async fn batch_delete(
-        &self,
-        bucket: &str,
-        keys: &[String],
-    ) -> Result<BatchDeleteOutcome, StorageError> {
-        batch_delete_keys(self.storage, bucket, keys, CONSOLE_DELETE_BATCH).await
-    }
-
-    pub async fn preserve_parent_folder(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        preserve_empty_parent_folder_after_object_delete(self.storage, bucket, key).await
-    }
+    Ok(())
 }
 
 pub fn parent_folder_prefix_for_deleted_object(key: &str) -> Option<String> {
     if key.ends_with('/') {
         return None;
     }
-    key.rfind('/')
-        .map(|idx| key[..=idx].to_string())
-        .filter(|prefix| !prefix.is_empty())
+    key.rfind('/').map(|idx| key[..=idx].to_string())
 }
 
 pub async fn preserve_empty_parent_folder_after_object_delete(
@@ -146,12 +109,10 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
         return Ok(());
     };
 
-    let remaining = list_objects_all(storage, bucket, &parent_prefix).await?;
-
-    let parent_still_exists = remaining
-        .iter()
-        .any(|obj| obj.key == parent_prefix || obj.key.starts_with(&parent_prefix));
-    if parent_still_exists {
+    if !list_objects_all(storage, bucket, &parent_prefix)
+        .await?
+        .is_empty()
+    {
         return Ok(());
     }
 
@@ -263,13 +224,9 @@ fn build_presigned_url(
 
     let credential = format!("{}/{}/{}/s3/aws4_request", access_key, date_stamp, region);
 
-    const S3_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.')
-        .remove(b'~');
-    let encode =
-        |s: &str| -> String { percent_encoding::utf8_percent_encode(s, S3_ENCODE).to_string() };
+    let encode = |s: &str| -> String {
+        percent_encoding::utf8_percent_encode(s, signature_v4::S3_URI_ENCODE).to_string()
+    };
 
     let encoded_key: String = key
         .split('/')
@@ -298,18 +255,14 @@ fn build_presigned_url(
         path, canonical_qs, canonical_headers
     );
 
-    let scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
-    let canonical_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date, scope, canonical_hash
-    );
+    let string_to_sign =
+        signature_v4::build_string_to_sign(&canonical_request, &amz_date, &date_stamp, region);
 
     let signing_key = signature_v4::derive_signing_key(secret_key, &date_stamp, region);
-
-    let mut mac = HmacSha256::new_from_slice(&signing_key).unwrap();
-    mac.update(string_to_sign.as_bytes());
-    let signature = hex::encode(mac.finalize().into_bytes());
+    let signature = hex::encode(signature_v4::hmac_sha256(
+        &signing_key,
+        string_to_sign.as_bytes(),
+    ));
 
     format!(
         "{}://{}{}?{}&X-Amz-Signature={}",

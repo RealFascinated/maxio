@@ -183,7 +183,6 @@ impl CacheState {
 /// Key eviction also clears the companion `SigningKeyCache` so that a deactivated
 /// or deleted key stops working within one TTL window.
 pub struct CachingIamStore {
-    inner: Arc<dyn IamStore>,
     state: Arc<CacheState>,
     signing_keys: Arc<SigningKeyCache>,
 }
@@ -198,7 +197,7 @@ impl CachingIamStore {
     ) -> Self {
         Self {
             state: Arc::new(CacheState {
-                inner: Arc::clone(&inner),
+                inner,
                 ttl,
                 generation: Mutex::new(0),
                 keys: CoalescingCache::new(
@@ -209,7 +208,6 @@ impl CachingIamStore {
                 users: CoalescingCache::new(metrics.clone(), cache_name::IAM_USER, max_entries),
                 policies: CoalescingCache::new(metrics, cache_name::IAM_POLICIES, max_entries),
             }),
-            inner,
             signing_keys,
         }
     }
@@ -244,7 +242,7 @@ impl IamStore for CachingIamStore {
         &self,
         access_key_id: &str,
     ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(&self.state.inner);
         let owned_id = access_key_id.to_string();
         let loaded = self
             .state
@@ -277,7 +275,8 @@ impl IamStore for CachingIamStore {
         access_key_id: &str,
         secret_access_key: &str,
     ) -> Option<IamUser> {
-        self.inner
+        self.state
+            .inner
             .lookup_by_credentials(access_key_id, secret_access_key)
             .await
     }
@@ -287,7 +286,7 @@ impl IamStore for CachingIamStore {
     }
 
     async fn list_users(&self) -> Vec<IamUser> {
-        self.inner.list_users().await
+        self.state.inner.list_users().await
     }
 
     /// Only `user.username` is read: the load takes its own snapshot of the user, because the
@@ -318,29 +317,33 @@ impl IamStore for CachingIamStore {
     }
 
     async fn get_managed_policy(&self, name: &str) -> Option<ManagedPolicy> {
-        self.inner.get_managed_policy(name).await
+        self.state.inner.get_managed_policy(name).await
     }
 
     async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
-        self.inner.list_managed_policies().await
+        self.state.inner.list_managed_policies().await
     }
 
     async fn create_user(&self, username: &str) -> Result<IamUser, String> {
-        self.inner.create_user(username).await
+        self.state.inner.create_user(username).await
     }
 
     async fn delete_user(&self, username: &str) -> Result<(), String> {
-        let result = self.inner.delete_user(username).await;
+        let result = self.state.inner.delete_user(username).await;
         self.evict_all();
         result
     }
 
     async fn create_access_key(&self, username: &str) -> Result<AccessKey, String> {
-        self.inner.create_access_key(username).await
+        self.state.inner.create_access_key(username).await
     }
 
     async fn delete_access_key(&self, username: &str, access_key_id: &str) -> Result<(), String> {
-        let result = self.inner.delete_access_key(username, access_key_id).await;
+        let result = self
+            .state
+            .inner
+            .delete_access_key(username, access_key_id)
+            .await;
         self.evict_key(access_key_id);
         result
     }
@@ -352,6 +355,7 @@ impl IamStore for CachingIamStore {
         status: KeyStatus,
     ) -> Result<(), String> {
         let result = self
+            .state
             .inner
             .update_access_key_status(username, access_key_id, status)
             .await;
@@ -366,6 +370,7 @@ impl IamStore for CachingIamStore {
         document: PolicyDocumentRaw,
     ) -> Result<(), String> {
         let result = self
+            .state
             .inner
             .put_user_policy(username, policy_name, document)
             .await;
@@ -374,19 +379,31 @@ impl IamStore for CachingIamStore {
     }
 
     async fn delete_user_policy(&self, username: &str, policy_name: &str) -> Result<(), String> {
-        let result = self.inner.delete_user_policy(username, policy_name).await;
+        let result = self
+            .state
+            .inner
+            .delete_user_policy(username, policy_name)
+            .await;
         self.evict_user_policies(username);
         result
     }
 
     async fn attach_user_policy(&self, username: &str, policy_arn: &str) -> Result<(), String> {
-        let result = self.inner.attach_user_policy(username, policy_arn).await;
+        let result = self
+            .state
+            .inner
+            .attach_user_policy(username, policy_arn)
+            .await;
         self.evict_user_policies(username);
         result
     }
 
     async fn detach_user_policy(&self, username: &str, policy_arn: &str) -> Result<(), String> {
-        let result = self.inner.detach_user_policy(username, policy_arn).await;
+        let result = self
+            .state
+            .inner
+            .detach_user_policy(username, policy_arn)
+            .await;
         self.evict_user_policies(username);
         result
     }
@@ -396,11 +413,11 @@ impl IamStore for CachingIamStore {
         name: &str,
         document: PolicyDocumentRaw,
     ) -> Result<ManagedPolicy, String> {
-        self.inner.create_managed_policy(name, document).await
+        self.state.inner.create_managed_policy(name, document).await
     }
 
     async fn delete_managed_policy(&self, name: &str) -> Result<(), String> {
-        let result = self.inner.delete_managed_policy(name).await;
+        let result = self.state.inner.delete_managed_policy(name).await;
         self.evict_all();
         result
     }
@@ -411,7 +428,8 @@ impl IamStore for CachingIamStore {
         access_key_id: &str,
         secret_access_key: &str,
     ) -> Result<IamUser, String> {
-        self.inner
+        self.state
+            .inner
             .add_user_with_keys(username, access_key_id, secret_access_key)
             .await
     }
