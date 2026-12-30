@@ -58,10 +58,32 @@ pub async fn scan_orphaned_meta(
             }
         };
         if missing {
+            ensure_bucket_directory_exists(blobs, &reference.bucket).await?;
             orphans.push(reference);
         }
     }
     Ok(orphans)
+}
+
+/// Fails when a bucket directory is gone or unreadable, which usually means the data disk is not
+/// mounted. Every row in such a bucket then looks missing, so the scan must stop before any row
+/// is reported for deletion.
+async fn ensure_bucket_directory_exists(
+    blobs: &BlobStorage,
+    bucket: &str,
+) -> Result<(), StorageError> {
+    // BlobStorage keeps its buckets root private; any object path sits directly under the bucket dir.
+    let probe_path = blobs.object_path(bucket, "probe");
+    let bucket_dir = probe_path
+        .parent()
+        .expect("object paths are always nested under the bucket directory");
+    match tokio::fs::metadata(bucket_dir).await {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        _ => Err(StorageError::Io(std::io::Error::other(format!(
+            "bucket directory {} is missing or unreadable; is the data disk mounted?",
+            bucket_dir.display()
+        )))),
+    }
 }
 
 pub async fn delete_orphaned_meta(
