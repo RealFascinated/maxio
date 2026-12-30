@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::task::TaskTracker;
@@ -1357,6 +1357,147 @@ impl BlobStorage {
         }
         temp_removed
     }
+
+    /// Buckets dirs that can hold multipart upload directories: the object dir and, when
+    /// write-back caching is on, the cache's buckets dir where uploads are staged.
+    fn upload_base_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.buckets_dir.as_path())
+            .chain(self.cache.as_ref().map(|cache| cache.buckets_dir()))
+    }
+
+    /// `(bucket, upload_id)` pairs with a stale upload directory in any upload base dir. A pair is
+    /// only a candidate: the caller must confirm under the upload's lock that no row owns it.
+    pub async fn stale_upload_dir_candidates(
+        &self,
+        stale_before: SystemTime,
+    ) -> Vec<(String, String)> {
+        let mut candidates = BTreeSet::new();
+        for buckets_dir in self.upload_base_dirs() {
+            candidates.extend(list_stale_upload_dirs(buckets_dir, stale_before).await);
+        }
+        candidates.into_iter().collect()
+    }
+
+    /// Removes the upload directory of `(bucket, upload_id)` from each upload base dir where it is
+    /// still stale. Returns whether any directory was removed.
+    pub async fn remove_stale_upload_dirs(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+        stale_before: SystemTime,
+    ) -> bool {
+        let mut removed_any = false;
+        for buckets_dir in self.upload_base_dirs() {
+            let bucket_dir = buckets_dir.join(bucket);
+            let uploads_dir = bucket_dir.join(".uploads");
+            let upload_dir = uploads_dir.join(upload_id);
+            if !is_real_dir(&bucket_dir).await
+                || !is_real_dir(&uploads_dir).await
+                || !is_stale_upload_dir(&upload_dir, stale_before).await
+            {
+                continue;
+            }
+            match fs::remove_dir_all(&upload_dir).await {
+                Ok(()) => {
+                    removed_any = true;
+                    tracing::info!(
+                        "housekeeping: removed orphan upload {}",
+                        upload_dir.display()
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: failed to remove orphan upload {}: {}",
+                        upload_dir.display(),
+                        error
+                    );
+                }
+            }
+        }
+        removed_any
+    }
+}
+
+/// `(bucket, upload_id)` for each stale, well-named upload directory under `buckets_dir`.
+async fn list_stale_upload_dirs(
+    buckets_dir: &Path,
+    stale_before: SystemTime,
+) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let Ok(mut bucket_entries) = fs::read_dir(buckets_dir).await else {
+        return found;
+    };
+    while let Ok(Some(bucket_entry)) = bucket_entries.next_entry().await {
+        if !matches!(bucket_entry.file_type().await, Ok(ft) if ft.is_dir()) {
+            continue;
+        }
+        let Ok(bucket) = bucket_entry.file_name().into_string() else {
+            continue;
+        };
+        let uploads_dir = bucket_entry.path().join(".uploads");
+        if !is_real_dir(&uploads_dir).await {
+            continue;
+        }
+        let Ok(mut upload_entries) = fs::read_dir(&uploads_dir).await else {
+            continue;
+        };
+        while let Ok(Some(upload_entry)) = upload_entries.next_entry().await {
+            let Ok(upload_id) = upload_entry.file_name().into_string() else {
+                continue;
+            };
+            if is_upload_id(&upload_id)
+                && is_stale_upload_dir(&upload_entry.path(), stale_before).await
+            {
+                found.push((bucket.clone(), upload_id));
+            }
+        }
+    }
+    found
+}
+
+/// True for names `create_multipart_upload` generates: a random (v4) UUID in lowercase hyphenated
+/// form. Anything else in `.uploads` is not ours to remove.
+fn is_upload_id(name: &str) -> bool {
+    uuid::Uuid::parse_str(name).is_ok_and(|uuid| {
+        uuid.get_version() == Some(uuid::Version::Random) && uuid.to_string() == name
+    })
+}
+
+/// True when `path` is a real directory (not a symlink) and it and every direct entry were last
+/// modified before `stale_before`. Any read error, or an mtime in the future, means not stale.
+async fn is_stale_upload_dir(upload_dir: &Path, stale_before: SystemTime) -> bool {
+    let now = SystemTime::now();
+    let is_old = |metadata: &std::fs::Metadata| {
+        metadata
+            .modified()
+            .is_ok_and(|modified| modified < stale_before && modified <= now)
+    };
+    let Ok(dir_metadata) = fs::symlink_metadata(upload_dir).await else {
+        return false;
+    };
+    if !dir_metadata.is_dir() || !is_old(&dir_metadata) {
+        return false;
+    }
+    let Ok(mut entries) = fs::read_dir(upload_dir).await else {
+        return false;
+    };
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => match entry.metadata().await {
+                Ok(metadata) if is_old(&metadata) => {}
+                _ => return false,
+            },
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// True when `path` is a directory and not a symlink to one.
+async fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Removes each of `leaf_dirs` and its ancestors while they stay empty. Goes deepest first, so a

@@ -1,5 +1,7 @@
 use maxio::storage::ObjectSideRows;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 
 use crate::common::*;
 use diesel::sql_query;
@@ -440,6 +442,340 @@ async fn test_housekeeping_continues_past_failed_upload_abort() {
     let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
     assert!(uploads_dir.join(&failing_upload_id).exists());
     assert!(!uploads_dir.join(&other_upload_id).exists());
+}
+
+const ONE_HOUR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const TWO_HOURS: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
+/// Sets `path`'s own mtime to `age` ago. Call it on a directory only after its entries change.
+fn age_path(path: &Path, age: std::time::Duration) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// Ages every direct entry of `upload_dir`, then the directory itself.
+fn age_upload_dir(upload_dir: &Path, age: std::time::Duration) {
+    for entry in std::fs::read_dir(upload_dir).unwrap() {
+        age_path(&entry.unwrap().path(), age);
+    }
+    age_path(upload_dir, age);
+}
+
+/// Writes `<uploads_dir>/<name>` with one part file, all aged by `age`: a multipart directory
+/// with no database row, as an older version left it.
+fn create_aged_orphan_upload_dir(
+    uploads_dir: &Path,
+    name: &str,
+    age: std::time::Duration,
+) -> PathBuf {
+    let upload_dir = uploads_dir.join(name);
+    std::fs::create_dir_all(&upload_dir).unwrap();
+    std::fs::write(upload_dir.join("1"), b"orphan bytes").unwrap();
+    age_upload_dir(&upload_dir, age);
+    upload_dir
+}
+
+#[tokio::test]
+async fn test_housekeeping_removes_orphan_upload_dir_without_row() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+    let orphan_dir =
+        create_aged_orphan_upload_dir(&uploads_dir, &uuid::Uuid::new_v4().to_string(), ONE_HOUR);
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 1);
+    assert!(!orphan_dir.exists());
+    assert!(uploads_dir.exists());
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_recent_orphan_upload_dir() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+    let orphan_dir = create_aged_orphan_upload_dir(
+        &uploads_dir,
+        &uuid::Uuid::new_v4().to_string(),
+        std::time::Duration::from_secs(60),
+    );
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 0);
+    assert!(orphan_dir.exists());
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_orphan_upload_dir_with_recent_part() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    // The directory is aged last, so only the recent part differs from the stale entries.
+    let orphan_dir = tmp
+        .path()
+        .join("buckets/mp-bucket/.uploads")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&orphan_dir).unwrap();
+    std::fs::write(orphan_dir.join("1"), b"old part").unwrap();
+    age_path(&orphan_dir.join("1"), ONE_HOUR);
+    std::fs::write(orphan_dir.join("2"), b"recent part").unwrap();
+    age_path(&orphan_dir, ONE_HOUR);
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 0);
+    assert!(orphan_dir.exists());
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_aged_upload_dir_with_live_row_and_completes_it() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let upload = storage
+        .create_multipart_upload(
+            "mp-bucket",
+            "live.txt",
+            "text/plain",
+            None,
+            ObjectSideRows::default(),
+        )
+        .await
+        .unwrap();
+    let part = storage
+        .upload_part(
+            "mp-bucket",
+            &upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"live bytes".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let upload_dir = tmp
+        .path()
+        .join("buckets/mp-bucket/.uploads")
+        .join(&upload.upload_id);
+    age_upload_dir(&upload_dir, TWO_HOURS);
+
+    // The row is fresh, so only the directory's age makes it a candidate.
+    let (removed, _) = storage.housekeeping_sweep(chrono::Duration::hours(1)).await;
+
+    assert_eq!(removed, 0);
+    assert!(upload_dir.exists());
+    storage
+        .complete_multipart_upload(
+            "mp-bucket",
+            "live.txt",
+            &upload.upload_id,
+            &[(1, part.etag)],
+        )
+        .await
+        .unwrap();
+    let (mut body, _) = storage.get_object("mp-bucket", "live.txt").await.unwrap();
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"live bytes");
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_orphan_dir_when_row_exists_in_another_bucket() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+    create_multipart_bucket(&storage, "other-bucket").await;
+
+    let upload = storage
+        .create_multipart_upload(
+            "other-bucket",
+            "file.txt",
+            "text/plain",
+            None,
+            ObjectSideRows::default(),
+        )
+        .await
+        .unwrap();
+    // The row belongs to other-bucket, but its directory sits under mp-bucket.
+    let misplaced_dir = tmp
+        .path()
+        .join("buckets/mp-bucket/.uploads")
+        .join(&upload.upload_id);
+    std::fs::create_dir_all(misplaced_dir.parent().unwrap()).unwrap();
+    std::fs::rename(
+        tmp.path()
+            .join("buckets/other-bucket/.uploads")
+            .join(&upload.upload_id),
+        &misplaced_dir,
+    )
+    .unwrap();
+    age_upload_dir(&misplaced_dir, TWO_HOURS);
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 0);
+    assert!(misplaced_dir.exists());
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_orphan_dir_when_row_lookup_fails() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let real: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let plan = Arc::new(FaultPlan::default());
+    let meta: Arc<dyn MetadataStore> = Arc::new(FaultyMetadataStore {
+        inner: Arc::clone(&real),
+        plan: Arc::clone(&plan),
+        writer: real,
+    });
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(
+        BlobStorage::new(data_dir).await.unwrap(),
+        meta,
+    ));
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+    let orphan_dir =
+        create_aged_orphan_upload_dir(&uploads_dir, &uuid::Uuid::new_v4().to_string(), ONE_HOUR);
+
+    plan.fail_next_upload_lookup();
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+    assert_eq!(removed, 0);
+    assert!(orphan_dir.exists());
+
+    // The same directory goes once the lookup succeeds, so the failure was the only reason to keep it.
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+    assert_eq!(removed, 1);
+    assert!(!orphan_dir.exists());
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_entries_that_are_not_orphan_upload_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let database_url = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+
+    let uppercase_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let odd_dir_names = [
+        "not-an-upload",
+        ".maxio-tmp-leftover",
+        uppercase_id.as_str(),
+    ];
+    for name in odd_dir_names {
+        create_aged_orphan_upload_dir(&uploads_dir, name, ONE_HOUR);
+    }
+
+    let plain_file = uploads_dir.join(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&plain_file, b"not a dir").unwrap();
+    age_path(&plain_file, ONE_HOUR);
+
+    // The symlink's target is outside the buckets dir, so only the link could cause a removal.
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("keep.txt");
+    std::fs::write(&outside_file, b"keep bytes").unwrap();
+    age_upload_dir(&outside_dir, ONE_HOUR);
+    let symlink = uploads_dir.join(uuid::Uuid::new_v4().to_string());
+    std::os::unix::fs::symlink(&outside_dir, &symlink).unwrap();
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 0);
+    for name in odd_dir_names {
+        assert!(uploads_dir.join(name).is_dir());
+    }
+    assert!(plain_file.is_file());
+    assert!(symlink.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&outside_file).unwrap(), b"keep bytes");
+}
+
+#[tokio::test]
+async fn test_housekeeping_removes_orphan_upload_dir_in_write_back_cache() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
+    let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let database_url = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let cache = maxio::storage::cache::CacheLayer::new(
+        &cache_dir,
+        PathBuf::from(&data_dir).join("buckets"),
+        1024 * 1024 * 1024,
+        true,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    let blobs = BlobStorage::new(&data_dir)
+        .await
+        .unwrap()
+        .with_cache(Arc::new(cache));
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    // Uploads are staged in the cache's buckets dir when write-back is on.
+    let uploads_dir = PathBuf::from(&cache_dir).join("buckets/mp-bucket/.uploads");
+    let orphan_dir =
+        create_aged_orphan_upload_dir(&uploads_dir, &uuid::Uuid::new_v4().to_string(), ONE_HOUR);
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .await;
+
+    assert_eq!(removed, 1);
+    assert!(!orphan_dir.exists());
 }
 
 #[tokio::test]
