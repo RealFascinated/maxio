@@ -84,7 +84,7 @@ pub struct Config {
     #[arg(
         long,
         env = "MAXIO_OBJECT_READ_CACHE_MAX_ENTRIES",
-        default_value = "262144"
+        default_value = "524288"
     )]
     pub object_read_cache_max_entries: usize,
 
@@ -167,7 +167,7 @@ pub struct MemoryCacheLimits {
 impl Default for MemoryCacheLimits {
     fn default() -> Self {
         Self {
-            object_read_max_entries: 262_144,
+            object_read_max_entries: 524_288,
             bucket_max_entries: 10_000,
             multipart_max_entries: 32_768,
             signing_key_max_entries: 10_000,
