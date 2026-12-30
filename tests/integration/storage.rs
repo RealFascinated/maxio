@@ -427,6 +427,59 @@ async fn test_lifecycle_sweep_expires_current_objects() {
 }
 
 #[tokio::test]
+async fn test_lifecycle_sweep_expires_valid_keys_past_invalid_key() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    create_lifecycle_test_bucket(&storage, "lc-invalid-key", false).await;
+    storage
+        .put_bucket_lifecycle(
+            "lc-invalid-key",
+            vec![maxio::storage::LifecycleRule {
+                id: "expire".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+    for key in ["old-1.txt", "old-2.txt", "old-3.txt"] {
+        put_lifecycle_test_object(&storage, "lc-invalid-key", key).await;
+    }
+
+    // A stored key that fails validate_key sorts first ("../" < "old"), so it leads the page.
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    diesel::sql_query(
+        "UPDATE objects SET last_modified = NOW() - INTERVAL '2 days' WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'lc-invalid-key')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    diesel::sql_query(
+        "INSERT INTO objects (bucket_id, key, size, etag, content_type, last_modified, owner_id, owner_display_name) \
+         SELECT bucket_id, '../escape.txt', size, etag, content_type, last_modified, owner_id, owner_display_name \
+         FROM objects WHERE key = 'old-1.txt'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let deleted = storage.lifecycle_sweep().await.unwrap();
+    assert_eq!(deleted, 3);
+    for key in ["old-1.txt", "old-2.txt", "old-3.txt"] {
+        assert!(storage.head_object("lc-invalid-key", key).await.is_err());
+    }
+
+    let _postgres = postgres;
+}
+
+#[tokio::test]
 async fn test_lifecycle_sweep_expires_noncurrent_versions() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();

@@ -663,12 +663,22 @@ impl ObjectStorage {
             let Some(last_key) = keys.last().cloned() else {
                 break;
             };
+            // An invalid stored key would fail the whole batch, so it is left out here.
             let objects: Vec<BatchDeleteObject> = keys
                 .into_iter()
-                .filter(|key| rule_matches_prefix(task.rule, key))
-                .map(|key| BatchDeleteObject {
-                    key,
-                    version_id: None,
+                .filter_map(|key| {
+                    if let Err(error) = validate_key(&key) {
+                        tracing::warn!(
+                            bucket = %task.entry.bucket_name,
+                            key = %key,
+                            "lifecycle: expire object failed: {error}"
+                        );
+                        return None;
+                    }
+                    rule_matches_prefix(task.rule, &key).then_some(BatchDeleteObject {
+                        key,
+                        version_id: None,
+                    })
                 })
                 .collect();
             expired += self

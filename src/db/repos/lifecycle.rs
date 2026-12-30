@@ -8,7 +8,8 @@ use crate::db::DbContext;
 use crate::db::schema::{bucket_lifecycle_rules, buckets, object_versions, objects};
 use crate::storage::{LifecycleAction, LifecycleRule, StorageError, validate_bucket_name};
 
-use super::{db_err, escape_like, get_conn, resolve_bucket_id};
+use super::listing::prefix_upper_bound;
+use super::{db_err, get_conn, resolve_bucket_id};
 
 #[derive(Debug, Clone)]
 pub struct BucketLifecycleEntry {
@@ -143,9 +144,10 @@ pub async fn list_due_lifecycle_probes(
 
     let indexes: Vec<i32> = (0..probes.len()).map(|index| index as i32).collect();
     let bucket_ids: Vec<Uuid> = probes.iter().map(|probe| probe.bucket_id).collect();
-    let patterns: Vec<String> = probes
+    let lower_bounds: Vec<String> = probes.iter().map(|probe| probe.prefix.clone()).collect();
+    let upper_bounds: Vec<Option<String>> = probes
         .iter()
-        .map(|probe| format!("{}%", escape_like(&probe.prefix)))
+        .map(|probe| prefix_upper_bound(&probe.prefix))
         .collect();
     let cutoffs: Vec<DateTime<Utc>> = probes.iter().map(|probe| probe.cutoff).collect();
     let noncurrent: Vec<bool> = probes
@@ -156,7 +158,10 @@ pub async fn list_due_lifecycle_probes(
     let rows: Vec<DueProbeRow> = diesel::sql_query(DUE_PROBES_SQL)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Integer>, _>(indexes)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(bucket_ids)
-        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(patterns)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(lower_bounds)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>, _>(
+            upper_bounds,
+        )
         .bind::<diesel::sql_types::Array<diesel::sql_types::Timestamptz>, _>(cutoffs)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Bool>, _>(noncurrent)
         .load(&mut conn)
@@ -169,13 +174,26 @@ pub async fn list_due_lifecycle_probes(
         .collect())
 }
 
-/// Probe rows are unnested from parallel arrays. `CASE` keeps the two EXISTS checks apart so
-/// each probe only touches the table its target expires from.
+/// Probe rows are unnested from parallel arrays. Each probe's key range is
+/// `key >= lower_bound AND key < upper_bound` so the `(bucket_id, key)` index bounds the scan.
+/// A NULL `upper_bound` (no finite upper bound) gets its own EXISTS branch: an `OR` with the upper
+/// bound would stop the planner from using it. `CASE` also keeps the two targets apart so each
+/// probe only touches the table it expires from.
 const DUE_PROBES_SQL: &str = "
 SELECT probe.probe_index
-FROM unnest($1::int4[], $2::uuid[], $3::text[], $4::timestamptz[], $5::bool[])
-    AS probe(probe_index, bucket_id, pattern, cutoff, noncurrent)
+FROM unnest($1::int4[], $2::uuid[], $3::text[], $4::text[], $5::timestamptz[], $6::bool[])
+    AS probe(probe_index, bucket_id, lower_bound, upper_bound, cutoff, noncurrent)
 WHERE CASE
+    WHEN probe.noncurrent AND probe.upper_bound IS NULL THEN EXISTS (
+        SELECT 1 FROM object_versions v
+        WHERE v.bucket_id = probe.bucket_id
+          AND v.is_current = FALSE
+          AND v.is_delete_marker = FALSE
+          AND v.is_folder_marker = FALSE
+          AND v.noncurrent_since IS NOT NULL
+          AND v.noncurrent_since < probe.cutoff
+          AND v.key >= probe.lower_bound COLLATE \"C\"
+    )
     WHEN probe.noncurrent THEN EXISTS (
         SELECT 1 FROM object_versions v
         WHERE v.bucket_id = probe.bucket_id
@@ -184,7 +202,16 @@ WHERE CASE
           AND v.is_folder_marker = FALSE
           AND v.noncurrent_since IS NOT NULL
           AND v.noncurrent_since < probe.cutoff
-          AND v.key LIKE probe.pattern
+          AND v.key >= probe.lower_bound COLLATE \"C\"
+          AND v.key < probe.upper_bound COLLATE \"C\"
+    )
+    WHEN probe.upper_bound IS NULL THEN EXISTS (
+        SELECT 1 FROM objects o
+        WHERE o.bucket_id = probe.bucket_id
+          AND o.last_modified < probe.cutoff
+          AND o.is_delete_marker = FALSE
+          AND o.is_folder_marker = FALSE
+          AND o.key >= probe.lower_bound COLLATE \"C\"
     )
     ELSE EXISTS (
         SELECT 1 FROM objects o
@@ -192,7 +219,8 @@ WHERE CASE
           AND o.last_modified < probe.cutoff
           AND o.is_delete_marker = FALSE
           AND o.is_folder_marker = FALSE
-          AND o.key LIKE probe.pattern
+          AND o.key >= probe.lower_bound COLLATE \"C\"
+          AND o.key < probe.upper_bound COLLATE \"C\"
     )
 END";
 
@@ -215,8 +243,10 @@ pub async fn list_expired_current_objects(
         .into_boxed();
 
     if !prefix.is_empty() {
-        let pattern = format!("{}%", escape_like(prefix));
-        query = query.filter(objects::key.like(pattern));
+        query = query.filter(objects::key.ge(prefix.to_string()));
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            query = query.filter(objects::key.lt(upper));
+        }
     }
     if let Some(start_after) = start_after {
         query = query.filter(objects::key.gt(start_after));
@@ -249,8 +279,10 @@ pub async fn list_expired_noncurrent_versions(
         .into_boxed();
 
     if !prefix.is_empty() {
-        let pattern = format!("{}%", escape_like(prefix));
-        query = query.filter(object_versions::key.like(pattern));
+        query = query.filter(object_versions::key.ge(prefix.to_string()));
+        if let Some(upper) = prefix_upper_bound(prefix) {
+            query = query.filter(object_versions::key.lt(upper));
+        }
     }
 
     let rows: Vec<(String, String)> = query
