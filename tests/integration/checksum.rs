@@ -11,7 +11,7 @@ fn checksum_b64(data: &[u8], algo: ChecksumAlgorithm) -> String {
 }
 
 #[tokio::test]
-async fn test_put_object_crc32_checksum_roundtrip() {
+async fn test_put_object_checksum_roundtrip() {
     let base_url = start_server().await;
     let bucket = "checksum-bucket";
     let data = b"checksum test data";
@@ -23,34 +23,41 @@ async fn test_put_object_crc32_checksum_roundtrip() {
         200
     );
 
-    let crc32 = checksum_b64(data, ChecksumAlgorithm::CRC32);
-    let put = s3_request_with_headers(
-        "PUT",
-        &format!("{}/{bucket}/checksum.txt", base_url),
-        data.to_vec(),
-        vec![
-            ("x-amz-checksum-algorithm", "CRC32"),
-            ("x-amz-checksum-crc32", &crc32),
-        ],
-    )
-    .await;
-    assert_eq!(put.status(), 200);
+    let algorithms = [
+        (ChecksumAlgorithm::CRC32, "CRC32", "x-amz-checksum-crc32"),
+        (ChecksumAlgorithm::SHA256, "SHA256", "x-amz-checksum-sha256"),
+        (
+            ChecksumAlgorithm::CRC64NVME,
+            "CRC64NVME",
+            "x-amz-checksum-crc64nvme",
+        ),
+    ];
+    for (algorithm, algorithm_name, checksum_header) in algorithms {
+        let checksum = checksum_b64(data, algorithm);
+        let object_url = format!("{}/{bucket}/checksum-{algorithm_name}.txt", base_url);
+        let put = s3_request_with_headers(
+            "PUT",
+            &object_url,
+            data.to_vec(),
+            vec![
+                ("x-amz-checksum-algorithm", algorithm_name),
+                (checksum_header, &checksum),
+            ],
+        )
+        .await;
+        assert_eq!(put.status(), 200, "{algorithm_name}");
 
-    let head = s3_request(
-        "HEAD",
-        &format!("{}/{bucket}/checksum.txt", base_url),
-        vec![],
-    )
-    .await;
-    assert_eq!(head.status(), 200);
-    assert_eq!(
-        head.headers()
-            .get("x-amz-checksum-crc32")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        crc32
-    );
+        let head = s3_request("HEAD", &object_url, vec![]).await;
+        assert_eq!(head.status(), 200);
+        assert_eq!(
+            head.headers()
+                .get(checksum_header)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            checksum
+        );
+    }
 }
 
 #[tokio::test]

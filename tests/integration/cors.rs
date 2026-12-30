@@ -182,7 +182,6 @@ async fn test_cors_normal_request_gets_headers() {
 
     assert_eq!(resp.status(), 200);
     let headers = resp.headers();
-    assert!(headers.contains_key("access-control-allow-origin"));
     assert_eq!(
         headers
             .get("access-control-allow-origin")

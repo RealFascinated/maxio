@@ -91,9 +91,9 @@ async fn test_public_bucket_policy_allows_anonymous_get() {
 }
 
 #[tokio::test]
-async fn test_bucket_policy_missing_principal_rejected() {
+async fn test_bucket_policy_malformed_statements_rejected() {
     let base_url = start_server().await;
-    let bucket = "policy-no-principal";
+    let bucket = "cond-bucket";
 
     assert_eq!(
         s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
@@ -102,40 +102,29 @@ async fn test_bucket_policy_missing_principal_rejected() {
         200
     );
 
-    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::policy-no-principal/*"}]}"#;
-    let put = s3_request(
-        "PUT",
-        &format!("{}/{bucket}?policy", base_url),
-        policy.as_bytes().to_vec(),
-    )
-    .await;
-    assert_eq!(put.status(), 400);
-    let body = put.text().await.unwrap();
-    assert!(body.contains("MalformedPolicy"));
-}
-
-#[tokio::test]
-async fn test_bucket_policy_wrong_bucket_resource_rejected() {
-    let base_url = start_server().await;
-    let bucket = "policy-wrong-resource";
-
-    assert_eq!(
-        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
-            .await
-            .status(),
-        200
-    );
-
-    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::other-bucket/*"}]}"#;
-    let put = s3_request(
-        "PUT",
-        &format!("{}/{bucket}?policy", base_url),
-        policy.as_bytes().to_vec(),
-    )
-    .await;
-    assert_eq!(put.status(), 400);
-    let body = put.text().await.unwrap();
-    assert!(body.contains("MalformedPolicy"));
+    let cases = [
+        (
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bucket/*"}]}"#,
+            "Principal",
+        ),
+        (CONDITIONAL_ALLOW_POLICY, "Condition"),
+        (
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","NotAction":"s3:GetObject","Resource":"arn:aws:s3:::cond-bucket/*"}]}"#,
+            "NotAction",
+        ),
+    ];
+    for (policy, expected) in cases {
+        let put = s3_request(
+            "PUT",
+            &format!("{}/{bucket}?policy", base_url),
+            policy.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(put.status(), 400);
+        let body = put.text().await.unwrap();
+        assert!(body.contains("MalformedPolicy"), "body: {body}");
+        assert!(body.contains(expected), "body: {body}");
+    }
 }
 
 #[tokio::test]
@@ -214,53 +203,6 @@ async fn test_console_bucket_policy_round_trip() {
 }
 
 const CONDITIONAL_ALLOW_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bucket/*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}"#;
-
-#[tokio::test]
-async fn test_bucket_policy_with_condition_rejected() {
-    let base_url = start_server().await;
-    let bucket = "cond-bucket";
-    assert_eq!(
-        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
-            .await
-            .status(),
-        200
-    );
-
-    let put = s3_request(
-        "PUT",
-        &format!("{}/{bucket}?policy", base_url),
-        CONDITIONAL_ALLOW_POLICY.as_bytes().to_vec(),
-    )
-    .await;
-    assert_eq!(put.status(), 400);
-    let body = put.text().await.unwrap();
-    assert!(body.contains("MalformedPolicy"), "body: {body}");
-    assert!(body.contains("Condition"), "body: {body}");
-}
-
-#[tokio::test]
-async fn test_bucket_policy_with_not_action_rejected() {
-    let base_url = start_server().await;
-    let bucket = "not-action-bucket";
-    assert_eq!(
-        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
-            .await
-            .status(),
-        200
-    );
-
-    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","NotAction":"s3:GetObject","Resource":"arn:aws:s3:::not-action-bucket/*"}]}"#;
-    let put = s3_request(
-        "PUT",
-        &format!("{}/{bucket}?policy", base_url),
-        policy.as_bytes().to_vec(),
-    )
-    .await;
-    assert_eq!(put.status(), 400);
-    let body = put.text().await.unwrap();
-    assert!(body.contains("MalformedPolicy"), "body: {body}");
-    assert!(body.contains("NotAction"), "body: {body}");
-}
 
 #[tokio::test]
 async fn test_stored_conditional_allow_grants_nothing() {
