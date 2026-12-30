@@ -242,27 +242,21 @@ pub async fn apply_create_bucket_acl(
     Ok(())
 }
 
-pub async fn apply_put_object_acl(
+/// Parses the canned ACL a PUT asks for. The caller stores it with the object's row, so a bad
+/// header fails the request before anything is written.
+pub async fn put_object_acl_from_headers(
     state: &AppState,
     bucket: &str,
-    key: &str,
     headers: &HeaderMap,
     owner_id: &str,
     owner_display_name: &str,
-) -> Result<(), S3Error> {
+) -> Result<Option<Acl>, S3Error> {
     let ctx = load_bucket_auth(state, bucket).await?;
-    if let Some(acl) = parse_canned_acl_header(
+    parse_canned_acl_header(
         headers,
         owner_id,
         owner_display_name,
         Some(&ctx.owner_id),
         Some(&ctx.owner_display_name),
-    )? {
-        state
-            .storage
-            .put_object_acl(bucket, key, acl)
-            .await
-            .map_err(S3Error::internal)?;
-    }
-    Ok(())
+    )
 }

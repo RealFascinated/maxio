@@ -1,3 +1,4 @@
+use maxio::storage::ObjectSideRows;
 use std::sync::Arc;
 
 use crate::common::*;
@@ -44,6 +45,7 @@ async fn test_list_objects_page_db_pagination() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -119,6 +121,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -134,6 +137,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -149,6 +153,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -231,6 +236,7 @@ async fn test_put_rollback_when_publish_fails() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await;
     assert!(matches!(put_err, Err(maxio::storage::StorageError::Io(_))));
@@ -501,6 +507,7 @@ async fn test_orphan_meta_scan_and_delete() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -594,6 +601,7 @@ async fn put_orphan_test_bytes(storage: &ObjectStorage, bucket: &str, key: &str,
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -901,6 +909,7 @@ async fn test_lifecycle_sweep_expires_current_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -977,6 +986,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -992,6 +1002,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1170,6 +1181,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1185,6 +1197,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1213,6 +1226,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1375,6 +1389,7 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1390,6 +1405,7 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -1466,6 +1482,7 @@ async fn test_batch_rollback_keeps_read_cache_consistent() {
                     None,
                     None,
                     Default::default(),
+                    ObjectSideRows::default(),
                 )
                 .await
                 .unwrap();
@@ -1613,6 +1630,7 @@ async fn put_lifecycle_test_object(
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();

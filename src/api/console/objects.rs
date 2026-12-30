@@ -1,3 +1,4 @@
+use crate::storage::ObjectSideRows;
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -5,6 +6,7 @@ use axum::{
     response::IntoResponse,
 };
 use futures::TryStreamExt;
+use std::collections::HashSet;
 
 use crate::server::AppState;
 use crate::storage::batch_delete_keys;
@@ -14,7 +16,8 @@ use super::access::{console_bucket_check, console_object_check};
 use super::error::{ConsoleError, storage_error_response};
 use super::service::{
     CONSOLE_DELETE_BATCH, PresignContext, delete_object, ensure_bucket, folder_delete_stats,
-    get_object, normalize_folder_prefix, preserve_empty_parent_folder_after_object_delete,
+    get_object, normalize_folder_prefix, parent_folder_prefix_for_deleted_object,
+    preserve_empty_parent_folder_after_object_delete,
 };
 use super::session::{ConsoleSession, session_signing_credentials};
 use super::types::{
@@ -154,6 +157,7 @@ pub async fn upload_object(
             None,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
     {
@@ -294,7 +298,16 @@ pub async fn delete_objects_api(
             Err(e) => return storage_error_response(e),
         };
 
+    // The parent-folder check only depends on the parent prefix, so one representative
+    // key per folder is enough; this avoids repeating the same queries for every key.
+    let mut checked_parent_prefixes = HashSet::new();
     for key in &outcome.succeeded {
+        let Some(parent_prefix) = parent_folder_prefix_for_deleted_object(key) else {
+            continue;
+        };
+        if !checked_parent_prefixes.insert(parent_prefix) {
+            continue;
+        }
         if let Err(e) =
             preserve_empty_parent_folder_after_object_delete(state.storage.as_ref(), &bucket, key)
                 .await
@@ -347,6 +360,7 @@ pub async fn create_folder(
             None,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
     {

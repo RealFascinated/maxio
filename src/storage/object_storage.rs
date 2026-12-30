@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio_util::task::TaskTracker;
 
+use super::ObjectSideRows;
 use super::blob::{
     BlobStorage, TempPathGuard, canonical_key, is_canonical_key, key_segments,
     publish_file_over_previous, validate_key, validate_new_key, validate_upload_id,
@@ -315,7 +316,7 @@ impl ObjectStorage {
             != crate::storage::VersioningState::Unversioned)
     }
 
-    fn now_ts() -> String {
+    pub(super) fn now_ts() -> String {
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
@@ -326,7 +327,7 @@ impl ObjectStorage {
     /// and the row write, nor leave the previous file unrestored. The version id and
     /// `last_modified` are assigned here under the key lock, because they must match the bucket
     /// state and the null version the write replaces.
-    async fn finalize_written_object(
+    pub(super) async fn finalize_written_object(
         &self,
         bucket: &str,
         key: &str,
@@ -572,6 +573,7 @@ impl ObjectStorage {
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
         declared: &DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError> {
         validate_bucket_name(bucket)?;
         validate_new_key(key)?;
@@ -590,12 +592,12 @@ impl ObjectStorage {
                 last_modified: last_modified.clone(),
                 owner_id: prep.owner_id.clone(),
                 owner_display_name: prep.owner_display_name.clone(),
-                acl: None,
+                acl: side_rows.acl,
                 version_id: None,
                 is_delete_marker: false,
                 checksum_algorithm: None,
                 checksum_value: None,
-                tags: None,
+                tags: side_rows.tags,
                 part_sizes: None,
                 compressed_size: None,
             };
@@ -649,12 +651,12 @@ impl ObjectStorage {
             last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
-            acl: None,
+            acl: side_rows.acl,
             version_id: None,
             is_delete_marker: false,
             checksum_algorithm: written.checksum_algorithm,
             checksum_value: written.checksum_value.clone(),
-            tags: None,
+            tags: side_rows.tags,
             part_sizes: None,
             compressed_size: written.compressed_size,
         };
@@ -1685,6 +1687,34 @@ impl Storage for ObjectStorage {
         self.meta.fetch_bucket_auth_context(bucket).await
     }
 
+    async fn copy_stored_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        destination_bucket: &str,
+        destination_key: &str,
+        content_type: Option<&str>,
+        requested_checksum: Option<ChecksumAlgorithm>,
+    ) -> Result<Option<PutResult>, StorageError> {
+        let t = std::time::Instant::now();
+        let result = self
+            .copy_stored_object_inner(
+                source_bucket,
+                source_key,
+                source_version_id,
+                destination_bucket,
+                destination_key,
+                content_type,
+                requested_checksum,
+            )
+            .await;
+        if let Ok(Some(put)) = &result {
+            self.record("put_object", t.elapsed(), put.size);
+        }
+        result
+    }
+
     async fn put_object(
         &self,
         bucket: &str,
@@ -1694,6 +1724,7 @@ impl Storage for ObjectStorage {
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
         declared: DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
         let result = self
@@ -1705,6 +1736,7 @@ impl Storage for ObjectStorage {
                 checksum,
                 content_length,
                 &declared,
+                side_rows,
             )
             .await;
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);

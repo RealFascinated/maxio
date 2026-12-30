@@ -1,3 +1,4 @@
+use maxio::storage::ObjectSideRows;
 use std::sync::Arc;
 
 use maxio::api::console::{
@@ -98,6 +99,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -110,6 +112,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -122,6 +125,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -160,6 +164,7 @@ async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
             .unwrap();
@@ -196,6 +201,7 @@ async fn deleting_last_console_file_preserves_parent_folder_marker() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -231,6 +237,7 @@ async fn deleting_folder_marker_does_not_recreate_it() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -291,6 +298,7 @@ async fn batch_delete_keys_removes_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -303,6 +311,7 @@ async fn batch_delete_keys_removes_objects() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
