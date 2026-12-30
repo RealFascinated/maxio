@@ -772,3 +772,70 @@ async fn test_console_delete_keeps_parent_folder_until_last_child_removed() {
         "empty parent folder must be preserved as a marker"
     );
 }
+
+#[tokio::test]
+async fn test_console_bulk_delete_preserves_each_emptied_folder() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/bulk-folder-bucket", base_url), vec![]).await;
+    for key in [
+        "folder-a/one.txt",
+        "folder-a/two.txt",
+        "folder-b/nested/three.txt",
+        "folder-c/keep.txt",
+        "root.txt",
+    ] {
+        s3_request(
+            "PUT",
+            &format!("{}/bulk-folder-bucket/{}", base_url, key),
+            b"data".to_vec(),
+        )
+        .await;
+    }
+
+    let session = console_login(&base_url).await;
+
+    let resp = client()
+        .post(format!(
+            "{}/api/buckets/bulk-folder-bucket/objects/delete",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .json(&serde_json::json!({
+            "keys": [
+                "folder-a/one.txt",
+                "folder-a/two.txt",
+                "folder-b/nested/three.txt",
+                "root.txt"
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    for emptied_folder in ["folder-a/", "folder-b/nested/"] {
+        let resp = s3_request(
+            "HEAD",
+            &format!("{}/bulk-folder-bucket/{}", base_url, emptied_folder),
+            vec![],
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "emptied folder {emptied_folder} must be preserved as a marker"
+        );
+    }
+
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/bulk-folder-bucket/folder-c/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        404,
+        "folder with remaining children must not get a marker"
+    );
+}
