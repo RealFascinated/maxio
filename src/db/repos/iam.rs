@@ -223,12 +223,7 @@ impl IamRepo {
         }
 
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = diesel::select(diesel::dsl::exists(
-            iam_users::table.filter(iam_users::username.eq(username)),
-        ))
-        .get_result::<bool>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        let exists = user_exists(&mut conn, username).await?;
 
         if exists {
             return Err(format!("user already exists: {username}"));
@@ -278,29 +273,13 @@ impl IamRepo {
         };
 
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = diesel::select(diesel::dsl::exists(
-            iam_users::table.filter(iam_users::username.eq(username)),
-        ))
-        .get_result::<bool>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        let exists = user_exists(&mut conn, username).await?;
 
         if !exists {
             return Err(format!("user not found: {username}"));
         }
 
-        diesel::insert_into(iam_access_keys::table)
-            .values((
-                iam_access_keys::access_key_id.eq(&key.access_key_id),
-                iam_access_keys::user_username.eq(username),
-                iam_access_keys::secret_access_key.eq(&key.secret_access_key),
-                iam_access_keys::status.eq("Active"),
-                iam_access_keys::created_at
-                    .eq(parse_ts(&key.created_at).map_err(|e| e.to_string())?),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| e.to_string())?;
+        insert_access_key(&mut conn, username, &key).await?;
 
         Ok(key)
     }
@@ -361,12 +340,7 @@ impl IamRepo {
         document: PolicyDocumentRaw,
     ) -> Result<(), String> {
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = diesel::select(diesel::dsl::exists(
-            iam_users::table.filter(iam_users::username.eq(username)),
-        ))
-        .get_result::<bool>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        let exists = user_exists(&mut conn, username).await?;
 
         if !exists {
             return Err(format!("user not found: {username}"));
@@ -426,14 +400,7 @@ impl IamRepo {
 
         let policy_name = policy_name.ok_or_else(|| format!("policy not found: {policy_arn}"))?;
 
-        let user_exists = diesel::select(diesel::dsl::exists(
-            iam_users::table.filter(iam_users::username.eq(username)),
-        ))
-        .get_result::<bool>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        if !user_exists {
+        if !user_exists(&mut conn, username).await? {
             return Err(format!("user not found: {username}"));
         }
 
@@ -552,24 +519,46 @@ impl IamRepo {
         };
 
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        diesel::insert_into(iam_access_keys::table)
-            .values((
-                iam_access_keys::access_key_id.eq(&key.access_key_id),
-                iam_access_keys::user_username.eq(username),
-                iam_access_keys::secret_access_key.eq(&key.secret_access_key),
-                iam_access_keys::status.eq("Active"),
-                iam_access_keys::created_at
-                    .eq(parse_ts(&key.created_at).map_err(|e| e.to_string())?),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| e.to_string())?;
+        insert_access_key(&mut conn, username, &key).await?;
 
         self.get_user(username)
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "user not found".into())
     }
+}
+
+/// Whether an IAM user named `username` exists.
+async fn user_exists(
+    conn: &mut diesel_async::AsyncPgConnection,
+    username: &str,
+) -> Result<bool, String> {
+    diesel::select(diesel::dsl::exists(
+        iam_users::table.filter(iam_users::username.eq(username)),
+    ))
+    .get_result::<bool>(conn)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Inserts an active access key owned by `username`.
+async fn insert_access_key(
+    conn: &mut diesel_async::AsyncPgConnection,
+    username: &str,
+    key: &AccessKey,
+) -> Result<(), String> {
+    diesel::insert_into(iam_access_keys::table)
+        .values((
+            iam_access_keys::access_key_id.eq(&key.access_key_id),
+            iam_access_keys::user_username.eq(username),
+            iam_access_keys::secret_access_key.eq(&key.secret_access_key),
+            iam_access_keys::status.eq("Active"),
+            iam_access_keys::created_at.eq(parse_ts(&key.created_at).map_err(|e| e.to_string())?),
+        ))
+        .execute(conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Loads IAM users with their access keys, inline policies and attached policy ARNs.
@@ -773,14 +762,6 @@ async fn store_managed_policy_statements(
     policy_name: &str,
     document: &PolicyDocumentRaw,
 ) -> Result<(), String> {
-    diesel::delete(
-        iam_managed_policy_statements::table
-            .filter(iam_managed_policy_statements::policy_name.eq(policy_name)),
-    )
-    .execute(conn)
-    .await
-    .map_err(|e| e.to_string())?;
-
     for stmt in &document.statement {
         diesel::insert_into(iam_managed_policy_statements::table)
             .values((
