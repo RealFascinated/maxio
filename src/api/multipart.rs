@@ -382,64 +382,29 @@ pub(super) fn map_storage_err(err: StorageError) -> S3Error {
 }
 
 fn parse_complete_parts(xml: &str) -> Result<Vec<(u32, String)>, S3Error> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let request: CompleteMultipartUploadRequest =
+        quick_xml::de::from_str(xml).map_err(|_| S3Error::malformed_xml())?;
 
-    let mut parts = Vec::new();
-    let mut in_part = false;
-    let mut in_part_number = false;
-    let mut in_etag = false;
-    let mut part_number: Option<u32> = None;
-    let mut etag: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                "Part" => {
-                    in_part = true;
-                    part_number = None;
-                    etag = None;
-                }
-                "PartNumber" if in_part => in_part_number = true,
-                "ETag" if in_part => in_etag = true,
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_part_number {
-                    let value = e.xml10_content().into_owned();
-                    part_number = Some(
-                        value
-                            .parse::<u32>()
-                            .map_err(|_| S3Error::invalid_part("invalid part number"))?,
-                    );
-                    in_part_number = false;
-                } else if in_etag {
-                    let value = e.xml10_content().into_owned();
-                    let normalized = if value.starts_with('"') && value.ends_with('"') {
-                        value
-                    } else {
-                        format!("\"{}\"", value)
-                    };
-                    etag = Some(normalized);
-                    in_etag = false;
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                "PartNumber" => in_part_number = false,
-                "ETag" => in_etag = false,
-                "Part" => {
-                    let n = part_number.ok_or_else(S3Error::malformed_xml)?;
-                    let tag = etag.clone().ok_or_else(S3Error::malformed_xml)?;
-                    parts.push((n, tag));
-                    in_part = false;
-                }
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Eof) => break,
-            Err(_) => return Err(S3Error::malformed_xml()),
-            _ => {}
-        }
-    }
-
-    Ok(parts)
+    request
+        .children
+        .into_iter()
+        .filter_map(|child| match child {
+            CompleteChild::Part(part) => Some(part),
+            CompleteChild::Other => None,
+        })
+        .map(|part| {
+            let part_number = part
+                .part_number
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| S3Error::invalid_part("invalid part number"))?;
+            let etag = part.etag.trim();
+            let etag = if etag.starts_with('"') && etag.ends_with('"') {
+                etag.to_string()
+            } else {
+                format!("\"{}\"", etag)
+            };
+            Ok((part_number, etag))
+        })
+        .collect()
 }

@@ -4,6 +4,7 @@ use crate::common::*;
 use diesel::sql_query;
 use diesel_async::RunQueryDsl;
 use maxio::storage::blob::BlobStorage;
+use maxio::storage::compression_job::{CompressionPhase, CompressionState};
 use maxio::storage::{MetadataStore, PgMetadataStore};
 use tempfile::TempDir;
 
@@ -533,6 +534,106 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
             .is_err()
     );
     assert!(storage.head_object("lc-nc-bucket", "obj.txt").await.is_ok());
+
+    let _postgres = postgres;
+}
+
+async fn collect_version_candidates(meta: &dyn MetadataStore, limit: i64) -> Vec<(String, String)> {
+    let mut state = CompressionState {
+        phase: CompressionPhase::Versions,
+        ..Default::default()
+    };
+    let mut collected = Vec::new();
+    loop {
+        let page = meta
+            .list_compression_candidates("paging-bucket", &state, limit)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        state.cursor_key = Some(last.key.clone());
+        state.cursor_version = last.version_id.clone();
+        collected.extend(
+            page.into_iter()
+                .map(|candidate| (candidate.key, candidate.version_id.unwrap())),
+        );
+    }
+    collected
+}
+
+#[tokio::test]
+async fn test_compression_versions_paging_visits_each_candidate_once() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: "paging-bucket".to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: true,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+
+    // Shared prefixes, a key that is a prefix of another, unicode, and versions whose
+    // text order differs from numeric order ("v10" < "v2").
+    let keys = [
+        "docs/a.txt",
+        "docs/a.txt.bak",
+        "docs/ü/naïve.txt",
+        "shared/prefix/one",
+        "shared/prefix/one/two",
+        "shared/prefix/two",
+        "日本語/ファイル.txt",
+        "z",
+    ];
+    let version_ids = ["v1", "v10", "v2"];
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    {
+        let mut conn = pool.get().await.unwrap();
+        for key in keys {
+            for version_id in version_ids {
+                sql_query(
+                    "INSERT INTO object_versions (bucket_id, key, version_id, size, etag, \
+                     content_type, last_modified, owner_id, owner_display_name, is_current) \
+                     SELECT id, $1, $2, 4096, '\"x\"', 'text/plain', NOW(), 'maxioadmin', \
+                     'maxioadmin', false FROM buckets WHERE name = 'paging-bucket'",
+                )
+                .bind::<diesel::sql_types::Text, _>(key)
+                .bind::<diesel::sql_types::Text, _>(version_id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let everything = collect_version_candidates(meta.as_ref(), 1000).await;
+    assert_eq!(everything.len(), keys.len() * version_ids.len());
+    for limit in [1, 2, 7] {
+        assert_eq!(
+            collect_version_candidates(meta.as_ref(), limit).await,
+            everything,
+            "paging with limit {limit}"
+        );
+    }
 
     let _postgres = postgres;
 }
