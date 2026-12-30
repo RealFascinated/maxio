@@ -24,7 +24,7 @@
 	data-slot="dropdown-menu-item"
 	class={cn(
 		"flex h-7 cursor-pointer items-center gap-2 rounded-control px-2 text-sm outline-none select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted-foreground",
-		variant === "destructive" && "text-danger data-[highlighted]:bg-hover [&_svg]:text-danger",
+		variant === "destructive" && "text-danger [&_svg]:text-danger",
 		className
 	)}
 	{...restProps}
