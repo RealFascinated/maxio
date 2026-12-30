@@ -473,6 +473,290 @@ async fn blob_unlink_objects_batch_prunes_empty_parent_dirs() {
     );
 }
 
+/// Writes `payload` to `key` through the temp-then-publish path that PutObject uses.
+async fn put_blob(
+    blobs: &BlobStorage,
+    bucket: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<(), maxio::storage::StorageError> {
+    let written = blobs
+        .write_flat_object_temp(
+            bucket,
+            key,
+            Box::pin(std::io::Cursor::new(payload.to_vec())),
+            None,
+            Some(payload.len() as u64),
+            Compression::None,
+        )
+        .await?;
+    BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await
+}
+
+#[tokio::test]
+async fn blob_put_after_single_delete_in_same_folder_succeeds() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    // Deleting the folder's only object prunes `p/`; the next PUT must recreate it.
+    blobs.unlink_object("bucket", "p/a").await.unwrap();
+
+    put_blob(&blobs, "bucket", "p/b", b"second").await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p/b"))
+            .await
+            .unwrap(),
+        b"second"
+    );
+}
+
+#[tokio::test]
+async fn blob_put_after_batch_delete_in_same_folder_succeeds() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    blobs
+        .unlink_objects_batch("bucket", &["p/a".to_string()], 4)
+        .await
+        .unwrap();
+
+    put_blob(&blobs, "bucket", "p/b", b"second").await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p/b"))
+            .await
+            .unwrap(),
+        b"second"
+    );
+}
+
+#[tokio::test]
+async fn blob_put_after_versioned_delete_in_same_folder_succeeds() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    let object_path = blobs.object_path("bucket", "p/a");
+    blobs
+        .archive_version("bucket", "p/a", "v1", &object_path)
+        .await
+        .unwrap();
+    blobs.unlink_object("bucket", "p/a").await.unwrap();
+    blobs
+        .unlink_version_blobs("bucket", "p/a", "v1")
+        .await
+        .unwrap();
+
+    put_blob(&blobs, "bucket", "p/b", b"second").await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p/b"))
+            .await
+            .unwrap(),
+        b"second"
+    );
+}
+
+#[tokio::test]
+async fn blob_multipart_publish_after_folder_delete_succeeds() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    blobs
+        .unlink_objects_batch("bucket", &["p/a".to_string()], 4)
+        .await
+        .unwrap();
+
+    let upload_id = "upload-1";
+    blobs.ensure_upload_dir("bucket", upload_id).await.unwrap();
+    let (etag, size, _, _) = blobs
+        .write_part(
+            "bucket",
+            upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(vec![0x33; 1024])),
+            None,
+        )
+        .await
+        .unwrap();
+    let part = PartMeta {
+        part_number: 1,
+        etag,
+        size,
+        last_modified: "2025-01-01T00:00:00.000Z".to_string(),
+        checksum_algorithm: None,
+        checksum_value: None,
+    };
+    let written = blobs
+        .assemble_multipart_temp("bucket", "p/b", upload_id, &[part], Compression::None)
+        .await
+        .unwrap();
+    BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p/b"))
+            .await
+            .unwrap(),
+        vec![0x33; 1024]
+    );
+}
+
+#[tokio::test]
+async fn blob_writeback_batch_delete_then_put_in_same_folder_succeeds() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let cache = Arc::new(
+        CacheLayer::new(
+            cache_root.path().to_str().unwrap(),
+            data_root.path().join("buckets"),
+            1024 * 1024,
+            true,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    );
+    cache.clone().spawn_scan_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    blobs
+        .unlink_objects_batch("bucket", &["p/a".to_string()], 4)
+        .await
+        .unwrap();
+
+    put_blob(&blobs, "bucket", "p/b", b"second").await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_write_path("bucket", "p/b").unwrap())
+            .await
+            .unwrap(),
+        b"second"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blob_puts_racing_deletes_in_one_folder_never_fail() {
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 200;
+    let data_root = TempDir::new().unwrap();
+    let blobs = Arc::new(
+        BlobStorage::new(data_root.path().to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let mut tasks = Vec::new();
+    for writer in 0..WRITERS {
+        let blobs = Arc::clone(&blobs);
+        tasks.push(tokio::spawn(async move {
+            let mut kept = Vec::new();
+            for round in 0..ROUNDS {
+                let key = format!("p/w{writer}-{round}");
+                put_blob(&blobs, "bucket", &key, key.as_bytes())
+                    .await
+                    .expect("PUT must not fail while other writers delete in the same folder");
+                if round % 2 == 0 {
+                    blobs.unlink_object("bucket", &key).await.unwrap();
+                } else {
+                    kept.push(key);
+                }
+            }
+            kept
+        }));
+    }
+
+    let mut kept_keys = Vec::new();
+    for task in tasks {
+        kept_keys.extend(task.await.unwrap());
+    }
+    for key in kept_keys {
+        assert_eq!(
+            tokio::fs::read(blobs.object_path("bucket", &key))
+                .await
+                .unwrap(),
+            key.as_bytes(),
+            "acknowledged object {key} must read back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn blob_batch_delete_prunes_emptied_chains_and_keeps_reserved_entries() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    put_blob(&blobs, "bucket", "a/b/c/file.txt", b"x")
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "m/n/o/file.txt", b"x")
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "x/k", b"x").await.unwrap();
+    // Reserved names can't be keys, so the folder marker, old version and in-flight temp are
+    // written straight to disk.
+    tokio::fs::write(bucket_dir.join("a/.folder"), b"")
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(bucket_dir.join("x/.versions/k"))
+        .await
+        .unwrap();
+    tokio::fs::write(bucket_dir.join("x/.versions/k/v1.data"), b"old")
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(bucket_dir.join(".uploads"))
+        .await
+        .unwrap();
+    tokio::fs::write(bucket_dir.join(".uploads/inflight"), b"x")
+        .await
+        .unwrap();
+
+    blobs
+        .unlink_objects_batch(
+            "bucket",
+            &[
+                "a/b/c/file.txt".to_string(),
+                "m/n/o/file.txt".to_string(),
+                "x/k".to_string(),
+            ],
+            4,
+        )
+        .await
+        .unwrap();
+
+    assert!(!tokio::fs::try_exists(bucket_dir.join("a/b")).await.unwrap());
+    assert!(!tokio::fs::try_exists(bucket_dir.join("m")).await.unwrap());
+    assert!(
+        tokio::fs::try_exists(bucket_dir.join("a/.folder"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tokio::fs::try_exists(bucket_dir.join("x/.versions/k/v1.data"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tokio::fs::try_exists(bucket_dir.join(".uploads/inflight"))
+            .await
+            .unwrap()
+    );
+}
+
 const FIVE_GIB: u64 = 5 * 1024 * 1024 * 1024;
 
 struct LargePartReader {
