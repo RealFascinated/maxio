@@ -68,6 +68,8 @@ mod listing_cursors;
 mod metrics;
 #[path = "integration/multipart.rs"]
 mod multipart;
+#[path = "integration/nodelay.rs"]
+mod nodelay;
 #[path = "integration/null_versions.rs"]
 mod null_versions;
 #[path = "integration/object.rs"]
