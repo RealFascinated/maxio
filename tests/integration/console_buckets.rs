@@ -377,3 +377,66 @@ async fn test_console_orphan_meta_repair_api() {
     assert_eq!(scan.status(), 200);
     assert_eq!(scan.json::<serde_json::Value>().await.unwrap()["count"], 0);
 }
+
+#[tokio::test]
+async fn test_console_list_buckets_reports_public_read_and_access_flags() {
+    let base_url = start_server().await;
+    let session = console_login(&base_url).await;
+    let public_bucket = "list-flags-public";
+    let private_bucket = "list-flags-private";
+
+    for bucket in [public_bucket, private_bucket] {
+        let create = client()
+            .post(format!("{}/api/buckets", base_url))
+            .header("cookie", format!("maxio_session={session}"))
+            .header("origin", &*base_url)
+            .json(&serde_json::json!({ "name": bucket }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), 200);
+    }
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::{public_bucket}/*"}}]}}"#
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{public_bucket}?policy", base_url),
+            policy.into_bytes(),
+        )
+        .await
+        .status(),
+        204
+    );
+
+    let resp = client()
+        .get(format!("{}/api/buckets", base_url))
+        .header("cookie", format!("maxio_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let find = |name: &str| {
+        body["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == name)
+            .unwrap_or_else(|| panic!("{name} should appear in list"))
+            .clone()
+    };
+
+    let public_entry = find(public_bucket);
+    assert_eq!(public_entry["publicRead"], true);
+    assert_eq!(public_entry["canDelete"], true);
+    assert_eq!(public_entry["canManageSettings"], true);
+
+    let private_entry = find(private_bucket);
+    assert_eq!(private_entry["publicRead"], false);
+    assert_eq!(private_entry["versioning"], false);
+    assert_eq!(private_entry["canDelete"], true);
+    assert_eq!(private_entry["canManageSettings"], true);
+}
