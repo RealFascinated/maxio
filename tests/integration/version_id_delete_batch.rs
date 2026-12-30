@@ -1103,3 +1103,41 @@ async fn concurrent_puts_during_version_id_batches_keep_invariants() {
     assert_one_current_version_per_key(&database_url, bucket).await;
     assert_objects_agree_with_versions(&database_url, bucket).await;
 }
+
+/// With the write-back cache on, deleting the newest version of several keys must expose the
+/// older bytes through GET, not whatever the cache still holds for the deleted version.
+#[tokio::test]
+async fn version_id_batch_with_writeback_cache_restores_older_bytes() {
+    let (server, _cache_dir, database_url) = start_server_with_writeback_database().await;
+    let base_url = server.to_string();
+    let bucket = "vid-writeback";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+
+    let keys: Vec<String> = (0..4).map(|index| format!("wb-{index}.txt")).collect();
+    let mut newest_ids = Vec::new();
+    for key in &keys {
+        put_version(&base_url, bucket, key, format!("old-{key}").as_bytes()).await;
+        newest_ids.push(put_version(&base_url, bucket, key, format!("new-{key}").as_bytes()).await);
+    }
+
+    let pairs: Vec<(&str, Option<&str>)> = keys
+        .iter()
+        .zip(&newest_ids)
+        .map(|(key, version_id)| (key.as_str(), Some(version_id.as_str())))
+        .collect();
+    let body = delete_pairs(&base_url, bucket, &pairs).await;
+    assert_eq!(deleted_entries(&body).len(), keys.len(), "{body}");
+
+    for key in &keys {
+        assert_current_bytes(
+            &base_url,
+            bucket,
+            key,
+            Some(format!("old-{key}").as_bytes()),
+        )
+        .await;
+    }
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}

@@ -249,19 +249,19 @@ pub async fn start_server_with_writeback_database() -> (ServerHandle, String, St
         Arc::new(pool),
         maxio::config::MemoryCacheLimits::default(),
     ));
-    let cache = maxio::storage::cache::CacheLayer::new(
-        &cache_dir,
-        std::path::PathBuf::from(&data_dir).join("buckets"),
-        1024 * 1024 * 1024,
-        true,
-        std::time::Duration::from_secs(30),
-    )
-    .await
-    .unwrap();
-    let blobs = BlobStorage::new(&data_dir)
+    let cache = Arc::new(
+        maxio::storage::cache::CacheLayer::new(
+            &cache_dir,
+            std::path::PathBuf::from(&data_dir).join("buckets"),
+            1024 * 1024 * 1024,
+            true,
+            std::time::Duration::from_secs(30),
+        )
         .await
-        .unwrap()
-        .with_cache(Arc::new(cache));
+        .unwrap(),
+    );
+    cache.clone().spawn_scan_task();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap().with_cache(cache);
     let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
 
     let mut config = test_config(data_dir.clone(), database_url.clone(), "");
