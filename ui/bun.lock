@@ -22,7 +22,6 @@
         "@sveltejs/kit": "^3.4.0",
         "@sveltejs/vite-plugin-svelte": "^7.3.1",
         "@tailwindcss/vite": "^4.3.5",
-        "@tsconfig/svelte": "^5.0.9",
         "@types/node": "^26.6.6",
         "svelte": "^5.59.1",
         "svelte-check": "^4.7.8",
@@ -156,8 +155,6 @@
     "@tanstack/svelte-table": ["@tanstack/svelte-table@9.3.2", "", { "dependencies": { "@tanstack/svelte-store": "^0.12.3", "@tanstack/table-core": "9.3.1" }, "peerDependencies": { "svelte": "^5.0.0" } }, "sha512-V59MBv0mT79jrvJRZRpFiV3sXQUXZiDVXTcDVUcp80wIGMWaJ2UH1nUq99dU9DPrw+D13IpSWr0LR08C6f5U4A=="],
 
     "@tanstack/table-core": ["@tanstack/table-core@9.3.1", "", { "dependencies": { "@tanstack/store": "^0.11.2" } }, "sha512-zQvlxSNi2qGM3L4jh85Z6hqMfdIR5qOfD9KHOU32nuKFJGN0RlJ7UvV1lsPb1fPVhpFYI0VP3jJGxLdLDpTKjQ=="],
-
-    "@tsconfig/svelte": ["@tsconfig/svelte@5.0.9", "", {}, "sha512-gbtbqsEFq9gFzGmgJMIB3+leXVmkUttoFjzeHsbqN6qFKst40fvxnN9+3Ajdl8VlIGwPevs9LNJ8YUhQgchqaw=="],
 
     "@tybys/wasm-util": ["@tybys/wasm-util@0.10.3", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-F3fo1MYrRJYL3zER0OUOmkutjr1Vp23m7OsSgp7nq4SP6OqX6C/56XFIPAl5bt3zaBRjmW7SGz3u/6LwFpYcOg=="],
 

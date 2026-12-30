@@ -33,19 +33,27 @@
 
   const go = (href: string) => () => goto(href)
 
+  // One list feeds both the palette entries and the `g` chords so they cannot drift apart.
+  const destinations = [
+    { key: 'b', name: 'Buckets', href: routes.home(), icon: Database, rootOnly: false },
+    { key: 'u', name: 'Users', href: routes.users(), icon: UsersIcon, rootOnly: true },
+    { key: 'p', name: 'Policies', href: routes.policies(), icon: Shield, rootOnly: true },
+    { key: 'm', name: 'Metrics', href: routes.metrics(), icon: BarChart2, rootOnly: true },
+    { key: 'j', name: 'Jobs', href: routes.jobs(), icon: ClipboardList, rootOnly: true },
+    { key: 's', name: 'Settings', href: routes.serverSettings(), icon: Settings, rootOnly: true },
+  ]
+
   const items = $derived.by<CommandItem[]>(() => {
-    const navigation: CommandItem[] = [
-      { id: 'go-buckets', label: 'Go to Buckets', group: 'Navigate', icon: Database, shortcut: 'g b', onSelect: go(routes.home()) },
-    ]
-    if (isRoot) {
-      navigation.push(
-        { id: 'go-users', label: 'Go to Users', group: 'Navigate', icon: UsersIcon, shortcut: 'g u', onSelect: go(routes.users()) },
-        { id: 'go-policies', label: 'Go to Policies', group: 'Navigate', icon: Shield, shortcut: 'g p', onSelect: go(routes.policies()) },
-        { id: 'go-metrics', label: 'Go to Metrics', group: 'Navigate', icon: BarChart2, shortcut: 'g m', onSelect: go(routes.metrics()) },
-        { id: 'go-jobs', label: 'Go to Jobs', group: 'Navigate', icon: ClipboardList, shortcut: 'g j', onSelect: go(routes.jobs()) },
-        { id: 'go-settings', label: 'Go to Settings', group: 'Navigate', icon: Settings, shortcut: 'g s', onSelect: go(routes.serverSettings()) },
-      )
-    }
+    const navigation: CommandItem[] = destinations
+      .filter((destination) => isRoot || !destination.rootOnly)
+      .map((destination) => ({
+        id: `go-${destination.name.toLowerCase()}`,
+        label: `Go to ${destination.name}`,
+        group: 'Navigate',
+        icon: destination.icon,
+        shortcut: `g ${destination.key}`,
+        onSelect: go(destination.href),
+      }))
     const actions: CommandItem[] = [
       // Pages open their create dialog when `?new` is present.
       { id: 'create-bucket', label: 'Create bucket', group: 'Actions', icon: Plus, keywords: 'new add', onSelect: go(`${routes.home()}?new`) },
@@ -65,21 +73,16 @@
 
   onMount(() => {
     const openPalette = () => (appUi.paletteOpen = true)
-    const chords: [string, string, string, boolean][] = [
-      ['g b', 'Go to Buckets', routes.home(), false],
-      ['g u', 'Go to Users', routes.users(), true],
-      ['g p', 'Go to Policies', routes.policies(), true],
-      ['g m', 'Go to Metrics', routes.metrics(), true],
-      ['g j', 'Go to Jobs', routes.jobs(), true],
-      ['g s', 'Go to Settings', routes.serverSettings(), true],
-    ]
     const unregister = [
-      register(['mod+k'], openPalette, { description: 'Open command palette', group: 'General' }),
+      register('mod+k', openPalette, { description: 'Open command palette', group: 'General' }),
       register('/', openPalette, { description: 'Search', group: 'General' }),
       register('?', () => (appUi.shortcutsOpen = true), { description: 'Show keyboard shortcuts', group: 'General' }),
       register('[', onToggleSidebar, { description: 'Toggle sidebar', group: 'General' }),
-      ...chords.map(([combo, description, href, rootOnly]) =>
-        register(combo, () => (!rootOnly || isRoot) && goto(href), { description, group: 'Navigation' }),
+      ...destinations.map((destination) =>
+        register(`g ${destination.key}`, () => (!destination.rootOnly || isRoot) && goto(destination.href), {
+          description: `Go to ${destination.name}`,
+          group: 'Navigation',
+        }),
       ),
     ]
     return () => unregister.forEach((off) => off())

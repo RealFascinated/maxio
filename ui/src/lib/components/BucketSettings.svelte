@@ -157,13 +157,36 @@
     },
   }))
 
-  async function removeBucket() {
+  /**
+   * Runs a settings mutation and reports failure to the user. Returns whether it succeeded so
+   * callers that own a confirmation dialog close it only on success. Never clears the dialog
+   * itself: a request still in flight can finish while a different confirmation is open.
+   */
+  async function run(label: string, fallback: string, task: () => Promise<unknown>): Promise<boolean> {
     try {
-      await deleteBucketMutation.mutateAsync()
+      await task()
+      return true
     } catch (err) {
-      console.error('deleteBucket failed:', err)
-      toastApiError(err, 'Failed to delete bucket')
+      console.error(`${label} failed:`, err)
+      toastApiError(err, fallback)
+      return false
     }
+  }
+
+  /**
+   * Stores the change as the pending confirmation when it is risky, otherwise applies it now.
+   * `confirmation.action` captures its target state up front, so confirming later never re-reads state.
+   */
+  async function confirmIf(risky: boolean, confirmation: NonNullable<typeof pendingConfirmation>) {
+    if (risky) {
+      pendingConfirmation = confirmation
+      return
+    }
+    await confirmation.action()
+  }
+
+  async function removeBucket() {
+    await run('deleteBucket', 'Failed to delete bucket', () => deleteBucketMutation.mutateAsync())
   }
 
   const lifecycleMutation = createMutation(() => ({
@@ -202,12 +225,7 @@
       toast.error(blockingPolicyIssue(validation.issues, 'Invalid bucket policy'))
       return
     }
-    try {
-      await policyMutation.mutateAsync(policyDocument)
-    } catch (err) {
-      console.error('saveBucketPolicy failed:', err)
-      toastApiError(err, 'Failed to save bucket policy')
-    }
+    await run('saveBucketPolicy', 'Failed to save bucket policy', () => policyMutation.mutateAsync(policyDocument))
   }
 
   function requestDeleteBucketPolicy() {
@@ -217,12 +235,8 @@
       confirmLabel: 'Delete policy',
       destructive: true,
       action: async () => {
-        try {
-          await deletePolicyMutation.mutateAsync()
+        if (await run('deleteBucketPolicy', 'Failed to delete bucket policy', () => deletePolicyMutation.mutateAsync())) {
           pendingConfirmation = null
-        } catch (err) {
-          console.error('deleteBucketPolicy failed:', err)
-          toastApiError(err, 'Failed to delete bucket policy')
         }
       },
     }
@@ -234,24 +248,12 @@
   }
 
   function formatRuleActions(rule: LifecycleRule): string {
-    const parts: string[] = []
-    for (const action of rule.actions) {
-      if (action.type === 'expire_objects') {
-        parts.push(`expire current after ${action.days}d`)
-      } else if (action.type === 'noncurrent_version_expiration') {
-        parts.push(`expire old versions after ${action.noncurrent_days}d`)
-      }
-    }
-    return parts.join('; ')
+    return rule.actions.map((action) => (action.type === 'expire_objects' ? `expire current after ${action.days}d` : `expire old versions after ${action.noncurrent_days}d`)).join('; ')
   }
 
   async function saveLifecycleRules(rules: LifecycleRule[]) {
-    try {
-      await lifecycleMutation.mutateAsync(rules)
+    if (await run('saveLifecycleRules', 'Failed to update lifecycle rules', () => lifecycleMutation.mutateAsync(rules))) {
       pendingConfirmation = null
-    } catch (err) {
-      console.error('saveLifecycleRules failed:', err)
-      toastApiError(err, 'Failed to update lifecycle rules')
     }
   }
 
@@ -316,98 +318,65 @@
 
   async function toggleVersioning() {
     const newState = !versioningEnabled
-    if (versioningEnabled && !newState) {
-      pendingConfirmation = {
-        title: 'Disable versioning?',
-        description: 'All non-current versions are deleted permanently. Only the latest version of each object is kept.',
-        confirmLabel: 'Disable versioning',
-        destructive: true,
-        action: () => applyVersioning(newState),
-      }
-      return
-    }
-    await applyVersioning(newState)
+    await confirmIf(versioningEnabled, {
+      title: 'Disable versioning?',
+      description: 'All non-current versions are deleted permanently. Only the latest version of each object is kept.',
+      confirmLabel: 'Disable versioning',
+      destructive: true,
+      action: () => applyVersioning(newState),
+    })
   }
 
   async function applyVersioning(newState: boolean) {
-    try {
-      await versioningMutation.mutateAsync(newState)
+    if (await run('toggleVersioning', 'Failed to update versioning', () => versioningMutation.mutateAsync(newState))) {
       pendingConfirmation = null
-    } catch (err) {
-      console.error('toggleVersioning failed:', err)
-      toastApiError(err, 'Failed to update versioning')
     }
   }
 
   async function toggleCompression() {
-    try {
-      await compressionMutation.mutateAsync(!compressionEnabled)
-    } catch (err) {
-      console.error('toggleCompression failed:', err)
-      toastApiError(err, 'Failed to update compression')
-    }
+    await run('toggleCompression', 'Failed to update compression', () => compressionMutation.mutateAsync(!compressionEnabled))
   }
 
   async function togglePublicRead() {
     const newState = !publicRead
-    if (newState) {
-      pendingConfirmation = {
-        title: 'Enable public read?',
-        description: 'Anyone with an object URL can download it without credentials.',
-        confirmLabel: 'Enable public read',
-        action: () => applyPublicAccess({ read: newState, list: publicList }),
-      }
-      return
-    }
-    await applyPublicAccess({ read: newState, list: publicList })
+    await confirmIf(newState, {
+      title: 'Enable public read?',
+      description: 'Anyone with an object URL can download it without credentials.',
+      confirmLabel: 'Enable public read',
+      action: () => applyPublicAccess({ read: newState, list: publicList }),
+    })
   }
 
   async function applyPublicAccess(next: { read: boolean; list: boolean }) {
-    try {
-      await publicMutation.mutateAsync(next)
+    if (await run('togglePublicRead', 'Failed to update public access', () => publicMutation.mutateAsync(next))) {
       pendingConfirmation = null
-    } catch (err) {
-      console.error('togglePublicRead failed:', err)
-      toastApiError(err, 'Failed to update public access')
     }
   }
 
   async function toggleCors() {
     const newState = !corsEnabled
-    if (newState) {
-      pendingConfirmation = {
-        title: 'Enable cross-origin read?',
-        description: 'Browsers on any website can fetch objects from this bucket.',
-        confirmLabel: 'Enable cross-origin read',
-        action: () => applyCors(newState),
-      }
-      return
-    }
-    await applyCors(newState)
+    await confirmIf(newState, {
+      title: 'Enable cross-origin read?',
+      description: 'Browsers on any website can fetch objects from this bucket.',
+      confirmLabel: 'Enable cross-origin read',
+      action: () => applyCors(newState),
+    })
   }
 
   async function applyCors(newState: boolean) {
-    try {
-      await corsMutation.mutateAsync(newState)
+    if (await run('toggleCors', 'Failed to update CORS', () => corsMutation.mutateAsync(newState))) {
       pendingConfirmation = null
-    } catch (err) {
-      console.error('toggleCors failed:', err)
-      toastApiError(err, 'Failed to update CORS')
     }
   }
 
   async function togglePublicList() {
     const newState = !publicList
-    if (newState) {
-      pendingConfirmation = {
-        title: 'Enable public listing?',
-        description: 'Anyone can list every object key in this bucket without credentials.',
-        confirmLabel: 'Enable public listing',
-        action: () => applyPublicAccess({ read: publicRead, list: newState }),
-      }
-      return
-    }
-    await applyPublicAccess({ read: publicRead, list: newState })
+    await confirmIf(newState, {
+      title: 'Enable public listing?',
+      description: 'Anyone can list every object key in this bucket without credentials.',
+      confirmLabel: 'Enable public listing',
+      action: () => applyPublicAccess({ read: publicRead, list: newState }),
+    })
   }
 </script>
 

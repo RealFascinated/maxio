@@ -9,8 +9,6 @@
 			variant: {
 				default: "",
 				box: "cursor-pointer hover:border-border-strong hover:bg-raised",
-				/** @deprecated alias of box */
-				coolbox: "cursor-pointer hover:border-border-strong hover:bg-raised",
 			},
 		},
 		defaultVariants: {

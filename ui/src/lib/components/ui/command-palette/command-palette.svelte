@@ -27,18 +27,15 @@
   type Props = {
     open?: boolean
     items: CommandItem[]
-    placeholder?: string
-    /** localStorage key for recently used item ids. */
-    recentKey?: string
   }
 
   let {
     open = $bindable(false),
     items,
-    placeholder = 'Search or jump to…',
-    recentKey = 'command-palette:recent',
   }: Props = $props()
 
+  /** localStorage key for recently used item ids. Existing users' data depends on this exact string. */
+  const RECENT_KEY = 'command-palette:recent'
   const RECENT_LIMIT = 5
 
   let query = $state('')
@@ -84,7 +81,7 @@
     query = ''
     activeIndex = 0
     try {
-      recentIds = JSON.parse(localStorage.getItem(recentKey) ?? '[]')
+      recentIds = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]')
     } catch {
       recentIds = []
     }
@@ -98,7 +95,7 @@
   function select(row: Row | undefined) {
     if (!row) return
     recentIds = [row.item.id, ...recentIds.filter((id) => id !== row.item.id)].slice(0, RECENT_LIMIT)
-    localStorage.setItem(recentKey, JSON.stringify(recentIds))
+    localStorage.setItem(RECENT_KEY, JSON.stringify(recentIds))
     open = false
     row.item.onSelect()
   }
@@ -153,7 +150,7 @@
         <input
           bind:value={query}
           onkeydown={handleKeydown}
-          {placeholder}
+          placeholder="Search or jump to…"
           autofocus
           autocomplete="off"
           spellcheck="false"

@@ -1,3 +1,1 @@
-import Root from "./split-pane.svelte";
-
-export { Root, Root as SplitPane };
+export { default as SplitPane } from "./split-pane.svelte";

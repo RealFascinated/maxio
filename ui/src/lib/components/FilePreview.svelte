@@ -6,7 +6,7 @@
   import { Skeleton } from '$lib/components/ui/skeleton'
   import Download from 'lucide-svelte/icons/download'
   import { downloadUrl as objectDownloadUrl } from '$lib/api/objects'
-  import { notifyUnauthorized, isSessionExpiredError } from '$lib/api/session'
+  import { notifyUnauthorized } from '$lib/api/session'
   import { displayName } from '$lib/utils'
   import { previewKind, BINARY_PREVIEW_CAP, TEXT_PREVIEW_CAP, tryPrettyJson, type PreviewKind } from '$lib/preview'
 
@@ -57,7 +57,6 @@
         blobUrl = URL.createObjectURL(await res.blob())
       }
     } catch (err) {
-      if (isSessionExpiredError(err)) return
       console.error('FilePreview load failed:', err)
       error = err instanceof Error ? err.message : 'Failed to load preview'
     } finally {

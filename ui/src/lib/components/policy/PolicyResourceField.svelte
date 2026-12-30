@@ -25,13 +25,13 @@
   let customResource = $state('')
 
   function addResource(arn: string) {
-    if (readonly || !arn || resources.includes(arn)) return
+    if (!arn || resources.includes(arn)) return
     resources = [...resources, arn]
     onchange?.(resources)
   }
 
   function toggleResource(arn: string) {
-    if (readonly || !arn) return
+    if (!arn) return
     if (resources.includes(arn)) {
       removeResource(arn)
     } else {
@@ -40,23 +40,17 @@
   }
 
   function toggleBucketPair(name: string) {
-    if (readonly) return
     const pair = [bucketArn(name), objectArn(name)]
     const bothSelected = pair.every((arn) => resources.includes(arn))
     if (bothSelected) {
       resources = resources.filter((r) => !pair.includes(r))
     } else {
-      const next = [...resources]
-      for (const arn of pair) {
-        if (!next.includes(arn)) next.push(arn)
-      }
-      resources = next
+      resources = [...new Set([...resources, ...pair])]
     }
     onchange?.(resources)
   }
 
   function removeResource(arn: string) {
-    if (readonly) return
     resources = resources.filter((r) => r !== arn)
     onchange?.(resources)
   }
@@ -68,13 +62,6 @@
     customResource = ''
   }
 
-  function hasBucketArn(name: string): boolean {
-    return resources.includes(bucketArn(name))
-  }
-
-  function hasObjectArn(name: string): boolean {
-    return resources.includes(objectArn(name))
-  }
 </script>
 
 <div class="flex min-w-0 flex-col gap-2">
@@ -122,12 +109,14 @@
       {:else}
         <div class="max-h-48 divide-y divide-border overflow-y-auto">
           {#each accessibleBuckets as name (name)}
+            {@const hasBucket = resources.includes(bucketArn(name))}
+            {@const hasObject = resources.includes(objectArn(name))}
             <div class="flex h-8 items-center justify-between gap-2">
               <span class="min-w-0 truncate text-sm">{name}</span>
               <div class="flex shrink-0 gap-1">
                 <Button
                   type="button"
-                  variant={hasBucketArn(name) ? 'default' : 'outline'}
+                  variant={hasBucket ? 'default' : 'outline'}
                   size="xs"
                   onclick={() => toggleResource(bucketArn(name))}
                 >
@@ -135,7 +124,7 @@
                 </Button>
                 <Button
                   type="button"
-                  variant={hasObjectArn(name) ? 'default' : 'outline'}
+                  variant={hasObject ? 'default' : 'outline'}
                   size="xs"
                   onclick={() => toggleResource(objectArn(name))}
                 >
@@ -143,7 +132,7 @@
                 </Button>
                 <Button
                   type="button"
-                  variant={hasBucketArn(name) && hasObjectArn(name) ? 'default' : 'outline'}
+                  variant={hasBucket && hasObject ? 'default' : 'outline'}
                   size="xs"
                   onclick={() => toggleBucketPair(name)}
                 >

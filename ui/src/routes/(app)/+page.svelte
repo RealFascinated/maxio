@@ -10,10 +10,7 @@
     retry: false,
   }))
 
-  const isRootUser = $derived(authQuery.data?.isRoot === true)
-  const canCreateBucket = $derived(
-    isRootUser || authQuery.data?.capabilities?.canCreateBucket === true,
-  )
+  const canCreateBucket = $derived(authQuery.data?.capabilities?.canCreateBucket === true)
 </script>
 
 <BucketList {canCreateBucket} />
