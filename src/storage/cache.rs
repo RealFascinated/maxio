@@ -1053,7 +1053,12 @@ impl CacheLayer {
         let elapsed = start.elapsed();
         self.writeback_halted.store(had_failure, Ordering::Relaxed);
         if let Some(m) = &self.metrics {
-            m.record_cache_flush(cache_name::OBJECT_DISK, !had_failure, flushed_bytes, elapsed);
+            m.record_cache_flush(
+                cache_name::OBJECT_DISK,
+                !had_failure,
+                flushed_bytes,
+                elapsed,
+            );
         }
         if had_failure {
             return Err(StorageError::Io(std::io::Error::new(
