@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+use super::ObjectSideRows;
+use super::checksum::DeclaredDigests;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult, StorageError,
@@ -52,6 +54,13 @@ pub trait Storage: Send + Sync {
         bucket: &str,
         state: crate::storage::VersioningState,
     ) -> Result<(), StorageError>;
+    /// Deletes the orphaned metadata rows that are still missing their bytes, under each row's key
+    /// lock. Returns how many rows were deleted.
+    async fn repair_orphaned_meta(
+        &self,
+        cache_dir: Option<&str>,
+        orphans: &[crate::db::repos::MetaBlobRef],
+    ) -> Result<u64, StorageError>;
     async fn get_compression(
         &self,
         bucket: &str,
@@ -97,7 +106,26 @@ pub trait Storage: Send + Sync {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError>;
+    /// Copies a stored object by copying its payload file, reusing the source row's ETag and
+    /// checksum. `Ok(None)` means the copy must take the normal get-then-put path, which answers
+    /// every case declined here (missing or folder keys, multipart or composite checksums, a
+    /// different stored form). `content_type` replaces the source's when `Some`;
+    /// `requested_checksum` is the algorithm the request asked for, `None` when it asked for none.
+    /// `side_rows` are the destination's tags; the source's ACL is never copied.
+    async fn copy_stored_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        destination_bucket: &str,
+        destination_key: &str,
+        content_type: Option<&str>,
+        requested_checksum: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
+    ) -> Result<Option<PutResult>, StorageError>;
     async fn get_object(
         &self,
         bucket: &str,
@@ -125,6 +153,14 @@ pub trait Storage: Send + Sync {
         &self,
         bucket: &str,
         key: &str,
+    ) -> Result<HashMap<String, String>, StorageError>;
+    /// Tags of one stored version, or of the current object's `null` version when that is the
+    /// current object.
+    async fn get_object_version_tagging(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
     ) -> Result<HashMap<String, String>, StorageError>;
     async fn put_object_tagging(
         &self,
@@ -187,6 +223,7 @@ pub trait Storage: Send + Sync {
         key: &str,
         content_type: &str,
         checksum_algorithm: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<MultipartUploadMeta, StorageError>;
     async fn upload_part(
         &self,
@@ -195,10 +232,12 @@ pub trait Storage: Send + Sync {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError>;
     async fn complete_multipart_upload(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError>;
@@ -227,6 +266,16 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<(ByteStream, ObjectMeta), StorageError>;
+    /// Byte-range counterpart of [`Storage::get_object_version`], using pre-fetched `ObjectMeta`
+    /// as [`Storage::open_range`] does for the current object.
+    async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError>;
     async fn head_object_version(
         &self,
         bucket: &str,
@@ -239,11 +288,6 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<DeleteResult, StorageError>;
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError>;
     async fn list_object_versions_page(
         &self,
         bucket: &str,
@@ -255,5 +299,7 @@ pub trait Storage: Send + Sync {
 
     // Housekeeping
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64);
-    async fn lifecycle_sweep(&self) -> Result<u64, StorageError>;
+    /// Waits up to `timeout` for detached write tasks. Call after requests have stopped.
+    async fn drain_publish_tasks(&self, timeout: std::time::Duration);
+    async fn lifecycle_sweep(&self) -> Result<(u64, u64), StorageError>;
 }

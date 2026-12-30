@@ -9,6 +9,7 @@ use crate::db::repos::{self, PutBucketContext};
 use crate::db::{DbContext, DbPool};
 use crate::metrics::MetricsRegistry;
 
+use super::VersioningState;
 use super::metadata::MetadataStore;
 use super::traits::ListPage;
 use super::{
@@ -189,17 +190,37 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn list_due_lifecycle_probes(
+        &self,
+        probes: &[repos::LifecycleProbe],
+    ) -> Result<Vec<usize>, StorageError> {
+        meta_op!(
+            self,
+            "list_due_lifecycle_probes",
+            repos::list_due_lifecycle_probes(&self.ctx, probes).await
+        )
+    }
+
     async fn list_expired_current_objects(
         &self,
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
         meta_op!(
             self,
             "list_expired_current_objects",
-            repos::list_expired_current_objects(&self.ctx, bucket_id, prefix, cutoff, limit).await
+            repos::list_expired_current_objects(
+                &self.ctx,
+                bucket_id,
+                prefix,
+                cutoff,
+                start_after,
+                limit
+            )
+            .await
         )
     }
 
@@ -208,12 +229,47 @@ impl MetadataStore for PgMetadataStore {
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&repos::ExpiredVersionRef>,
         limit: i64,
     ) -> Result<Vec<repos::ExpiredVersionRef>, StorageError> {
         meta_op!(
             self,
             "list_expired_noncurrent_versions",
-            repos::list_expired_noncurrent_versions(&self.ctx, bucket_id, prefix, cutoff, limit)
+            repos::list_expired_noncurrent_versions(
+                &self.ctx,
+                bucket_id,
+                prefix,
+                cutoff,
+                start_after,
+                limit
+            )
+            .await
+        )
+    }
+
+    async fn filter_still_due_current_objects(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keys: Vec<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        meta_op!(
+            self,
+            "filter_still_due_current_objects",
+            repos::filter_still_due_current_objects(&self.ctx, bucket_id, cutoff, keys).await
+        )
+    }
+
+    async fn filter_still_due_noncurrent_versions(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        versions: Vec<repos::ExpiredVersionRef>,
+    ) -> Result<Vec<repos::ExpiredVersionRef>, StorageError> {
+        meta_op!(
+            self,
+            "filter_still_due_noncurrent_versions",
+            repos::filter_still_due_noncurrent_versions(&self.ctx, bucket_id, cutoff, versions)
                 .await
         )
     }
@@ -397,10 +453,19 @@ impl MetadataStore for PgMetadataStore {
         meta: &ObjectMeta,
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<(), StorageError> {
-        meta_op!(self, "upsert_object", {
-            repos::upsert_object(&self.ctx, bucket, meta, put_ctx).await?;
-            Ok(())
-        })
+        meta_op!(
+            self,
+            "upsert_object",
+            repos::upsert_object(&self.ctx, bucket, meta, put_ctx).await
+        )
+    }
+
+    async fn invalidate_object(&self, bucket: &str, key: &str) {
+        self.ctx.object_read_cache().remove(bucket, key);
+    }
+
+    async fn invalidate_parts(&self, upload_id: &str) {
+        self.ctx.multipart_cache().forget_parts(upload_id);
     }
 
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
@@ -428,6 +493,18 @@ impl MetadataStore for PgMetadataStore {
             self,
             "delete_object_meta",
             repos::delete_object(&self.ctx, bucket, key).await
+        )
+    }
+
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        meta_op!(
+            self,
+            "existing_object_keys",
+            repos::existing_object_keys(&self.ctx, bucket, keys).await
         )
     }
 
@@ -567,13 +644,6 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        meta_op!(self, "insert_version", {
-            repos::insert_version(&self.ctx, bucket, meta, true).await?;
-            Ok(())
-        })
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,
@@ -584,6 +654,18 @@ impl MetadataStore for PgMetadataStore {
             self,
             "get_object_version_meta",
             repos::get_object_version_meta(&self.ctx, bucket, key, version_id).await
+        )
+    }
+
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<repos::ReplacedEntries, StorageError> {
+        meta_op!(
+            self,
+            "get_replaced_entries",
+            repos::get_replaced_entries(&self.ctx, bucket, key).await
         )
     }
 
@@ -600,27 +682,52 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: repos::KeyWrite<'_>,
+    ) -> Result<repos::CommitOutcome, StorageError> {
+        meta_op!(
+            self,
+            "commit_key_write",
+            repos::commit_key_write(&self.ctx, bucket, write).await
+        )
+    }
+
+    async fn get_replaced_entries_batch(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, repos::ReplacedEntries>, StorageError> {
+        meta_op!(
+            self,
+            "get_replaced_entries_batch",
+            repos::get_replaced_entries_batch(&self.ctx, bucket, keys).await
+        )
+    }
+
+    async fn commit_delete_markers(
+        &self,
+        bucket: &str,
+        markers: &[ObjectMeta],
+        versioning: VersioningState,
+    ) -> Result<(), StorageError> {
+        meta_op!(
+            self,
+            "commit_delete_markers",
+            repos::commit_delete_markers(&self.ctx, bucket, markers, versioning).await
+        )
+    }
+
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError> {
+    ) -> Result<Vec<repos::DeletedVersion>, StorageError> {
         meta_op!(
             self,
             "delete_object_versions_batch",
             repos::delete_object_versions_batch(&self.ctx, bucket, pairs).await
-        )
-    }
-
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        meta_op!(
-            self,
-            "list_object_versions",
-            repos::list_object_versions(&self.ctx, bucket, prefix).await
         )
     }
 
@@ -644,18 +751,6 @@ impl MetadataStore for PgMetadataStore {
                 max_keys,
             )
             .await
-        )
-    }
-
-    async fn remove_current_object_meta(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        meta_op!(
-            self,
-            "remove_current_object_meta",
-            repos::remove_current_object(&self.ctx, bucket, key).await
         )
     }
 
@@ -708,6 +803,18 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn get_part_uncached(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<Option<PartMeta>, StorageError> {
+        meta_op!(
+            self,
+            "get_part_uncached",
+            repos::get_part(&self.ctx, upload_id, part_number).await
+        )
+    }
+
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError> {
         meta_op!(
             self,
@@ -730,13 +837,12 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
-    async fn cleanup_stale_uploads(
+    async fn list_stale_uploads(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, StorageError> {
-        meta_op!(self, "cleanup_stale_uploads", {
-            let stale_after = chrono::Utc::now().signed_duration_since(stale_before);
-            repos::cleanup_stale_uploads(&self.ctx, stale_after).await
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        meta_op!(self, "list_stale_uploads", {
+            repos::list_stale_uploads(&self.ctx, stale_before).await
         })
     }
 }

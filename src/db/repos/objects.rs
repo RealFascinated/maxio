@@ -8,19 +8,19 @@ use crate::iam::Acl;
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
-    AclGrantRow, PutBucketContext, db_err, encode_grantee, format_ts, get_conn, grants_to_acl,
-    parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db, resolve_bucket_id,
+    AclGrantRow, PutBucketContext, apply_side_tables, db_err, encode_grantee, format_ts, get_conn,
+    grants_to_acl, parse_ts, part_sizes_from_db, part_sizes_to_db, permission_to_db,
+    resolve_bucket_id,
 };
 
-fn object_has_side_tables(meta: &ObjectMeta) -> bool {
-    meta.tags.as_ref().is_some_and(|t| !t.is_empty())
-        || meta.acl.is_some()
-        || (meta.checksum_algorithm.is_some() && meta.checksum_value.is_some())
+/// Tags and ACL grants need one row per entry, so those PUTs skip the batcher. A checksum is a
+/// single row the batcher can insert itself.
+fn has_tags_or_acl(meta: &ObjectMeta) -> bool {
+    meta.tags.as_ref().is_some_and(|t| !t.is_empty()) || meta.acl.is_some()
 }
 
 pub async fn upsert_object(
@@ -38,7 +38,7 @@ pub async fn upsert_object(
         resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
     };
     let last_modified = parse_ts(&meta.last_modified)?;
-    if object_has_side_tables(meta) {
+    if has_tags_or_acl(meta) {
         let mut conn = get_conn(ctx.pool()).await?;
         do_upsert_object(&mut conn, bucket_id, meta, last_modified).await?;
     } else {
@@ -51,14 +51,58 @@ pub async fn upsert_object(
 }
 
 /// Writes the object row and the side rows it supplies, replacing the previous object under the key.
-/// Side rows the new object does not supply are cleared in the same transaction, so an overwrite
-/// never keeps the old tags, ACL or checksum.
+/// The `objects` etag trigger drops the previous object's side rows, so only the new ones are
+/// inserted here. A write that supplies no side rows is one statement and needs no transaction.
 pub(super) async fn do_upsert_object(
     conn: &mut diesel_async::AsyncPgConnection,
     bucket_id: Uuid,
     meta: &ObjectMeta,
     last_modified: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), StorageError> {
+    let has_checksum = meta.checksum_algorithm.is_some() && meta.checksum_value.is_some();
+    if !has_tags_or_acl(meta) && !has_checksum {
+        upsert_object_row(conn, bucket_id, meta, last_modified)
+            .await
+            .map_err(db_err)?;
+        return Ok(());
+    }
+
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        upsert_object_in_transaction(conn, bucket_id, meta, last_modified).await
+    })
+    .await
+    .map_err(db_err)
+}
+
+/// The body of `do_upsert_object` for a caller that already holds a transaction. It inserts the
+/// side rows the object supplies; the etag trigger has already dropped the previous object's.
+/// Running it inside the caller's transaction avoids a nested savepoint.
+pub(super) async fn upsert_object_in_transaction(
+    conn: &mut diesel_async::AsyncPgConnection,
+    bucket_id: Uuid,
+    meta: &ObjectMeta,
+    last_modified: chrono::DateTime<chrono::Utc>,
+) -> Result<(), diesel::result::Error> {
+    let object_id = upsert_object_row(conn, bucket_id, meta, last_modified).await?;
+    insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
+    insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
+    insert_object_checksum(
+        conn,
+        object_id,
+        meta.checksum_algorithm,
+        meta.checksum_value.as_deref(),
+    )
+    .await
+}
+
+/// Upserts the `objects` row without its side rows and returns its id. Replacing an existing row
+/// fires the etag trigger, which drops the previous object's side rows.
+async fn upsert_object_row(
+    conn: &mut diesel_async::AsyncPgConnection,
+    bucket_id: Uuid,
+    meta: &ObjectMeta,
+    last_modified: chrono::DateTime<chrono::Utc>,
+) -> Result<Uuid, diesel::result::Error> {
     let values = (
         objects::id.eq(Uuid::now_v7()),
         objects::bucket_id.eq(bucket_id),
@@ -89,68 +133,15 @@ pub(super) async fn do_upsert_object(
         objects::compressed_size.eq(meta.compressed_size.map(|s| s as i64)),
     );
 
-    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-        let object_id: Uuid = diesel::insert_into(objects::table)
-            .values(values)
-            .on_conflict((objects::bucket_id, objects::key))
-            .do_update()
-            .set(update)
-            .returning(objects::id)
-            .get_result(conn)
-            .await?;
-        // After the upsert: its row lock keeps a concurrent writer of this key from adding side
-        // rows between the clear and the commit.
-        clear_object_side_rows(conn, &[(bucket_id, meta.key.as_str())]).await?;
-        insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
-        insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
-        insert_object_checksum(
-            conn,
-            object_id,
-            meta.checksum_algorithm,
-            meta.checksum_value.as_deref(),
-        )
+    diesel::insert_into(objects::table)
+        .values(values)
+        .on_conflict((objects::bucket_id, objects::key))
+        .do_update()
+        .set(update)
+        .returning(objects::id)
+        .get_result(conn)
         .await
-    })
-    .await
-    .map_err(db_err)
 }
-
-/// Deletes the tag, ACL and checksum rows of each `(bucket_id, key)` target in one statement.
-/// Callers must run it after the upsert that replaces those objects, in the same transaction, so
-/// the row lock orders concurrent writers and a failure never leaves stale side rows.
-pub(super) async fn clear_object_side_rows(
-    conn: &mut diesel_async::AsyncPgConnection,
-    targets: &[(Uuid, &str)],
-) -> Result<(), diesel::result::Error> {
-    let bucket_ids: Vec<Uuid> = targets.iter().map(|(bucket_id, _)| *bucket_id).collect();
-    let keys: Vec<&str> = targets.iter().map(|(_, key)| *key).collect();
-    diesel::sql_query(CLEAR_OBJECT_SIDE_ROWS_SQL)
-        .bind::<Array<SqlUuid>, _>(bucket_ids)
-        .bind::<Array<Text>, _>(keys)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-/// Joins the parallel bucket-id and key arrays to existing objects on both columns, so only the
-/// named objects are touched and no bucket/key cross product is matched.
-const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
-    WITH targets AS (
-        SELECT objects.id
-        FROM objects
-        JOIN unnest($1::uuid[], $2::text[]) AS target(bucket_id, key)
-            ON objects.bucket_id = target.bucket_id AND objects.key = target.key
-    ),
-    cleared_tags AS (
-        DELETE FROM object_tags WHERE object_id IN (SELECT id FROM targets)
-    ),
-    cleared_acl AS (
-        DELETE FROM object_acl_grants WHERE object_id IN (SELECT id FROM targets)
-    ),
-    cleared_checksums AS (
-        DELETE FROM object_checksums WHERE object_id IN (SELECT id FROM targets)
-    )
-    SELECT 1";
 
 /// Load object metadata for GET/HEAD without tags or ACL side tables.
 pub async fn get_object_for_read(
@@ -167,11 +158,7 @@ pub async fn get_object_for_read(
     ctx.object_read_cache().record_miss();
     let started = crate::perf::start();
     let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = if let Some(entry) = ctx.bucket_cache().get(bucket_name) {
-        entry.id
-    } else {
-        resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
-    };
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 
     let row: ObjectReadRow = objects::table
         .left_join(object_checksums::table.on(objects::id.eq(object_checksums::object_id)))
@@ -197,6 +184,28 @@ pub async fn get_object_for_read(
         .insert(bucket_name, key, meta.clone());
     crate::perf::done_detail("get_object_for_read", started, bucket_name);
     Ok(meta)
+}
+
+/// Returns the keys in `keys` that have a current row. Reads the database directly, so the read
+/// cache cannot hide a row another writer just inserted.
+pub async fn existing_object_keys(
+    ctx: &DbContext,
+    bucket_name: &str,
+    keys: &[String],
+) -> Result<Vec<String>, StorageError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq_any(keys))
+        .select(objects::key)
+        .load(&mut conn)
+        .await
+        .map_err(db_err)
 }
 
 pub async fn get_object_meta(
@@ -267,6 +276,8 @@ pub async fn delete_objects_by_keys(
     Ok(deleted_keys)
 }
 
+/// Replaces the object's ACL grants. The object row is locked for the transaction, so concurrent
+/// writers of the same object's side rows run one after another.
 pub async fn put_object_acl(
     ctx: &DbContext,
     bucket_name: &str,
@@ -275,17 +286,11 @@ pub async fn put_object_acl(
 ) -> Result<(), StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let object_id: Uuid = objects::table
-        .filter(objects::bucket_id.eq(bucket_id))
-        .filter(objects::key.eq(key))
-        .select(objects::id)
-        .first(&mut conn)
-        .await
-        .map_err(|e| match e {
-            diesel::result::Error::NotFound => StorageError::NotFound(key.to_string()),
-            other => db_err(other),
-        })?;
-    replace_object_acl(&mut conn, object_id, Some(&acl)).await
+    conn.transaction::<_, StorageError, _>(async |conn| {
+        let object_id = lock_object_row(conn, bucket_id, key).await?;
+        replace_object_acl(conn, object_id, &acl).await
+    })
+    .await
 }
 
 pub async fn get_object_acl(
@@ -325,6 +330,8 @@ pub async fn get_object_acl(
     grants_to_acl(&owner_id, &owner_display_name, &acl_rows)
 }
 
+/// Replaces the object's tags. The object row is locked for the transaction, so concurrent writers
+/// of the same object's side rows run one after another.
 pub async fn put_object_tags(
     ctx: &DbContext,
     bucket_name: &str,
@@ -333,18 +340,31 @@ pub async fn put_object_tags(
 ) -> Result<(), StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let object_id: Uuid = objects::table
+    conn.transaction::<_, StorageError, _>(async |conn| {
+        let object_id = lock_object_row(conn, bucket_id, key).await?;
+        replace_object_tags(conn, object_id, &tags).await
+    })
+    .await
+}
+
+/// Locks the current object row until the transaction ends and returns its id, the parent of the
+/// side rows. `SELECT .. FOR UPDATE` makes writers of one key queue here.
+async fn lock_object_row(
+    conn: &mut diesel_async::AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+) -> Result<Uuid, StorageError> {
+    objects::table
         .filter(objects::bucket_id.eq(bucket_id))
         .filter(objects::key.eq(key))
         .select(objects::id)
-        .first(&mut conn)
+        .for_update()
+        .first(conn)
         .await
         .map_err(|e| match e {
             diesel::result::Error::NotFound => StorageError::NotFound(key.to_string()),
             other => db_err(other),
-        })?;
-    let tags_opt = if tags.is_empty() { None } else { Some(tags) };
-    replace_object_tags(&mut conn, object_id, tags_opt.as_ref()).await
+        })
 }
 
 pub async fn get_object_tags(
@@ -383,29 +403,16 @@ pub async fn delete_object_tags(
     put_object_tags(ctx, bucket_name, key, HashMap::new()).await
 }
 
-fn meta_for_read_cache(meta: &ObjectMeta) -> ObjectMeta {
-    ObjectMeta {
-        key: meta.key.clone(),
-        size: meta.size,
-        etag: meta.etag.clone(),
-        content_type: meta.content_type.clone(),
-        last_modified: meta.last_modified.clone(),
-        owner_id: meta.owner_id.clone(),
-        owner_display_name: meta.owner_display_name.clone(),
-        acl: None,
-        version_id: meta.version_id.clone(),
-        is_delete_marker: meta.is_delete_marker,
-        checksum_algorithm: meta.checksum_algorithm,
-        checksum_value: meta.checksum_value.clone(),
-        tags: None,
-        part_sizes: meta.part_sizes.clone(),
-        compressed_size: meta.compressed_size,
-    }
-}
-
 pub(super) fn write_through_read_cache(ctx: &DbContext, bucket_name: &str, meta: &ObjectMeta) {
-    ctx.object_read_cache()
-        .insert(bucket_name, &meta.key, meta_for_read_cache(meta));
+    ctx.object_read_cache().insert(
+        bucket_name,
+        &meta.key,
+        ObjectMeta {
+            acl: None,
+            tags: None,
+            ..meta.clone()
+        },
+    );
 }
 
 pub(crate) fn row_into_read_meta(row: ObjectRow) -> ObjectMeta {
@@ -460,44 +467,9 @@ pub(crate) async fn row_into_meta(
         .optional()
         .map_err(db_err)?;
 
-    let acl = if acl_rows.is_empty() {
-        None
-    } else {
-        Some(grants_to_acl(
-            &row.owner_id,
-            &row.owner_display_name,
-            &acl_rows,
-        )?)
-    };
-
-    let tags_map = if tags.is_empty() {
-        None
-    } else {
-        Some(tags.into_iter().collect())
-    };
-
-    let (checksum_algorithm, checksum_value) = match checksum {
-        Some((algo, value)) => (ChecksumAlgorithm::from_header_str(&algo), Some(value)),
-        None => (None, None),
-    };
-
-    Ok(ObjectMeta {
-        key: row.key,
-        size: row.size as u64,
-        etag: row.etag,
-        content_type: row.content_type,
-        last_modified: format_ts(row.last_modified),
-        owner_id: row.owner_id,
-        owner_display_name: row.owner_display_name,
-        acl,
-        version_id: row.version_id,
-        is_delete_marker: row.is_delete_marker,
-        checksum_algorithm,
-        checksum_value,
-        tags: tags_map,
-        part_sizes: part_sizes_from_db(row.part_sizes),
-        compressed_size: row.compressed_size.map(|s| s as u64),
-    })
+    let mut meta = row_into_read_meta(row);
+    apply_side_tables(&mut meta, tags, acl_rows, checksum)?;
+    Ok(meta)
 }
 
 #[derive(Queryable, Selectable)]
@@ -531,13 +503,13 @@ struct ObjectReadRow {
 async fn replace_object_tags(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    tags: Option<&HashMap<String, String>>,
+    tags: &HashMap<String, String>,
 ) -> Result<(), StorageError> {
     diesel::delete(object_tags::table.filter(object_tags::object_id.eq(object_id)))
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_tags(conn, object_id, tags)
+    insert_object_tags(conn, object_id, Some(tags))
         .await
         .map_err(db_err)
 }
@@ -572,13 +544,13 @@ async fn insert_object_tags(
 async fn replace_object_acl(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    acl: Option<&Acl>,
+    acl: &Acl,
 ) -> Result<(), StorageError> {
     diesel::delete(object_acl_grants::table.filter(object_acl_grants::object_id.eq(object_id)))
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_acl(conn, object_id, acl)
+    insert_object_acl(conn, object_id, Some(acl))
         .await
         .map_err(db_err)
 }

@@ -105,12 +105,7 @@ async fn test_console_create_folder() {
         .unwrap();
     assert_eq!(list.status(), 200);
     let body: serde_json::Value = list.json().await.unwrap();
-    let prefixes: Vec<String> = body["prefixes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p.as_str().unwrap().to_string())
-        .collect();
+    let prefixes: Vec<String> = strings(&body["prefixes"]);
     assert_eq!(prefixes, vec!["photos/".to_string()]);
 }
 
@@ -350,23 +345,9 @@ async fn test_console_orphan_meta_repair_api() {
         .as_str()
         .unwrap()
         .to_string();
-    for _ in 0..100 {
-        let job: serde_json::Value = client()
-            .get(format!("{}/api/jobs/{job_id}", base_url))
-            .header("cookie", format!("maxio_session={session}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if job["job"]["status"] != "running" {
-            assert_eq!(job["job"]["status"], "completed", "{job}");
-            assert_eq!(job["job"]["detail"]["removed"], 1, "{job}");
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let job = wait_for_job(base_url, &job_id).await;
+    assert_eq!(job["status"], "completed", "{job}");
+    assert_eq!(job["detail"]["removed"], 1, "{job}");
 
     let scan = client()
         .get(format!("{}/api/maintenance/orphan-meta", base_url))
@@ -447,25 +428,9 @@ async fn test_console_list_buckets_non_root_access_flags() {
     let root_session = console_login(&base_url).await;
     let user = "flags-user";
 
-    let create_user = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={root_session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": user }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_user.status(), 200);
-    let user_body: serde_json::Value = create_user.json().await.unwrap();
+    let user_body = create_console_user(&base_url, &root_session, user).await;
     let user_id = user_body["userId"].as_str().unwrap().to_string();
-    let access_key = user_body["accessKey"]["accessKeyId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let secret_key = user_body["accessKey"]["secretAccessKey"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (access_key, secret_key) = console_access_key(&user_body);
 
     // Identity policy: full S3 access, but only to the two "nr-allowed" / "nr-denied" buckets.
     let identity_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":["arn:aws:s3:::nr-allowed","arn:aws:s3:::nr-allowed/*","arn:aws:s3:::nr-denied","arn:aws:s3:::nr-denied/*"]}]}"#;

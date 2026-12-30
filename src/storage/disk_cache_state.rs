@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 
 pub type ObjectKey = (String, String);
 
@@ -30,13 +30,23 @@ struct Entry {
     next_clean: Option<ObjectKey>,
 }
 
+impl Entry {
+    fn new(size: u64, dirty: bool) -> Self {
+        Self {
+            size,
+            dirty,
+            used: 0,
+            prev_clean: None,
+            next_clean: None,
+        }
+    }
+}
+
 struct Shard {
     clock: Arc<AtomicU64>,
     entries: HashMap<ObjectKey, Entry>,
     clean_head: Option<ObjectKey>,
     clean_tail: Option<ObjectKey>,
-    total_size: u64,
-    dirty_count: usize,
 }
 
 impl Shard {
@@ -110,25 +120,18 @@ impl Shard {
             return;
         }
         self.unlink_clean(&key);
-        match self.clean_head.take() {
+        let old_head = self.clean_head.replace(key.clone());
+        match &old_head {
             Some(head) => {
-                if let Some(e) = self.entries.get_mut(&head) {
+                if let Some(e) = self.entries.get_mut(head) {
                     e.prev_clean = Some(key.clone());
                 }
-                if let Some(e) = self.entries.get_mut(&key) {
-                    e.prev_clean = None;
-                    e.next_clean = Some(head);
-                }
-                self.clean_head = Some(key);
             }
-            None => {
-                if let Some(e) = self.entries.get_mut(&key) {
-                    e.prev_clean = None;
-                    e.next_clean = None;
-                }
-                self.clean_head = Some(key.clone());
-                self.clean_tail = Some(key);
-            }
+            None => self.clean_tail = Some(key.clone()),
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev_clean = None;
+            e.next_clean = old_head;
         }
     }
 
@@ -140,27 +143,14 @@ impl Shard {
         }
         let size_delta = if let Some(entry) = self.entries.get_mut(&key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if !entry.dirty {
                 entry.dirty = true;
-                self.dirty_count += 1;
                 dirty_delta = 1;
             }
             delta
         } else {
-            self.entries.insert(
-                key,
-                Entry {
-                    size,
-                    dirty: true,
-                    used: 0,
-                    prev_clean: None,
-                    next_clean: None,
-                },
-            );
-            self.total_size += size;
-            self.dirty_count += 1;
+            self.entries.insert(key, Entry::new(size, true));
             dirty_delta = 1;
             size as i64
         };
@@ -171,11 +161,9 @@ impl Shard {
         let mut dirty_delta = 0i64;
         let size_delta = if let Some(entry) = self.entries.get_mut(key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if entry.dirty {
                 entry.dirty = false;
-                self.dirty_count = self.dirty_count.saturating_sub(1);
                 dirty_delta = -1;
             }
             // `used` is only set by reads, so a flushed write nobody read stays cold.
@@ -187,17 +175,7 @@ impl Shard {
             delta
         } else {
             let key = key.clone();
-            self.entries.insert(
-                key.clone(),
-                Entry {
-                    size,
-                    dirty: false,
-                    used: 0,
-                    prev_clean: None,
-                    next_clean: None,
-                },
-            );
-            self.total_size += size;
+            self.entries.insert(key.clone(), Entry::new(size, false));
             self.link_clean_head(&key);
             size as i64
         };
@@ -207,7 +185,6 @@ impl Shard {
     fn record_hit(&mut self, key: ObjectKey, size: u64) -> i64 {
         if let Some(entry) = self.entries.get_mut(&key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if entry.dirty {
                 entry.used = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -216,29 +193,17 @@ impl Shard {
             }
             return delta;
         }
-        self.entries.insert(
-            key.clone(),
-            Entry {
-                size,
-                dirty: false,
-                used: 0,
-                prev_clean: None,
-                next_clean: None,
-            },
-        );
-        self.total_size += size;
+        self.entries.insert(key.clone(), Entry::new(size, false));
         self.link_clean_head(&key);
         size as i64
     }
 
     fn remove(&mut self, key: &ObjectKey) -> Option<(u64, bool)> {
-        let entry = self.entries.remove(key)?;
-        self.total_size = self.total_size.saturating_sub(entry.size);
-        if entry.dirty {
-            self.dirty_count = self.dirty_count.saturating_sub(1);
-        } else {
+        // Unlink first: `unlink_clean` reads the entry's neighbours from the map.
+        if !self.entries.get(key)?.dirty {
             self.unlink_clean(key);
         }
+        let entry = self.entries.remove(key)?;
         Some((entry.size, entry.dirty))
     }
 
@@ -247,7 +212,6 @@ impl Shard {
         let size = self.entries.get(&key)?.size;
         self.unlink_clean(&key);
         self.entries.remove(&key)?;
-        self.total_size = self.total_size.saturating_sub(size);
         Some((key, size))
     }
 
@@ -255,20 +219,8 @@ impl Shard {
         if self.entries.contains_key(&key) {
             return;
         }
-        self.entries.insert(
-            key.clone(),
-            Entry {
-                size,
-                dirty,
-                used: 0,
-                prev_clean: None,
-                next_clean: None,
-            },
-        );
-        self.total_size += size;
-        if dirty {
-            self.dirty_count += 1;
-        } else {
+        self.entries.insert(key.clone(), Entry::new(size, dirty));
+        if !dirty {
             self.link_clean_head(&key);
         }
     }
@@ -333,8 +285,6 @@ impl DiskCacheState {
                     entries: HashMap::new(),
                     clean_head: None,
                     clean_tail: None,
-                    total_size: 0,
-                    dirty_count: 0,
                 })
             })
             .collect();
@@ -354,42 +304,15 @@ impl DiskCacheState {
         dirty_delta: i64,
         dirty_bytes_delta: i64,
     ) {
-        if size_delta != 0 {
-            if size_delta > 0 {
-                self.total_size
-                    .fetch_add(size_delta as u64, Ordering::Relaxed);
-            } else {
-                self.total_size
-                    .fetch_sub((-size_delta) as u64, Ordering::Relaxed);
-            }
-        }
-        if entry_count_delta != 0 {
-            if entry_count_delta > 0 {
-                self.entry_count
-                    .fetch_add(entry_count_delta as usize, Ordering::Relaxed);
-            } else {
-                self.entry_count
-                    .fetch_sub((-entry_count_delta) as usize, Ordering::Relaxed);
-            }
-        }
-        if dirty_delta != 0 {
-            if dirty_delta > 0 {
-                self.dirty_count
-                    .fetch_add(dirty_delta as usize, Ordering::Relaxed);
-            } else {
-                self.dirty_count
-                    .fetch_sub((-dirty_delta) as usize, Ordering::Relaxed);
-            }
-        }
-        if dirty_bytes_delta != 0 {
-            if dirty_bytes_delta > 0 {
-                self.dirty_bytes
-                    .fetch_add(dirty_bytes_delta as u64, Ordering::Relaxed);
-            } else {
-                self.dirty_bytes
-                    .fetch_sub((-dirty_bytes_delta) as u64, Ordering::Relaxed);
-            }
-        }
+        // Negative deltas wrap to the same result as a subtraction.
+        self.total_size
+            .fetch_add(size_delta as u64, Ordering::Relaxed);
+        self.entry_count
+            .fetch_add(entry_count_delta as usize, Ordering::Relaxed);
+        self.dirty_count
+            .fetch_add(dirty_delta as usize, Ordering::Relaxed);
+        self.dirty_bytes
+            .fetch_add(dirty_bytes_delta as u64, Ordering::Relaxed);
     }
 
     pub fn total_size(&self) -> u64 {
@@ -411,15 +334,17 @@ impl DiskCacheState {
     pub fn mark_dirty_sync(&self, bucket: &str, key: &str, size: u64) {
         let key = (bucket.to_string(), key.to_string());
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
-        let is_new = !shard.entries.contains_key(&key);
-        let old = shard.entries.get(&key).map(|e| (e.size, e.dirty));
+        let old = shard
+            .entries
+            .get(&key)
+            .map(|entry| (entry.size, entry.dirty));
+        let is_new = old.is_none();
         let (size_delta, dirty_delta) = shard.mark_dirty(key, size);
         drop(shard);
-        let dirty_bytes_delta = match old {
-            None => size as i64,
-            Some((_old_size, false)) => size as i64,
-            Some((old_size, true)) => size as i64 - old_size as i64,
-        };
+        let old_dirty_bytes = old
+            .and_then(|(old_size, was_dirty)| was_dirty.then_some(old_size))
+            .unwrap_or(0);
+        let dirty_bytes_delta = size as i64 - old_dirty_bytes as i64;
         self.apply_shard_deltas(
             size_delta,
             if is_new { 1 } else { 0 },
@@ -447,13 +372,57 @@ impl DiskCacheState {
         );
     }
 
+    pub fn is_dirty_sync(&self, bucket: &str, key: &str) -> bool {
+        let key = (bucket.to_string(), key.to_string());
+        self.shards[shard_index(&key)]
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.dirty)
+    }
+
     pub fn record_hit_sync(&self, bucket: &str, key: &str, size: u64) {
         let key = (bucket.to_string(), key.to_string());
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
         let is_new = !shard.entries.contains_key(&key);
+        // A dirty entry's size is counted in dirty_bytes, so a resize moves that total too.
+        let dirty_bytes_delta = match shard.entries.get(&key) {
+            Some(entry) if entry.dirty => size as i64 - entry.size as i64,
+            _ => 0,
+        };
         let size_delta = shard.record_hit(key, size);
         drop(shard);
-        self.apply_shard_deltas(size_delta, if is_new { 1 } else { 0 }, 0, 0);
+        self.apply_shard_deltas(size_delta, if is_new { 1 } else { 0 }, 0, dirty_bytes_delta);
+    }
+
+    /// Marks an existing entry dirty at its recorded size. Returns `false` when the entry is gone.
+    pub fn mark_existing_dirty_sync(&self, bucket: &str, key: &str) -> bool {
+        let key = (bucket.to_string(), key.to_string());
+        let mut shard = self.shards[shard_index(&key)].lock().unwrap();
+        let Some((size, was_dirty)) = shard.entries.get(&key).map(|e| (e.size, e.dirty)) else {
+            return false;
+        };
+        let (size_delta, dirty_delta) = shard.mark_dirty(key, size);
+        drop(shard);
+        let dirty_bytes_delta = if was_dirty { 0 } else { size as i64 };
+        self.apply_shard_deltas(size_delta, 0, dirty_delta, dirty_bytes_delta);
+        true
+    }
+
+    /// Removes an entry unless it is dirty. The check and the removal share one shard lock, so a
+    /// concurrent dirty mark cannot be lost. Returns whether the entry was removed.
+    fn remove_clean_sync(&self, key: &ObjectKey) -> bool {
+        let mut shard = self.shards[shard_index(key)].lock().unwrap();
+        if shard.entries.get(key).is_none_or(|entry| entry.dirty) {
+            return false;
+        }
+        let removed = shard.remove(key);
+        drop(shard);
+        if let Some((size, _)) = removed {
+            self.apply_shard_deltas(-(size as i64), -1, 0, 0);
+        }
+        removed.is_some()
     }
 
     pub fn remove_sync(&self, bucket: &str, key: &str) -> Option<u64> {
@@ -461,15 +430,14 @@ impl DiskCacheState {
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
         let removed = shard.remove(&key);
         drop(shard);
-        if let Some((size, dirty)) = removed {
-            self.apply_shard_deltas(-(size as i64), -1, if dirty { -1 } else { 0 }, 0);
-            if dirty {
-                self.dirty_bytes.fetch_sub(size, Ordering::Relaxed);
-            }
-            Some(size)
-        } else {
-            None
-        }
+        let (size, dirty) = removed?;
+        self.apply_shard_deltas(
+            -(size as i64),
+            -1,
+            if dirty { -1 } else { 0 },
+            if dirty { -(size as i64) } else { 0 },
+        );
+        Some(size)
     }
 
     pub fn pop_clean_lru(&self) -> Option<(ObjectKey, u64)> {
@@ -514,8 +482,6 @@ impl DiskCacheState {
             guard.entries.clear();
             guard.clean_head = None;
             guard.clean_tail = None;
-            guard.total_size = 0;
-            guard.dirty_count = 0;
         }
         let mut total_size = 0u64;
         let mut entry_count = 0usize;
@@ -610,7 +576,8 @@ impl DiskCacheState {
             if on_disk.contains_key(key) {
                 continue;
             }
-            if self.remove_sync(&key.0, &key.1).is_some() {
+            // A dirty entry holds the only copy of its bytes, so a missing cache file keeps it.
+            if self.remove_clean_sync(key) {
                 removed += 1;
             }
         }
@@ -629,7 +596,7 @@ impl DiskCacheState {
         (removed, added)
     }
 
-    fn contains_key(&self, key: &ObjectKey) -> bool {
+    pub fn contains_key(&self, key: &ObjectKey) -> bool {
         self.shards[shard_index(key)]
             .lock()
             .unwrap()
@@ -640,26 +607,10 @@ impl DiskCacheState {
     pub fn set_dirty_set(&self, dirty: HashSet<ObjectKey>) {
         for shard in &self.shards {
             let mut guard = shard.lock().unwrap();
-            guard.clean_head = None;
-            guard.clean_tail = None;
-            guard.dirty_count = 0;
-            let keys: Vec<ObjectKey> = guard.entries.keys().cloned().collect();
-            for key in &keys {
-                let is_dirty = dirty.contains(key);
-                if let Some(entry) = guard.entries.get_mut(key) {
-                    entry.dirty = is_dirty;
-                    entry.prev_clean = None;
-                    entry.next_clean = None;
-                    if is_dirty {
-                        guard.dirty_count += 1;
-                    }
-                }
+            for (key, entry) in &mut guard.entries {
+                entry.dirty = dirty.contains(key);
             }
-            for key in &keys {
-                if !dirty.contains(key) {
-                    guard.link_clean_head(key);
-                }
-            }
+            guard.rebuild_clean_lru();
         }
         self.dirty_count.store(dirty.len(), Ordering::Relaxed);
         self.recalc_dirty_bytes();
@@ -667,11 +618,6 @@ impl DiskCacheState {
 }
 
 enum StateOp {
-    MarkDirty {
-        bucket: String,
-        key: String,
-        size: u64,
-    },
     RecordHit {
         bucket: String,
         key: String,
@@ -695,14 +641,6 @@ impl CacheStateHandle {
         let handle = Self { op_tx };
         tokio::spawn(run_state_worker(state, op_rx));
         handle
-    }
-
-    pub fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
-        let _ = self.op_tx.send(StateOp::MarkDirty {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            size,
-        });
     }
 
     pub fn record_hit(&self, bucket: &str, key: &str, size: u64) {
@@ -732,8 +670,8 @@ impl CacheStateHandle {
 
 async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedReceiver<StateOp>) {
     let mut pending: HashMap<ObjectKey, StateOp> = HashMap::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(BATCH_INTERVAL_MS));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Armed only while `pending` is non-empty, so an idle worker never wakes.
+    let mut deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -741,18 +679,30 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                 match msg {
                     Some(StateOp::Drain(done)) => {
                         apply_pending(&state, &mut pending);
+                        deadline = None;
                         let _ = done.send(());
                     }
                     Some(op) => {
-                        let key = match &op {
-                            StateOp::MarkDirty { bucket, key, .. } => (bucket.clone(), key.clone()),
-                            StateOp::RecordHit { bucket, key, .. } => (bucket.clone(), key.clone()),
-                            StateOp::Remove { bucket, key } => (bucket.clone(), key.clone()),
+                        let (key, is_hit) = match &op {
+                            StateOp::RecordHit { bucket, key, .. } => {
+                                ((bucket.clone(), key.clone()), true)
+                            }
+                            StateOp::Remove { bucket, key } => ((bucket.clone(), key.clone()), false),
                             StateOp::Drain(_) => unreachable!(),
                         };
-                        pending.insert(key, op);
+                        // The first pending op starts the batch window; later ops do not extend it.
+                        if pending.is_empty() {
+                            deadline = Some(Instant::now() + Duration::from_millis(BATCH_INTERVAL_MS));
+                        }
+                        // A hit queued after a remove must not revive the entry; the remove wins.
+                        if is_hit {
+                            pending.entry(key).or_insert(op);
+                        } else {
+                            pending.insert(key, op);
+                        }
                         if pending.len() >= BATCH_MAX_OPS {
                             apply_pending(&state, &mut pending);
+                            deadline = None;
                         }
                     }
                     None => {
@@ -761,10 +711,9 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                     }
                 }
             }
-            _ = ticker.tick() => {
-                if !pending.is_empty() {
-                    apply_pending(&state, &mut pending);
-                }
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                apply_pending(&state, &mut pending);
+                deadline = None;
             }
         }
     }
@@ -773,7 +722,6 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
 fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateOp>) {
     for (_, op) in pending.drain() {
         match op {
-            StateOp::MarkDirty { bucket, key, size } => state.mark_dirty_sync(&bucket, &key, size),
             StateOp::RecordHit { bucket, key, size } => state.record_hit_sync(&bucket, &key, size),
             StateOp::Remove { bucket, key } => {
                 let _ = state.remove_sync(&bucket, &key);
@@ -786,45 +734,7 @@ fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateO
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn empty_shard() -> Shard {
-        Shard {
-            clock: Arc::new(AtomicU64::new(1)),
-            entries: HashMap::new(),
-            clean_head: None,
-            clean_tail: None,
-            total_size: 0,
-            dirty_count: 0,
-        }
-    }
-
-    fn keys_for_shard(target: usize, count: usize) -> Vec<ObjectKey> {
-        let mut keys = Vec::new();
-        let mut i = 0usize;
-        while keys.len() < count {
-            let key = ("bucket-a".to_string(), format!("k{i}"));
-            if shard_index(&key) == target {
-                keys.push(key);
-            }
-            i += 1;
-        }
-        keys
-    }
-
-    #[test]
-    fn shard_pop_all_after_record_hits() {
-        let keys = keys_for_shard(0, 10);
-        let mut shard = empty_shard();
-        for key in &keys {
-            shard.record_hit(key.clone(), 100);
-        }
-        assert_eq!(shard.entries.len(), keys.len());
-        let mut pops = 0usize;
-        while shard.pop_clean_lru().is_some() {
-            pops += 1;
-        }
-        assert_eq!(pops, keys.len());
-    }
+    use std::collections::BTreeMap;
 
     #[test]
     fn eviction_is_globally_lru_across_shards() {
@@ -842,6 +752,141 @@ mod tests {
             .collect();
         let expected: Vec<String> = keys[250..].iter().chain(&keys[..250]).cloned().collect();
         assert_eq!(evicted, expected);
+    }
+
+    #[tokio::test]
+    async fn state_worker_keeps_pending_remove_over_later_hit() {
+        let state = Arc::new(DiskCacheState::new());
+        state.mark_dirty_sync("bucket-a", "k", 10);
+        let (op_tx, op_rx) = mpsc::unbounded_channel();
+        op_tx
+            .send(StateOp::Remove {
+                bucket: "bucket-a".to_string(),
+                key: "k".to_string(),
+            })
+            .unwrap();
+        op_tx
+            .send(StateOp::RecordHit {
+                bucket: "bucket-a".to_string(),
+                key: "k".to_string(),
+                size: 10,
+            })
+            .unwrap();
+        let (drained_tx, drained_rx) = oneshot::channel();
+        op_tx.send(StateOp::Drain(drained_tx)).unwrap();
+
+        tokio::spawn(run_state_worker(Arc::clone(&state), op_rx));
+        drained_rx.await.unwrap();
+
+        assert_eq!(state.entry_count(), 0);
+    }
+
+    /// Asserts every shard's clean list links head to tail and back, and covers each clean entry once.
+    fn assert_clean_lists_valid(state: &DiskCacheState) {
+        for shard in &state.shards {
+            let guard = shard.lock().unwrap();
+            let mut forward = Vec::new();
+            let mut cursor = guard.clean_head.clone();
+            while let Some(key) = cursor {
+                let entry = guard
+                    .entries
+                    .get(&key)
+                    .expect("clean list points at a removed entry");
+                cursor = entry.next_clean.clone();
+                forward.push(key);
+            }
+            let mut backward = Vec::new();
+            let mut cursor = guard.clean_tail.clone();
+            while let Some(key) = cursor {
+                let entry = guard
+                    .entries
+                    .get(&key)
+                    .expect("clean list points at a removed entry");
+                cursor = entry.prev_clean.clone();
+                backward.push(key);
+            }
+            backward.reverse();
+            assert_eq!(forward, backward);
+            let clean_count = guard.entries.values().filter(|entry| !entry.dirty).count();
+            assert_eq!(forward.len(), clean_count);
+        }
+    }
+
+    #[test]
+    fn remove_unlinks_clean_entries_from_shard_list() {
+        let state = DiskCacheState::new();
+        let keys: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
+        let mut shard_members: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for key in &keys {
+            let object_key = ("bucket-a".to_string(), key.clone());
+            shard_members
+                .entry(shard_index(&object_key))
+                .or_default()
+                .push(key.clone());
+        }
+        // Members are in insertion (oldest-first) order.
+        let busy = shard_members
+            .values()
+            .find(|members| members.len() >= 4)
+            .expect("a shard with four keys");
+        let lone = &shard_members
+            .values()
+            .find(|members| members.len() == 1)
+            .expect("a shard with one key")[0];
+        for key in &keys {
+            state.record_hit_sync("bucket-a", key, 1);
+        }
+
+        // Tail (oldest in shard), a middle entry, and the only entry of another shard.
+        let removed = [busy[0].clone(), busy[2].clone(), lone.clone()];
+        for key in &removed {
+            state.remove_sync("bucket-a", key);
+        }
+
+        assert_clean_lists_valid(&state);
+        let expected: Vec<String> = keys
+            .iter()
+            .filter(|key| !removed.contains(key))
+            .cloned()
+            .collect();
+        let evicted: Vec<String> = (0..expected.len())
+            .map(|_| state.pop_clean_lru().unwrap().0.1)
+            .collect();
+        assert_eq!(evicted, expected);
+    }
+
+    #[tokio::test]
+    async fn queued_ops_apply_without_drain() {
+        let state = Arc::new(DiskCacheState::new());
+        let handle = CacheStateHandle::spawn(Arc::clone(&state));
+        handle.record_hit("bucket-a", "k", 10);
+
+        // Poll until the worker has applied the op; no drain is requested.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.entry_count() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.entry_count(), 1);
+    }
+
+    #[test]
+    fn idle_state_worker_does_not_wake() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = Arc::new(DiskCacheState::new());
+            let _handle = CacheStateHandle::spawn(state);
+            tokio::task::yield_now().await;
+
+            let metrics = tokio::runtime::Handle::current().metrics();
+            let parks_before = metrics.worker_park_count(0);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let parks = metrics.worker_park_count(0) - parks_before;
+            // A 1 ms ticker would wake the worker about 300 times in this window.
+            assert!(parks < 20, "idle worker parked {parks} times");
+        });
     }
 
     #[test]

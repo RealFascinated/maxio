@@ -1,3 +1,4 @@
+use maxio::storage::ObjectSideRows;
 use std::sync::Arc;
 
 use maxio::api::console::{
@@ -12,25 +13,16 @@ use maxio::storage::{
     BucketMeta, ByteStream, MetadataStore, ObjectStorage, PgMetadataStore, Storage,
     batch_delete_keys,
 };
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::postgres::Postgres;
 
-async fn test_storage(
-    data_dir: &str,
-) -> Result<(Arc<dyn Storage>, testcontainers::ContainerAsync<Postgres>), Box<dyn std::error::Error>>
-{
-    let postgres = Postgres::default().with_tag("18-alpine").start().await?;
-    let port = postgres.get_host_port_ipv4(5432).await?;
-    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    maxio::db::run_migrations(&database_url).await?;
-    let pool = maxio::db::create_pool(&database_url, Default::default()).await?;
+async fn test_storage(data_dir: &str) -> Result<Arc<dyn Storage>, Box<dyn std::error::Error>> {
+    let database_url = crate::postgres::start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS).await?;
     let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
         Arc::new(pool),
         MemoryCacheLimits::default(),
     ));
     let blobs = BlobStorage::new(data_dir).await?;
-    Ok((Arc::new(ObjectStorage::new(blobs, meta)), postgres))
+    Ok(Arc::new(ObjectStorage::new(blobs, meta)))
 }
 
 async fn create_test_bucket(storage: &dyn Storage, bucket: &str) {
@@ -95,7 +87,7 @@ fn parent_folder_prefix_ignores_root_files_and_folder_markers() {
 #[tokio::test]
 async fn folder_delete_stats_counts_nested_objects() {
     let temp = tempfile::tempdir().unwrap();
-    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    let storage = test_storage(temp.path().to_str().unwrap()).await.unwrap();
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     storage
@@ -106,6 +98,8 @@ async fn folder_delete_stats_counts_nested_objects() {
             Box::pin(tokio::io::empty()),
             None,
             None,
+            Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -117,6 +111,8 @@ async fn folder_delete_stats_counts_nested_objects() {
             bytes(b"photo-data"),
             None,
             None,
+            Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -128,6 +124,8 @@ async fn folder_delete_stats_counts_nested_objects() {
             bytes(b"note"),
             None,
             None,
+            Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -143,7 +141,7 @@ async fn folder_delete_stats_counts_nested_objects() {
 #[tokio::test]
 async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
     let temp = tempfile::tempdir().unwrap();
-    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    let storage = test_storage(temp.path().to_str().unwrap()).await.unwrap();
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     for (key, body, content_type) in [
@@ -158,7 +156,16 @@ async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
         ("cafe/menu.txt", &b"nope"[..], "text/plain"),
     ] {
         storage
-            .put_object("bucket", key, content_type, bytes(body), None, None)
+            .put_object(
+                "bucket",
+                key,
+                content_type,
+                bytes(body),
+                None,
+                None,
+                Default::default(),
+                ObjectSideRows::default(),
+            )
             .await
             .unwrap();
     }
@@ -182,7 +189,7 @@ async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
 #[tokio::test]
 async fn deleting_last_console_file_preserves_parent_folder_marker() {
     let temp = tempfile::tempdir().unwrap();
-    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    let storage = test_storage(temp.path().to_str().unwrap()).await.unwrap();
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     storage
@@ -193,6 +200,8 @@ async fn deleting_last_console_file_preserves_parent_folder_marker() {
             bytes(b"hello"),
             None,
             None,
+            Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -216,7 +225,7 @@ async fn deleting_last_console_file_preserves_parent_folder_marker() {
 #[tokio::test]
 async fn deleting_folder_marker_does_not_recreate_it() {
     let temp = tempfile::tempdir().unwrap();
-    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    let storage = test_storage(temp.path().to_str().unwrap()).await.unwrap();
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     storage
@@ -227,6 +236,8 @@ async fn deleting_folder_marker_does_not_recreate_it() {
             Box::pin(tokio::io::empty()),
             None,
             None,
+            Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -275,15 +286,33 @@ fn object_get_op_from_query_download_and_presign() {
 #[tokio::test]
 async fn batch_delete_keys_removes_objects() {
     let temp = tempfile::tempdir().unwrap();
-    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    let storage = test_storage(temp.path().to_str().unwrap()).await.unwrap();
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     storage
-        .put_object("bucket", "a.txt", "text/plain", bytes(b"a"), None, None)
+        .put_object(
+            "bucket",
+            "a.txt",
+            "text/plain",
+            bytes(b"a"),
+            None,
+            None,
+            Default::default(),
+            ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     storage
-        .put_object("bucket", "b.txt", "text/plain", bytes(b"b"), None, None)
+        .put_object(
+            "bucket",
+            "b.txt",
+            "text/plain",
+            bytes(b"b"),
+            None,
+            None,
+            Default::default(),
+            ObjectSideRows::default(),
+        )
         .await
         .unwrap();
 

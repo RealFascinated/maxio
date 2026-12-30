@@ -7,13 +7,15 @@
     "dev": "svelte-kit sync && vite dev --host 127.0.0.1 --port 5173 --strictPort --clearScreen false --logLevel error",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+    "test": "bun test src"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^4.0.2",
     "@sveltejs/kit": "^3.7.0",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tailwindcss/vite": "^4.3.5",
+    "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
     "svelte": "^5.63.1",
     "svelte-check": "^4.8.2",
@@ -26,6 +28,7 @@
     "@fontsource/geist-sans": "^6.0.1",
     "@tanstack/svelte-query": "^6.4.15",
     "@tanstack/svelte-table": "^9.3.8",
+    "@tanstack/svelte-virtual": "^3.14.5",
     "bits-ui": "^2.24.4",
     "clsx": "^2.1.1",
     "lucide-svelte": "^1.0.1",

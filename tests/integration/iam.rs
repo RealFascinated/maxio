@@ -62,24 +62,7 @@ async fn test_iam_user_policy_grants_object_read() {
         200
     );
 
-    assert_eq!(
-        iam_action(
-            &base_url,
-            &[("Action", "CreateUser"), ("UserName", "reader")],
-        )
-        .await
-        .status(),
-        200
-    );
-
-    let key_resp = iam_action(
-        &base_url,
-        &[("Action", "CreateAccessKey"), ("UserName", "reader")],
-    )
-    .await;
-    let key_body = key_resp.text().await.unwrap();
-    let access_key_id = extract_xml_tag(&key_body, "AccessKeyId").unwrap();
-    let secret = extract_xml_tag(&key_body, "SecretAccessKey").unwrap();
+    let (access_key_id, secret) = create_user_with_key(&base_url, "reader").await;
 
     let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::iam-read-bucket/*"]}]}"#;
     assert_eq!(
@@ -157,21 +140,7 @@ async fn test_iam_list_and_delete_user() {
 async fn test_iam_non_admin_denied() {
     let base_url = start_server().await;
 
-    assert_eq!(
-        iam_action(&base_url, &[("Action", "CreateUser"), ("UserName", "bob")],)
-            .await
-            .status(),
-        200
-    );
-
-    let key_resp = iam_action(
-        &base_url,
-        &[("Action", "CreateAccessKey"), ("UserName", "bob")],
-    )
-    .await;
-    let key_body = key_resp.text().await.unwrap();
-    let access_key_id = extract_xml_tag(&key_body, "AccessKeyId").unwrap();
-    let secret = extract_xml_tag(&key_body, "SecretAccessKey").unwrap();
+    let (access_key_id, secret) = create_user_with_key(&base_url, "bob").await;
 
     let body = "Action=CreateUser&UserName=carol";
     let denied = s3_request_as(
@@ -187,9 +156,8 @@ async fn test_iam_non_admin_denied() {
 
 #[tokio::test]
 async fn test_list_users_matches_get_user_for_each_user() {
-    let (_postgres, database_url) = start_postgres().await;
-    maxio::db::run_migrations(&database_url).await.unwrap();
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let database_url = start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
     let repo = IamRepo::new(pool);

@@ -28,7 +28,7 @@ pub use versions::*;
 use crate::db::{BucketCache, CachedBucketEntry, DbPool};
 use crate::iam::Acl;
 use crate::iam::acl::{AclGrant, AclPermission, Grantee};
-use crate::storage::StorageError;
+use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::{DateTime, Utc};
 use diesel_async::AsyncPgConnection;
 use uuid::Uuid;
@@ -156,6 +156,35 @@ pub(crate) fn grants_to_acl(
     })
 }
 
+/// Fills an object's tags, ACL and checksum from the rows read alongside its `objects` row. `meta`
+/// must already hold that row's fields, since the ACL is built with its owner.
+pub(crate) fn apply_side_tables(
+    meta: &mut ObjectMeta,
+    tags: Vec<(String, String)>,
+    acl_rows: Vec<AclGrantRow>,
+    checksum: Option<(String, String)>,
+) -> Result<(), StorageError> {
+    meta.acl = if acl_rows.is_empty() {
+        None
+    } else {
+        Some(grants_to_acl(
+            &meta.owner_id,
+            &meta.owner_display_name,
+            &acl_rows,
+        )?)
+    };
+    meta.tags = if tags.is_empty() {
+        None
+    } else {
+        Some(tags.into_iter().collect())
+    };
+    (meta.checksum_algorithm, meta.checksum_value) = match checksum {
+        Some((algorithm, value)) => (ChecksumAlgorithm::from_header_str(&algorithm), Some(value)),
+        None => (None, None),
+    };
+    Ok(())
+}
+
 pub(crate) fn part_sizes_to_db(sizes: Option<&[u64]>) -> Option<Vec<i64>> {
     sizes.map(|s| s.iter().map(|v| *v as i64).collect())
 }
@@ -190,7 +219,7 @@ pub(crate) async fn resolve_bucket_id(
 #[derive(Debug, Clone)]
 pub struct PutBucketContext {
     pub bucket_id: Uuid,
-    pub versioning: bool,
+    pub versioning: crate::storage::VersioningState,
     pub compression: crate::storage::compression::Compression,
     pub owner_id: String,
     pub owner_display_name: String,
@@ -200,7 +229,7 @@ impl From<CachedBucketEntry> for PutBucketContext {
     fn from(entry: CachedBucketEntry) -> Self {
         Self {
             bucket_id: entry.id,
-            versioning: entry.versioning,
+            versioning: entry.versioning_state(),
             compression: entry.compression,
             owner_id: entry.owner_id,
             owner_display_name: entry.owner_display_name,

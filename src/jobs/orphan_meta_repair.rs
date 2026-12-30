@@ -5,14 +5,15 @@ use async_trait::async_trait;
 use crate::db::DbPool;
 use crate::storage::blob::BlobStorage;
 use crate::storage::orphans;
-use crate::storage::{MetadataStore, StorageError};
+use crate::storage::{Storage, StorageError};
 
 use super::{Job, JobContext, JobHandler, JobOutcome};
 
-/// Deletes metadata rows whose bytes are missing from the data directory and cache.
+/// Deletes metadata rows whose bytes are missing from the data directory and cache. Repairs go
+/// through the shared storage so they take the same key locks as live writes.
 pub struct OrphanMetaRepairJob {
     pub pool: Arc<DbPool>,
-    pub meta: Arc<dyn MetadataStore>,
+    pub storage: Arc<dyn Storage>,
     pub data_dir: String,
     pub cache_dir: Option<String>,
 }
@@ -31,7 +32,10 @@ impl JobHandler for OrphanMetaRepairJob {
             orphans::scan_orphaned_meta(Arc::clone(&self.pool), &blobs, self.cache_dir.as_deref())
                 .await?;
         job.total = Some(found.len() as i64);
-        let removed = orphans::delete_orphaned_meta(self.meta.as_ref(), &found).await?;
+        let removed = self
+            .storage
+            .repair_orphaned_meta(self.cache_dir.as_deref(), &found)
+            .await?;
         job.processed = removed as i64;
         job.detail = serde_json::json!({"removed": removed});
         Ok(JobOutcome::Completed)

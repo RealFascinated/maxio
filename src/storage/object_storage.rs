@@ -1,27 +1,58 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use std::time::Duration;
 
-use super::blob::{BlobStorage, validate_key, validate_upload_id};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use tokio_util::task::TaskTracker;
+
+use super::ObjectSideRows;
+use super::blob::{
+    BlobStorage, TempPathGuard, canonical_key, is_canonical_key, key_segments,
+    publish_file_over_previous, validate_key, validate_new_key, validate_upload_id,
+    verify_folder_marker_body,
+};
+use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
 use super::metadata::{MetadataStore, PutBucketContext};
 use super::traits::{ListPage, Storage};
+use super::upload_locks::UploadLocks;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
-    StorageError, normalize_object_meta, validate_bucket_name,
+    StorageError, VersioningState, normalize_object_meta, validate_bucket_name,
+};
+use crate::cache::MetricsLruCache;
+use crate::db::repos::{
+    BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, KeyWrite, LifecycleProbe,
+    LifecycleTarget, ReplacedEntries,
 };
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
 const LIFECYCLE_SWEEP_BATCH: i64 = 500;
+/// How long a failed row write is re-checked before the file swap is undone.
+const LOST_REPLY_WINDOW: Duration = Duration::from_secs(2);
+const LOST_REPLY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Keys per lock hold when a versioned bucket's lifecycle page is rechecked and deleted.
+const LIFECYCLE_VERSIONED_CHUNK: usize = 16;
+/// Keys per lock hold when a DeleteObjects batch deletes explicit version ids.
+const DELETE_OBJECTS_KEY_CHUNK: usize = 16;
+/// Keys per lock hold when a DeleteObjects batch writes delete markers. Each hold costs one
+/// marker commit for the whole chunk, so it is larger than the version-id chunk.
+const DELETE_MARKERS_KEY_CHUNK: usize = 256;
 use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
 /// rewrite all swap a payload file and its metadata row, which must not interleave.
-/// Keys share a fixed set of stripes, so unrelated keys rarely contend.
+/// Keys share a fixed set of stripes, so unrelated keys rarely contend. Collisions only add
+/// contention, never deadlock, because `lock_many` takes stripes in order.
 pub(super) struct KeyLocks {
-    stripes: Vec<tokio::sync::Mutex<()>>,
+    stripes: Vec<tokio::sync::RwLock<()>>,
 }
 
 impl KeyLocks {
@@ -30,21 +61,34 @@ impl KeyLocks {
     fn new() -> Self {
         Self {
             stripes: (0..Self::STRIPES)
-                .map(|_| tokio::sync::Mutex::new(()))
+                .map(|_| tokio::sync::RwLock::new(()))
                 .collect(),
         }
     }
 
+    /// Hashes the canonical segments of `key`, so every spelling of one file shares a stripe.
+    /// Walks the key without allocating.
     fn stripe(bucket: &str, key: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bucket.hash(&mut hasher);
-        key.hash(&mut hasher);
+        for segment in key_segments(key) {
+            hasher.write(b"/");
+            hasher.write(segment.as_bytes());
+        }
+        if key.ends_with('/') {
+            hasher.write(b"/");
+        }
         hasher.finish() as usize % Self::STRIPES
     }
 
-    pub(super) async fn lock(&self, bucket: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
-        self.stripes[Self::stripe(bucket, key)].lock().await
+    /// Exclusive guard for the key's stripe.
+    pub(super) async fn lock(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.stripes[Self::stripe(bucket, key)].write().await
     }
 
     /// Locks every key's stripe in ascending order, so concurrent callers cannot deadlock.
@@ -52,31 +96,203 @@ impl KeyLocks {
         &self,
         bucket: &str,
         keys: impl Iterator<Item = &'a str>,
-    ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+    ) -> Vec<tokio::sync::RwLockWriteGuard<'_, ()>> {
         let mut indexes: Vec<usize> = keys.map(|key| Self::stripe(bucket, key)).collect();
         indexes.sort_unstable();
         indexes.dedup();
         let mut guards = Vec::with_capacity(indexes.len());
         for index in indexes {
-            guards.push(self.stripes[index].lock().await);
+            guards.push(self.stripes[index].write().await);
         }
         guards
     }
 }
 
+/// Settles a row write that returned an error. The reply may have been lost after the row
+/// committed, so `read_back` re-reads the row: if it shows this write, the write counts as
+/// committed. Failed reads are retried within `LOST_REPLY_WINDOW`. If the row still cannot be read,
+/// or does not show this write, the original error is returned so the caller restores the
+/// previous file.
+async fn settle_failed_write<Read, ReadFuture>(
+    operation: &str,
+    error: StorageError,
+    read_back: Read,
+) -> Result<(), StorageError>
+where
+    Read: Fn() -> ReadFuture,
+    ReadFuture: Future<Output = Result<bool, StorageError>> + Send,
+{
+    let deadline = tokio::time::Instant::now() + LOST_REPLY_WINDOW;
+    loop {
+        match read_back().await {
+            Ok(true) => {
+                tracing::warn!(
+                    "{operation} failed but its row was written; treating it as committed: {error}"
+                );
+                return Ok(());
+            }
+            Ok(false) => return Err(error),
+            Err(read_error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "{operation} failed and its row could not be read back; restoring the previous file: {read_error}"
+                    );
+                    return Err(error);
+                }
+                tokio::time::sleep(LOST_REPLY_RETRY_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// The `last_modified` of a versioned write. A null version is named by its `last_modified`
+/// (see `ObjectMeta::version_file_id`), so the new write must come after the existing null, or
+/// the two would share one file name.
+fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
+    let now = ObjectStorage::now_ts();
+    match existing_null {
+        Some(null) if null.last_modified >= now => {
+            let bumped = chrono::DateTime::parse_from_rfc3339(&null.last_modified)
+                .expect("stored last_modified is RFC 3339")
+                + chrono::Duration::milliseconds(1);
+            bumped.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+        }
+        _ => now,
+    }
+}
+
+/// Removes the version file a write created for `object_meta`, when it has one. Called only for
+/// a write that did not commit, so the file is unreferenced; a failed removal only leaks it.
+async fn discard_uncommitted_version(
+    blobs: &BlobStorage,
+    bucket: &str,
+    key: &str,
+    object_meta: &ObjectMeta,
+) {
+    if let Some(version_id) = object_meta.version_id.as_deref() {
+        let _ = blobs.unlink_version_blobs(bucket, key, version_id).await;
+    }
+}
+
+/// Whether a re-read row is the one a write recorded. A missing row means the write did not land.
+fn is_same_write(
+    read: Result<ObjectMeta, StorageError>,
+    written: &ObjectMeta,
+) -> Result<bool, StorageError> {
+    match read {
+        Ok(row) => Ok(row.etag == written.etag
+            && row.last_modified == written.last_modified
+            && row.version_id == written.version_id),
+        Err(StorageError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Builds a DeleteObjects reply in request order from the outcome of each distinct
+/// (key, version id) pair. The last entry for a pair takes the outcome itself; earlier repeats
+/// get a copy, so every entry for one pair reports the same result.
+fn batch_reply(
+    objects: &[BatchDeleteObject],
+    mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>>,
+) -> Vec<(BatchDeleteObject, Result<DeleteResult, StorageError>)> {
+    let mut last_positions: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    for (position, object) in objects.iter().enumerate() {
+        last_positions.insert(
+            (object.key.as_str(), object.version_id.as_deref()),
+            position,
+        );
+    }
+    objects
+        .iter()
+        .enumerate()
+        .map(|(position, object)| {
+            let identity = (object.key.clone(), object.version_id.clone());
+            let is_last_entry =
+                last_positions[&(object.key.as_str(), object.version_id.as_deref())] == position;
+            let outcome = if is_last_entry {
+                results.remove(&identity)
+            } else {
+                results.get(&identity).map(copy_outcome)
+            };
+            let outcome = outcome.unwrap_or_else(|| {
+                Ok(DeleteResult {
+                    version_id: object.version_id.clone(),
+                    is_delete_marker: false,
+                })
+            });
+            (object.clone(), outcome)
+        })
+        .collect()
+}
+
+/// Copies a batch outcome for a repeated entry. `StorageError` cannot be cloned, so a repeated
+/// failure carries the original message instead of its error variant.
+fn copy_outcome(
+    outcome: &Result<DeleteResult, StorageError>,
+) -> Result<DeleteResult, StorageError> {
+    match outcome {
+        Ok(result) => Ok(DeleteResult {
+            version_id: result.version_id.clone(),
+            is_delete_marker: result.is_delete_marker,
+        }),
+        Err(error) => Err(StorageError::Io(std::io::Error::other(error.to_string()))),
+    }
+}
+
+/// Completed uploads kept so a Complete whose reply was lost can be retried. Bounded, so the
+/// oldest results are forgotten first.
+const COMPLETED_UPLOAD_CAPACITY: usize = 1_000;
+/// Name of the completed-upload cache. Its hits and misses are not recorded, because
+/// `ObjectStorage` is built before the metrics registry exists.
+const COMPLETED_UPLOAD_CACHE_NAME: &str = "completed_upload";
+
+/// The outcome of a finished Complete, with the request it answered. A repeated Complete must
+/// match all of it to get the same result.
+#[derive(Clone)]
+struct CompletedUpload {
+    bucket: String,
+    key: String,
+    parts: Vec<(u32, String)>,
+    result: PutResult,
+}
+
+/// Cloning shares all state: the locks, caches and publish tracker are behind `Arc`s, so a clone
+/// can move into a publish task.
+#[derive(Clone)]
 pub struct ObjectStorage {
-    pub(super) blobs: BlobStorage,
+    pub(super) blobs: Arc<BlobStorage>,
     pub(super) meta: Arc<dyn MetadataStore>,
-    pub(super) key_locks: KeyLocks,
+    /// Shared with the spawned publish tasks, which must outlive the request that started them.
+    pub(super) key_locks: Arc<KeyLocks>,
+    /// Keyed by upload id. UploadPart takes it shared; Complete and Abort take it exclusive, so a
+    /// part's file and row are never seen apart by them. Kept separate from `key_locks` because
+    /// Complete also takes a key lock.
+    upload_locks: Arc<UploadLocks>,
+    /// Keyed by upload id. Holds the results of recently completed uploads for retries.
+    completed_uploads: Arc<MetricsLruCache<String, CompletedUpload>>,
+    /// Keyed by upload id and part number. Serializes swaps of the same part, so two re-uploads of
+    /// one part cannot interleave their file and row writes.
+    part_locks: Arc<KeyLocks>,
+    /// Publish tasks run detached from their requests; shutdown waits for them before the cache is
+    /// flushed.
+    publish_tasks: TaskTracker,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
 impl ObjectStorage {
     pub fn new(blobs: BlobStorage, meta: Arc<dyn MetadataStore>) -> Self {
         Self {
-            blobs,
+            blobs: Arc::new(blobs),
             meta,
-            key_locks: KeyLocks::new(),
+            key_locks: Arc::new(KeyLocks::new()),
+            upload_locks: Arc::new(UploadLocks::default()),
+            completed_uploads: Arc::new(MetricsLruCache::new(
+                None,
+                COMPLETED_UPLOAD_CACHE_NAME,
+                COMPLETED_UPLOAD_CAPACITY,
+            )),
+            part_locks: Arc::new(KeyLocks::new()),
+            publish_tasks: TaskTracker::new(),
             metrics: None,
         }
     }
@@ -98,73 +314,269 @@ impl ObjectStorage {
         Ok((prep.owner_id, prep.owner_display_name))
     }
 
-    fn now_ts() -> String {
+    /// Whether the bucket has ever been versioned, which makes its current objects' version files
+    /// authoritative. Reads the cached bucket entry, so it costs no query on a warm bucket.
+    pub(super) async fn bucket_is_versioned(&self, bucket: &str) -> Result<bool, StorageError> {
+        Ok(self.meta.get_versioning_state(bucket).await?
+            != crate::storage::VersioningState::Unversioned)
+    }
+
+    /// Re-reads the row after its payload failed to open with `NotFound` or `VersionNotFound`. A
+    /// compression swap or a newer write causes that, and a stale row from the object read cache
+    /// can be the cause. The re-read bypasses the cache and feeds the caller's single retry.
+    ///
+    /// Returns `None` when the original `error` should stand: it is not a missing payload, the
+    /// fresh row is a delete marker, or `require_same_write` is set and the fresh row is a different
+    /// write. Callers with `require_same_write` have already sent headers from `stale`. `version_id`
+    /// selects the version row, or the current row when `None`.
+    async fn fresh_row_after_missing_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        stale: &ObjectMeta,
+        error: &StorageError,
+        require_same_write: bool,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        if !matches!(
+            error,
+            StorageError::NotFound(_) | StorageError::VersionNotFound(_)
+        ) {
+            return Ok(None);
+        }
+        self.meta.invalidate_object(bucket, key).await;
+        let fresh = match version_id {
+            Some(version_id) => {
+                self.meta
+                    .get_object_version_meta(bucket, key, version_id)
+                    .await?
+            }
+            None => self.meta.get_object_for_read(bucket, key).await?,
+        };
+        if fresh.is_delete_marker {
+            return Ok(None);
+        }
+        // A current null has version_id None, while a later null row carries Some("null"); the
+        // comparison is exact so those two are never taken for the same write.
+        let same_write = stale.size == fresh.size
+            && stale.etag == fresh.etag
+            && stale.last_modified == fresh.last_modified
+            && stale.version_id == fresh.version_id;
+        if require_same_write && !same_write {
+            return Ok(None);
+        }
+        Ok(Some(fresh))
+    }
+
+    pub(super) fn now_ts() -> String {
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
             .to_string()
     }
 
-    async fn publish_written_payload(
-        &self,
-        bucket: &str,
-        key: &str,
-        written: &super::blob::WrittenPayload,
-        size: u64,
-    ) -> Result<(), StorageError> {
-        let started = crate::perf::start();
-        BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await?;
-        if let Some(ref m) = self.metrics {
-            m.record_drive_write_op();
-        }
-        self.blobs
-            .complete_object_write(bucket, key, &written.final_path, size)
-            .await?;
-        crate::perf::done_detail("storage_publish_object", started, bucket);
-        Ok(())
-    }
-
-    async fn finalize_written_object(
+    /// Publishes a written payload and records its row, keeping the previous file until the row is
+    /// written. Runs in its own task so a dropped request cannot stop the swap between the rename
+    /// and the row write, nor leave the previous file unrestored. The version id and
+    /// `last_modified` are assigned here under the key lock, because they must match the bucket
+    /// state and the null version the write replaces.
+    pub(super) async fn finalize_written_object(
         &self,
         bucket: &str,
         key: &str,
         mut object_meta: ObjectMeta,
         written: super::blob::WrittenPayload,
-        versioned: bool,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: PutBucketContext,
     ) -> Result<PutResult, StorageError> {
-        let _key_guard = self.key_locks.lock(bucket, key).await;
-        self.publish_written_payload(
-            bucket,
-            key,
-            &written,
-            written.compressed_size.unwrap_or(written.size),
-        )
-        .await?;
-        if let Err(e) = self.meta.upsert_object(bucket, &object_meta, put_ctx).await {
-            let _ = BlobStorage::remove_published_payload(&written.final_path).await;
-            return Err(e);
-        }
+        let backup_path = self.blobs.new_object_backup_path(bucket)?;
+        let size = written.compressed_size.unwrap_or(written.size);
+        let blobs = Arc::clone(&self.blobs);
+        let meta = Arc::clone(&self.meta);
+        let key_locks = Arc::clone(&self.key_locks);
+        let metrics = self.metrics.clone();
+        let publish_tasks = self.publish_tasks.clone();
+        let bucket_owned = bucket.to_string();
+        let key_owned = key.to_string();
+        self.publish_tasks
+            .spawn(async move {
+                let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
+                // Pinned until the end of this task: the cache file must survive the row write and
+                // the preserved-payload copy, which both read it.
+                let _pin = blobs.pin_cached_object(&bucket_owned, &key_owned);
+                // Removes the temp payload on any early return.
+                let payload = TempPathGuard::new(written.tmp_path);
+                let versioning = meta.get_versioning_state(&bucket_owned).await?;
+                // An unversioned write replaces the object outright, so it skips both lookups.
+                let (existing_null, current) = if versioning == VersioningState::Unversioned {
+                    (None, None)
+                } else {
+                    let replaced = meta.get_replaced_entries(&bucket_owned, &key_owned).await?;
+                    (replaced.null, replaced.current)
+                };
+                object_meta.last_modified = versioned_last_modified(existing_null.as_ref());
+                object_meta.version_id =
+                    (versioning == VersioningState::Enabled).then(BlobStorage::generate_version_id);
 
-        if versioned {
-            self.meta.insert_version(bucket, &object_meta).await?;
-            self.blobs
-                .archive_version(
-                    bucket,
-                    key,
-                    object_meta.version_id.as_ref().unwrap(),
-                    &written.final_path,
+                // Keeps the bytes the write is about to replace, before anything changes. A
+                // suspended write replaces the current null without keeping it.
+                if let Some(current) = current.as_ref()
+                    && (versioning == VersioningState::Enabled || current.version_id.is_some())
+                {
+                    blobs
+                        .preserve_current_payload(&bucket_owned, &key_owned, current)
+                        .await?;
+                }
+                // The new version's file links to the temp payload, which the swap below then moves
+                // into place, so both names share one inode and nothing is written in place.
+                if let Some(version_id) = object_meta.version_id.as_deref() {
+                    blobs
+                        .archive_version(&bucket_owned, &key_owned, version_id, &payload.path)
+                        .await?;
+                }
+
+                blobs.discard_cached_object(&bucket_owned, &key_owned).await;
+                let started = crate::perf::start();
+                let published = match publish_file_over_previous(
+                    payload,
+                    written.final_path.clone(),
+                    backup_path,
                 )
-                .await?;
-        }
+                .await
+                {
+                    Ok(published) => published,
+                    Err(error) => {
+                        discard_uncommitted_version(
+                            &blobs,
+                            &bucket_owned,
+                            &key_owned,
+                            &object_meta,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                if let Some(ref m) = metrics {
+                    m.record_drive_write_op();
+                }
+                let commit_result = match versioning {
+                    VersioningState::Unversioned => {
+                        meta.upsert_object(&bucket_owned, &object_meta, Some(&put_ctx))
+                            .await
+                    }
+                    VersioningState::Enabled => meta
+                        .commit_key_write(&bucket_owned, KeyWrite::Version(&object_meta))
+                        .await
+                        .map(|_| ()),
+                    VersioningState::Suspended => meta
+                        .commit_key_write(&bucket_owned, KeyWrite::NullObject(&object_meta))
+                        .await
+                        .map(|_| ()),
+                };
+                if let Err(error) = commit_result {
+                    meta.invalidate_object(&bucket_owned, &key_owned).await;
+                    let settled =
+                        settle_failed_write("write_object", error, || {
+                            let meta = Arc::clone(&meta);
+                            let bucket = bucket_owned.clone();
+                            let key = key_owned.clone();
+                            let written = object_meta.clone();
+                            async move {
+                                is_same_write(meta.get_object_meta(&bucket, &key).await, &written)
+                            }
+                        })
+                        .await;
+                    if let Err(error) = settled {
+                        // Only a row that is definitely absent means the new version file is
+                        // unreferenced. If the row cannot be read, the file stays.
+                        if let Ok(false) = is_same_write(
+                            meta.get_object_meta(&bucket_owned, &key_owned).await,
+                            &object_meta,
+                        ) {
+                            discard_uncommitted_version(
+                                &blobs,
+                                &bucket_owned,
+                                &key_owned,
+                                &object_meta,
+                            )
+                            .await;
+                        }
+                        return Err(error);
+                    }
+                }
+                published.commit(&publish_tasks);
+                blobs
+                    .complete_object_write(&bucket_owned, &key_owned, &written.final_path, size)
+                    .await;
+                crate::perf::done_detail("storage_publish_object", started, &bucket_owned);
 
-        Ok(PutResult {
-            size: written.size,
-            etag: object_meta.etag.clone(),
-            last_modified: object_meta.last_modified.clone(),
-            version_id: object_meta.version_id.take(),
-            checksum_algorithm: written.checksum_algorithm,
-            checksum_value: written.checksum_value,
-        })
+                // The replaced null's file is no longer referenced once a suspended write
+                // overwrites it. A non-canonical key shares its version directory with the
+                // canonical key, so its files are never removed.
+                if let Some(old_null) = existing_null.as_ref()
+                    && versioning == VersioningState::Suspended
+                    && is_canonical_key(&key_owned)
+                {
+                    let _ = blobs
+                        .unlink_version_blobs(
+                            &bucket_owned,
+                            &key_owned,
+                            &old_null.version_file_id(),
+                        )
+                        .await;
+                }
+
+                Ok(PutResult {
+                    size: written.size,
+                    etag: object_meta.etag.clone(),
+                    last_modified: object_meta.last_modified.clone(),
+                    version_id: object_meta.version_id.take(),
+                    checksum_algorithm: written.checksum_algorithm,
+                    checksum_value: written.checksum_value,
+                })
+            })
+            .await
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
+    }
+
+    /// Non-canonical keys among `keys` whose canonical spelling has an objects row. Such a key's
+    /// current file is that row's file, so removing the key must not unlink or overwrite it. Makes
+    /// one metadata query, and none when every key is canonical.
+    async fn keys_shadowed_by_canonical<'a>(
+        &self,
+        bucket: &str,
+        keys: impl Iterator<Item = &'a str>,
+    ) -> Result<HashSet<String>, StorageError> {
+        let (non_canonical_keys, canonical_keys): (Vec<&str>, Vec<String>) = keys
+            .filter(|key| !is_canonical_key(key))
+            .map(|key| (key, canonical_key(key)))
+            .unzip();
+        if canonical_keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let existing: HashSet<String> = self
+            .meta
+            .existing_object_keys(bucket, &canonical_keys)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(non_canonical_keys
+            .into_iter()
+            .zip(canonical_keys)
+            .filter(|(_, canonical)| existing.contains(canonical))
+            .map(|(key, _)| key.to_string())
+            .collect())
+    }
+
+    /// Unlinks the current file of `key`, unless a canonical key with a row owns that file.
+    async fn unlink_current_file(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        if self
+            .keys_shadowed_by_canonical(bucket, std::iter::once(key))
+            .await?
+            .is_empty()
+        {
+            self.blobs.unlink_object(bucket, key).await
+        } else {
+            Ok(())
+        }
     }
 
     async fn sync_current_blobs_after_version_change(
@@ -172,13 +584,23 @@ impl ObjectStorage {
         bucket: &str,
         key: &str,
     ) -> Result<(), StorageError> {
+        // A shadowed key's file belongs to the canonical key; restoring or unlinking it here would
+        // overwrite the canonical object.
+        if !self
+            .keys_shadowed_by_canonical(bucket, std::iter::once(key))
+            .await?
+            .is_empty()
+        {
+            return Ok(());
+        }
         match self.meta.get_object_meta(bucket, key).await {
             Ok(meta) => {
                 if meta.is_delete_marker {
                     self.blobs.unlink_object(bucket, key).await?;
-                } else if let Some(ref version_id) = meta.version_id {
+                } else {
+                    // A promoted null is repointed as the current null object, which has no version id.
                     self.blobs
-                        .restore_current_from_version(bucket, key, version_id)
+                        .restore_current_from_version(bucket, key, &meta.version_file_id())
                         .await?;
                 }
             }
@@ -202,50 +624,63 @@ impl ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: &DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError> {
         validate_bucket_name(bucket)?;
-        validate_key(key)?;
+        validate_new_key(key)?;
 
         if key.ends_with('/') {
+            verify_folder_marker_body(body, checksum, declared).await?;
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
+            let last_modified = Self::now_ts();
             let mut meta = ObjectMeta {
                 key: key.to_string(),
                 size: 0,
                 etag: etag.clone(),
                 content_type: "application/x-directory".to_string(),
-                last_modified: Self::now_ts(),
+                last_modified: last_modified.clone(),
                 owner_id: prep.owner_id.clone(),
                 owner_display_name: prep.owner_display_name.clone(),
-                acl: None,
+                acl: side_rows.acl,
                 version_id: None,
                 is_delete_marker: false,
                 checksum_algorithm: None,
                 checksum_value: None,
-                tags: None,
+                tags: side_rows.tags,
                 part_sizes: None,
                 compressed_size: None,
             };
             normalize_object_meta(&mut meta, &prep.owner_id, &prep.owner_display_name);
-            self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+            let version_id = if prep.versioning == VersioningState::Unversioned {
+                self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+                None
+            } else {
+                // Under the key lock, so the row replaces the key's current entry without a
+                // concurrent write slipping in between.
+                let _key_guard = self.key_locks.lock(bucket, key).await;
+                meta.version_id = (prep.versioning == VersioningState::Enabled)
+                    .then(BlobStorage::generate_version_id);
+                let write = match meta.version_id {
+                    Some(_) => KeyWrite::Version(&meta),
+                    None => KeyWrite::NullObject(&meta),
+                };
+                self.meta.commit_key_write(bucket, write).await?;
+                meta.version_id.clone()
+            };
             return Ok(PutResult {
                 size: 0,
                 etag,
-                last_modified: Self::now_ts(),
-                version_id: None,
+                last_modified,
+                version_id,
                 checksum_algorithm: None,
                 checksum_value: None,
             });
         }
 
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
-        let version_id = if prep.versioning {
-            Some(BlobStorage::generate_version_id())
-        } else {
-            None
-        };
-
         let written = self
             .blobs
             .write_flat_object_temp(
@@ -255,23 +690,25 @@ impl ObjectStorage {
                 checksum,
                 content_length,
                 prep.compression.for_key(key),
+                declared,
             )
             .await?;
 
+        // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
         let mut object_meta = ObjectMeta {
             key: key.to_string(),
             size: written.size,
             etag: written.etag.clone(),
             content_type: content_type.to_string(),
-            last_modified: Self::now_ts(),
+            last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
-            acl: None,
-            version_id: version_id.clone(),
+            acl: side_rows.acl,
+            version_id: None,
             is_delete_marker: false,
             checksum_algorithm: written.checksum_algorithm,
             checksum_value: written.checksum_value.clone(),
-            tags: None,
+            tags: side_rows.tags,
             part_sizes: None,
             compressed_size: written.compressed_size,
         };
@@ -279,15 +716,8 @@ impl ObjectStorage {
         let owner_name = object_meta.owner_display_name.clone();
         normalize_object_meta(&mut object_meta, &owner_id, &owner_name);
 
-        self.finalize_written_object(
-            bucket,
-            key,
-            object_meta,
-            written,
-            prep.versioning,
-            Some(&prep),
-        )
-        .await
+        self.finalize_written_object(bucket, key, object_meta, written, prep)
+            .await
     }
 
     async fn delete_object_inner(
@@ -298,43 +728,107 @@ impl ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         let _key_guard = self.key_locks.lock(bucket, key).await;
+        self.delete_object_locked(bucket, key).await
+    }
 
-        let versioned = matches!(
-            self.meta.get_versioning_state(bucket).await,
-            Ok(crate::storage::VersioningState::Enabled)
-        );
-        if versioned {
-            let version_id = BlobStorage::generate_version_id();
-            let (owner_id, owner_name) = self.bucket_owner(bucket).await?;
-            let marker = ObjectMeta {
-                key: key.to_string(),
-                size: 0,
-                etag: String::new(),
-                content_type: String::new(),
-                last_modified: Self::now_ts(),
-                owner_id,
-                owner_display_name: owner_name,
-                acl: None,
-                version_id: Some(version_id.clone()),
-                is_delete_marker: true,
-                checksum_algorithm: None,
-                checksum_value: None,
-                tags: None,
-                part_sizes: None,
-                compressed_size: None,
-            };
-            self.meta.insert_version(bucket, &marker).await?;
-            self.meta.delete_object_meta(bucket, key).await?;
-            self.blobs.unlink_object(bucket, key).await?;
-            return Ok(DeleteResult {
-                version_id: Some(version_id),
-                is_delete_marker: true,
-            });
+    /// Deletes one key for a caller that already holds its key lock, so batch paths can lock a
+    /// page once, recheck it, then delete.
+    async fn delete_object_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<DeleteResult, StorageError> {
+        match self.meta.get_versioning_state(bucket).await? {
+            VersioningState::Unversioned => self.delete_unversioned_locked(bucket, key).await,
+            versioning => self.delete_versioned_locked(bucket, key, versioning).await,
+        }
+    }
+
+    /// Writes a delete marker in place of `key` in a versioned bucket. Callers hold the key lock.
+    /// The bytes the marker hides are kept first, and nothing is unlinked until the marker is
+    /// committed: a failed commit leaves the object as it was.
+    async fn delete_versioned_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+        versioning: VersioningState,
+    ) -> Result<DeleteResult, StorageError> {
+        let replaced = self.meta.get_replaced_entries(bucket, key).await?;
+        // An enabled delete leaves the null version alone, so its marker keeps its own timestamp.
+        let existing_null = if versioning == VersioningState::Suspended {
+            replaced.null
+        } else {
+            None
+        };
+        let current = replaced.current;
+        if let Some(current) = current.as_ref()
+            && (versioning == VersioningState::Enabled || current.version_id.is_some())
+        {
+            self.blobs
+                .preserve_current_payload(bucket, key, current)
+                .await?;
         }
 
+        // A suspended delete writes the `null` marker that replaces the null version.
+        let version_id = match versioning {
+            VersioningState::Suspended => "null".to_string(),
+            _ => BlobStorage::generate_version_id(),
+        };
+        let (owner_id, owner_name) = self.bucket_owner(bucket).await?;
+        let marker = ObjectMeta {
+            key: key.to_string(),
+            size: 0,
+            etag: String::new(),
+            content_type: String::new(),
+            last_modified: versioned_last_modified(existing_null.as_ref()),
+            owner_id,
+            owner_display_name: owner_name,
+            acl: None,
+            version_id: Some(version_id.clone()),
+            is_delete_marker: true,
+            checksum_algorithm: None,
+            checksum_value: None,
+            tags: None,
+            part_sizes: None,
+            compressed_size: None,
+        };
+        let write = if versioning == VersioningState::Suspended {
+            KeyWrite::NullDeleteMarker(&marker)
+        } else {
+            KeyWrite::Version(&marker)
+        };
+        if let Err(error) = self.meta.commit_key_write(bucket, write).await {
+            self.meta.invalidate_object(bucket, key).await;
+            return Err(error);
+        }
+        self.unlink_current_file(bucket, key).await?;
+
+        // The replaced null version's file is unreferenced now. A non-canonical key shares its
+        // version directory with the canonical key, so it never removes a file.
+        if let Some(old_null) = existing_null.as_ref()
+            && is_canonical_key(key)
+        {
+            let _ = self
+                .blobs
+                .unlink_version_blobs(bucket, key, &old_null.version_file_id())
+                .await;
+        }
+
+        Ok(DeleteResult {
+            version_id: Some(version_id),
+            is_delete_marker: true,
+        })
+    }
+
+    /// Removes `key` from an unversioned bucket: its row and its file.
+    async fn delete_unversioned_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<DeleteResult, StorageError> {
         let (meta_result, blob_result) = tokio::join!(
             self.meta.delete_object_meta(bucket, key),
-            self.blobs.unlink_object(bucket, key),
+            self.unlink_current_file(bucket, key),
         );
         meta_result?;
         blob_result?;
@@ -356,178 +850,556 @@ impl ObjectStorage {
         for obj in objects {
             validate_key(&obj.key)?;
         }
-
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
+        let (version_objects, marker_objects): (Vec<_>, Vec<_>) = objects
+            .iter()
+            .cloned()
+            .partition(|obj| obj.version_id.is_some());
+
+        if prep.versioning == VersioningState::Unversioned && version_objects.is_empty() {
+            let _key_guards = self
+                .key_locks
+                .lock_many(bucket, objects.iter().map(|object| object.key.as_str()))
+                .await;
+            // The state read before the locks is stale if versioning was enabled while this batch
+            // waited. The re-read is served from the bucket cache, so the normal path costs no query.
+            // If the bucket is now versioned, the marker deletes below take the versioned path.
+            if self.meta.get_versioning_state(bucket).await? == VersioningState::Unversioned {
+                return self
+                    .delete_objects_batch_locked(bucket, false, objects)
+                    .await;
+            }
+        }
+
+        let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
+            HashMap::new();
+        // Explicit version ids address object_versions rows in any versioning state, so they take
+        // the version path even when versioning is suspended or never enabled. Keys are locked one
+        // chunk at a time, and every entry of a key stays in that key's chunk.
+        let mut version_keys: Vec<&str> = version_objects
+            .iter()
+            .map(|object| object.key.as_str())
+            .collect();
+        version_keys.sort_unstable();
+        version_keys.dedup();
+        for key_chunk in version_keys.chunks(DELETE_OBJECTS_KEY_CHUNK) {
+            let chunk_objects: Vec<BatchDeleteObject> = version_objects
+                .iter()
+                .filter(|object| key_chunk.binary_search(&object.key.as_str()).is_ok())
+                .cloned()
+                .collect();
+            let _key_guards = self
+                .key_locks
+                .lock_many(bucket, key_chunk.iter().copied())
+                .await;
+            for (object, outcome) in self
+                .delete_objects_batch_locked(
+                    bucket,
+                    prep.versioning != VersioningState::Unversioned,
+                    &chunk_objects,
+                )
+                .await?
+            {
+                results.insert((object.key, object.version_id), outcome);
+            }
+        }
+
+        // Marker deletes lock one chunk of keys at a time, so a batch never holds more than a chunk
+        // of other writers' keys. A key repeated in the batch gets one marker, which every one of
+        // its entries reports. Keys the chunk could not settle are deleted one at a time after the
+        // chunk's locks are released, each under its own lock, so one failure stays on its key.
+        let mut marker_keys: Vec<String> = marker_objects
+            .iter()
+            .map(|object| object.key.clone())
+            .collect();
+        marker_keys.sort_unstable();
+        marker_keys.dedup();
+        for key_chunk in marker_keys.chunks(DELETE_MARKERS_KEY_CHUNK) {
+            let key_guards = self
+                .key_locks
+                .lock_many(bucket, key_chunk.iter().map(String::as_str))
+                .await;
+            let (outcomes, deferred_keys) = self.delete_marker_keys_locked(bucket, key_chunk).await;
+            drop(key_guards);
+            for (key, outcome) in outcomes {
+                results.insert((key, None), outcome);
+            }
+            for key in deferred_keys {
+                let _key_guard = self.key_locks.lock(bucket, &key).await;
+                let outcome = self.delete_object_locked(bucket, &key).await;
+                results.insert((key, None), outcome);
+            }
+        }
+
+        Ok(batch_reply(objects, results))
+    }
+
+    /// Batch delete for a caller that already holds the key locks of every object in `objects`.
+    /// `versioned` is whether the bucket's versioning state is not Unversioned, read by the caller
+    /// under those locks.
+    async fn delete_objects_batch_locked(
+        &self,
+        bucket: &str,
+        versioned: bool,
+        objects: &[BatchDeleteObject],
+    ) -> Result<Vec<(BatchDeleteObject, Result<DeleteResult, StorageError>)>, StorageError> {
         let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
             HashMap::new();
 
         // Explicit version ids address object_versions rows in any versioning state, so they
         // take the version path even when versioning is suspended or never enabled.
-        if prep.versioning || objects.iter().any(|obj| obj.version_id.is_some()) {
+        if versioned || objects.iter().any(|obj| obj.version_id.is_some()) {
             let mut version_pairs = Vec::new();
-            let mut null_keys = Vec::new();
             let mut marker_keys = Vec::new();
 
             for obj in objects {
                 match obj.version_id.as_deref() {
-                    Some("null") => null_keys.push(obj.key.clone()),
                     Some(vid) => version_pairs.push((obj.key.clone(), vid.to_string())),
                     None => marker_keys.push(obj.key.clone()),
                 }
             }
-            null_keys.sort();
-            null_keys.dedup();
             marker_keys.sort();
             marker_keys.dedup();
 
-            if !version_pairs.is_empty() || !null_keys.is_empty() {
-                let _key_guards = self
-                    .key_locks
-                    .lock_many(
-                        bucket,
-                        version_pairs
-                            .iter()
-                            .map(|(key, _)| key.as_str())
-                            .chain(null_keys.iter().map(String::as_str)),
-                    )
-                    .await;
-                if !version_pairs.is_empty() {
-                    let deleted = self
-                        .meta
-                        .delete_object_versions_batch(bucket, &version_pairs)
-                        .await?;
-                    let deleted_set: HashSet<(String, String)> = deleted
-                        .iter()
-                        .map(|(k, v, _)| (k.clone(), v.clone()))
-                        .collect();
-
-                    let mut current_keys = HashSet::new();
-                    let unlink_pairs: Vec<(String, String)> = deleted
-                        .iter()
-                        .map(|(k, v, _)| (k.clone(), v.clone()))
-                        .collect();
-                    self.blobs
-                        .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
-                        .await?;
-                    for (key, vid, current_changed) in &deleted {
-                        if *current_changed {
-                            current_keys.insert(key.clone());
-                        }
-                        results.insert(
-                            (key.clone(), Some(vid.clone())),
-                            Ok(DeleteResult {
-                                version_id: Some(vid.clone()),
-                                is_delete_marker: false,
-                            }),
-                        );
-                    }
-                    for key in current_keys {
-                        self.sync_current_blobs_after_version_change(bucket, &key)
-                            .await?;
-                    }
-
-                    for (key, vid) in &version_pairs {
-                        if !deleted_set.contains(&(key.clone(), vid.clone())) {
-                            results.insert(
-                                (key.clone(), Some(vid.clone())),
-                                Err(StorageError::VersionNotFound(vid.clone())),
-                            );
-                        }
-                    }
-                }
-
-                for key in &null_keys {
-                    let outcome = self.delete_null_version_locked(bucket, key).await;
-                    results.insert((key.clone(), Some("null".to_string())), outcome);
+            if !version_pairs.is_empty() {
+                let deleted = self
+                    .delete_version_pairs_locked(bucket, &version_pairs)
+                    .await?;
+                let deleted_markers: HashMap<(&str, &str), bool> = deleted
+                    .iter()
+                    .map(|deleted| {
+                        (
+                            (deleted.key.as_str(), deleted.version_id.as_str()),
+                            deleted.is_delete_marker,
+                        )
+                    })
+                    .collect();
+                for (key, vid) in &version_pairs {
+                    let outcome = match deleted_markers.get(&(key.as_str(), vid.as_str())) {
+                        Some(is_delete_marker) => Ok(DeleteResult {
+                            version_id: Some(vid.clone()),
+                            is_delete_marker: *is_delete_marker,
+                        }),
+                        // Deleting a missing null version succeeds, as it does in S3.
+                        None if vid == "null" => Ok(DeleteResult {
+                            version_id: Some(vid.clone()),
+                            is_delete_marker: false,
+                        }),
+                        None => Err(StorageError::VersionNotFound(vid.clone())),
+                    };
+                    results.insert((key.clone(), Some(vid.clone())), outcome);
                 }
             }
 
-            for key in marker_keys {
-                let outcome = self.delete_object_inner(bucket, &key).await;
-                results.insert((key.clone(), None), outcome);
+            let (outcomes, deferred_keys) =
+                self.delete_marker_keys_locked(bucket, &marker_keys).await;
+            for (key, outcome) in outcomes {
+                results.insert((key, None), outcome);
+            }
+            // The caller holds these keys' locks, so each one is deleted without taking another.
+            for key in deferred_keys {
+                let outcome = self.delete_object_locked(bucket, &key).await;
+                results.insert((key, None), outcome);
             }
         } else {
             let keys: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
-            let _key_guards = self
-                .key_locks
-                .lock_many(bucket, keys.iter().map(String::as_str))
-                .await;
-            let deleted = self.meta.delete_objects_by_keys(bucket, &keys).await?;
-            let deleted_set: HashSet<String> = deleted.into_iter().collect();
-            let to_unlink: Vec<String> = deleted_set.iter().cloned().collect();
-            self.blobs
-                .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
-                .await?;
-
+            self.delete_unversioned_keys_locked(bucket, &keys).await?;
             for obj in objects {
-                let existed = deleted_set.contains(&obj.key);
-                let outcome = if existed {
+                results.insert(
+                    (obj.key.clone(), obj.version_id.clone()),
                     Ok(DeleteResult {
                         version_id: None,
                         is_delete_marker: false,
-                    })
-                } else {
-                    Ok(DeleteResult {
-                        version_id: None,
-                        is_delete_marker: false,
-                    })
-                };
-                results.insert((obj.key.clone(), obj.version_id.clone()), outcome);
+                    }),
+                );
             }
         }
 
-        Ok(objects
-            .iter()
-            .map(|obj| {
-                let outcome = results
-                    .remove(&(obj.key.clone(), obj.version_id.clone()))
-                    .unwrap_or_else(|| {
-                        Ok(DeleteResult {
-                            version_id: obj.version_id.clone(),
-                            is_delete_marker: false,
-                        })
-                    });
-                (obj.clone(), outcome)
-            })
-            .collect())
+        Ok(batch_reply(objects, results))
     }
 
-    /// Removes the null version of `key` the way an unversioned delete does. Callers must hold the
-    /// key lock. A current object with a real version id is left untouched: S3 removes only the
-    /// null version here, and that is not the current object.
-    async fn delete_null_version_locked(
+    /// Removes `keys` from an unversioned bucket: their rows, then their files, except a file that
+    /// a canonical key's row still owns. Callers hold the key locks.
+    async fn delete_unversioned_keys_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<(), StorageError> {
+        let deleted = self.meta.delete_objects_by_keys(bucket, keys).await?;
+        let shadowed = self
+            .keys_shadowed_by_canonical(bucket, deleted.iter().map(String::as_str))
+            .await?;
+        let to_unlink: Vec<String> = deleted
+            .into_iter()
+            .filter(|key| !shadowed.contains(key))
+            .collect();
+        self.blobs
+            .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
+            .await
+    }
+
+    /// Deletes `keys` (sorted, unique) that were named without a version id, for a caller that
+    /// holds their stripes. The versioning state is read here, under those stripes, so a bucket
+    /// versioned while the batch waited takes the marker path. Returns each settled key's outcome
+    /// and the keys left undone, which the caller deletes one at a time. When the state cannot be
+    /// read or the unversioned delete fails, every key is left undone.
+    async fn delete_marker_keys_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> (
+        Vec<(String, Result<DeleteResult, StorageError>)>,
+        Vec<String>,
+    ) {
+        let versioning = match self.meta.get_versioning_state(bucket).await {
+            Ok(versioning) => versioning,
+            Err(error) => {
+                tracing::warn!(
+                    "delete markers: reading versioning state failed, deferring keys: {error}"
+                );
+                return (Vec::new(), keys.to_vec());
+            }
+        };
+        match versioning {
+            VersioningState::Unversioned => {
+                if let Err(error) = self.delete_unversioned_keys_locked(bucket, keys).await {
+                    tracing::warn!(
+                        "delete markers: unversioned delete failed, deferring keys: {error}"
+                    );
+                    return (Vec::new(), keys.to_vec());
+                }
+                let outcomes = keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.clone(),
+                            Ok(DeleteResult {
+                                version_id: None,
+                                is_delete_marker: false,
+                            }),
+                        )
+                    })
+                    .collect();
+                (outcomes, Vec::new())
+            }
+            versioning => self.delete_markers_locked(bucket, keys, versioning).await,
+        }
+    }
+
+    /// Writes one delete marker per key of `keys` (sorted, unique) in one commit, for a caller that
+    /// holds their stripes. Each key gets its own outcome, so one key that fails does not fail the
+    /// others. Payloads are linked before the commit and files are removed after it. A key whose
+    /// payload could not be linked, or whose marker did not land, gets no marker and no unlink here:
+    /// it is returned in the second value for the caller to delete on its own.
+    async fn delete_markers_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+        versioning: VersioningState,
+    ) -> (
+        Vec<(String, Result<DeleteResult, StorageError>)>,
+        Vec<String>,
+    ) {
+        let (owner, mut replaced) = match tokio::join!(
+            self.bucket_owner(bucket),
+            self.meta.get_replaced_entries_batch(bucket, keys)
+        ) {
+            (Ok(owner), Ok(replaced)) => (owner, replaced),
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!("delete markers: reading entries failed, deferring keys: {error}");
+                return (Vec::new(), keys.to_vec());
+            }
+        };
+        let (owner_id, owner_name) = owner;
+
+        let entries_by_key: Vec<(String, ReplacedEntries)> = keys
+            .iter()
+            .map(|key| {
+                let entries = replaced.remove(key).unwrap_or(ReplacedEntries {
+                    current: None,
+                    null: None,
+                });
+                (key.clone(), entries)
+            })
+            .collect();
+        // A current object's payload is kept before the marker hides it: every current object in an
+        // enabled bucket, and every real-id object otherwise (a suspended null is replaced, not kept).
+        let payloads: Vec<(&str, &ObjectMeta)> = entries_by_key
+            .iter()
+            .filter_map(|(key, entries)| {
+                let current = entries.current.as_ref()?;
+                (versioning == VersioningState::Enabled || current.version_id.is_some())
+                    .then_some((key.as_str(), current))
+            })
+            .collect();
+        let deferred_payloads = self.link_batch_payloads(bucket, &payloads).await;
+
+        let mut outcomes = Vec::with_capacity(keys.len());
+        let mut deferred_keys: Vec<String> = Vec::new();
+        let mut markers: Vec<ObjectMeta> = Vec::with_capacity(keys.len());
+        let mut replaced_nulls: Vec<Option<ObjectMeta>> = Vec::with_capacity(keys.len());
+        for (key, entries) in entries_by_key {
+            if deferred_payloads.contains(&key) {
+                deferred_keys.push(key);
+                continue;
+            }
+            // Only a suspended delete replaces the null version. An enabled delete leaves it alone,
+            // so its marker keeps its own timestamp.
+            let replaced_null = match versioning {
+                VersioningState::Suspended => entries.null,
+                _ => None,
+            };
+            let version_id = match versioning {
+                VersioningState::Suspended => "null".to_string(),
+                _ => BlobStorage::generate_version_id(),
+            };
+            markers.push(ObjectMeta {
+                key,
+                size: 0,
+                etag: String::new(),
+                content_type: String::new(),
+                last_modified: versioned_last_modified(replaced_null.as_ref()),
+                owner_id: owner_id.clone(),
+                owner_display_name: owner_name.clone(),
+                acl: None,
+                version_id: Some(version_id),
+                is_delete_marker: true,
+                checksum_algorithm: None,
+                checksum_value: None,
+                tags: None,
+                part_sizes: None,
+                compressed_size: None,
+            });
+            replaced_nulls.push(replaced_null);
+        }
+        if markers.is_empty() {
+            return (outcomes, deferred_keys);
+        }
+
+        let landed: Vec<bool> = match self
+            .meta
+            .commit_delete_markers(bucket, &markers, versioning)
+            .await
+        {
+            Ok(()) => vec![true; markers.len()],
+            Err(error) => {
+                tracing::warn!("delete markers: batch commit failed, settling each key: {error}");
+                let mut landed = Vec::with_capacity(markers.len());
+                for marker in &markers {
+                    // The row may have been written before the error, so the cache is stale.
+                    self.meta.invalidate_object(bucket, &marker.key).await;
+                    match self.marker_landed(bucket, marker).await {
+                        Ok(true) => landed.push(true),
+                        Ok(false) => {
+                            landed.push(false);
+                            deferred_keys.push(marker.key.clone());
+                        }
+                        Err(read_error) => {
+                            landed.push(false);
+                            outcomes.push((marker.key.clone(), Err(read_error)));
+                        }
+                    }
+                }
+                landed
+            }
+        };
+
+        let mut committed_keys: Vec<&str> = Vec::new();
+        let mut replaced_null_files: Vec<(String, String)> = Vec::new();
+        for ((marker, landed), replaced_null) in markers.iter().zip(landed).zip(&replaced_nulls) {
+            if !landed {
+                continue;
+            }
+            outcomes.push((
+                marker.key.clone(),
+                Ok(DeleteResult {
+                    version_id: marker.version_id.clone(),
+                    is_delete_marker: true,
+                }),
+            ));
+            committed_keys.push(&marker.key);
+            if let Some(old_null) = replaced_null
+                && is_canonical_key(&marker.key)
+            {
+                replaced_null_files.push((marker.key.clone(), old_null.version_file_id()));
+            }
+        }
+        self.unlink_committed_markers(bucket, &committed_keys, &replaced_null_files)
+            .await;
+        (outcomes, deferred_keys)
+    }
+
+    /// Hard-links the current payload of each `(key, current)` before a marker commit. Returns the
+    /// keys whose payload was not linked, which the caller must leave alone. Canonical keys link
+    /// concurrently; a non-canonical key shares its version directory with a canonical one, so it
+    /// links alone. Every future is drained, so no link is abandoned half-way.
+    async fn link_batch_payloads(
+        &self,
+        bucket: &str,
+        payloads: &[(&str, &ObjectMeta)],
+    ) -> HashSet<String> {
+        let (canonical, non_canonical): (Vec<_>, Vec<_>) = payloads
+            .iter()
+            .copied()
+            .partition(|(key, _)| is_canonical_key(key));
+        let mut deferred = HashSet::new();
+        let mut links = FuturesUnordered::new();
+        for (key, current) in canonical {
+            if links.len() == DELETE_BLOB_CONCURRENCY
+                && let Some(outcome) = links.next().await
+            {
+                deferred.extend(outcome);
+            }
+            links.push(self.link_payload_or_defer(bucket, key, current));
+        }
+        while let Some(outcome) = links.next().await {
+            deferred.extend(outcome);
+        }
+        for (key, current) in non_canonical {
+            deferred.extend(self.link_payload_or_defer(bucket, key, current).await);
+        }
+        deferred
+    }
+
+    /// Links one payload, returning the key when it was not linked. A link error is logged, and
+    /// the key is deferred to the per-key delete, which reports the failure on that key.
+    async fn link_payload_or_defer(
         &self,
         bucket: &str,
         key: &str,
-    ) -> Result<DeleteResult, StorageError> {
-        let meta = match self.meta.get_object_meta(bucket, key).await {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound(_)) => {
-                return Ok(DeleteResult {
-                    version_id: None,
-                    is_delete_marker: false,
-                });
+        current: &ObjectMeta,
+    ) -> Option<String> {
+        match self
+            .blobs
+            .try_link_current_payload(bucket, key, current)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(key.to_string()),
+            Err(error) => {
+                tracing::warn!(
+                    bucket,
+                    key,
+                    "payload link failed, deleting key on its own: {error}"
+                );
+                Some(key.to_string())
             }
-            Err(e) => return Err(e),
-        };
-        if meta
+        }
+    }
+
+    /// Whether the row now stored for `marker`'s key is that marker, which means a batch commit
+    /// that reported an error did land (a lost reply). Never writes.
+    async fn marker_landed(&self, bucket: &str, marker: &ObjectMeta) -> Result<bool, StorageError> {
+        let version_id = marker
             .version_id
             .as_deref()
-            .is_some_and(|version_id| version_id != "null")
+            .expect("delete markers always carry a version id");
+        match self
+            .meta
+            .get_object_version_meta(bucket, &marker.key, version_id)
+            .await
         {
-            return Ok(DeleteResult {
-                version_id: None,
-                is_delete_marker: false,
-            });
+            Err(StorageError::VersionNotFound(_)) => Ok(false),
+            read => is_same_write(read, marker),
         }
-        self.meta.remove_current_object_meta(bucket, key).await?;
-        self.blobs.unlink_object(bucket, key).await?;
-        self.sync_current_blobs_after_version_change(bucket, key)
+    }
+
+    /// File work after a marker batch committed: unlinks the flat files the markers hide, and the
+    /// null payloads they replaced. A failure here is logged, not returned, because the deletes are
+    /// already committed; it can only leave files behind. Shadowed keys keep their file.
+    async fn unlink_committed_markers(
+        &self,
+        bucket: &str,
+        keys: &[&str],
+        replaced_null_files: &[(String, String)],
+    ) {
+        match self
+            .keys_shadowed_by_canonical(bucket, keys.iter().copied())
+            .await
+        {
+            Ok(shadowed) => {
+                let to_unlink: Vec<String> = keys
+                    .iter()
+                    .filter(|key| !shadowed.contains(**key))
+                    .map(|key| key.to_string())
+                    .collect();
+                if let Err(error) = self
+                    .blobs
+                    .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
+                    .await
+                {
+                    tracing::warn!("delete markers: unlinking hidden files failed: {error}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!("delete markers: skipped unlinking hidden files: {error}");
+            }
+        }
+        if !replaced_null_files.is_empty()
+            && let Err(error) = self
+                .blobs
+                .unlink_version_blobs_batch(bucket, replaced_null_files, DELETE_BLOB_CONCURRENCY)
+                .await
+        {
+            tracing::warn!("delete markers: unlinking replaced null files failed: {error}");
+        }
+    }
+
+    /// Deletes explicit version pairs for a caller that holds their key locks. A `null` pair names
+    /// its payload by the row's `last_modified`, so that row is read before the delete. Payloads go
+    /// before the current object is synced, and a promoted version's restore must not be followed
+    /// by an unlink of the flat file.
+    async fn delete_version_pairs_locked(
+        &self,
+        bucket: &str,
+        pairs: &[(String, String)],
+    ) -> Result<Vec<DeletedVersion>, StorageError> {
+        let mut null_file_ids: HashMap<String, String> = HashMap::new();
+        for (key, version_id) in pairs {
+            if version_id != "null" {
+                continue;
+            }
+            match self.meta.get_object_version_meta(bucket, key, "null").await {
+                Ok(meta) => {
+                    null_file_ids.insert(key.clone(), meta.version_file_id());
+                }
+                Err(StorageError::VersionNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        let deleted = self
+            .meta
+            .delete_object_versions_batch(bucket, pairs)
             .await?;
-        Ok(DeleteResult {
-            version_id: meta.version_id,
-            is_delete_marker: meta.is_delete_marker,
-        })
+        let unlink_pairs: Vec<(String, String)> = deleted
+            .iter()
+            .filter_map(|deleted_version| {
+                if deleted_version.version_id != "null" {
+                    return Some((
+                        deleted_version.key.clone(),
+                        deleted_version.version_id.clone(),
+                    ));
+                }
+                // A non-canonical key shares its null file with the canonical key.
+                if !is_canonical_key(&deleted_version.key) {
+                    return None;
+                }
+                // Every deleted null row was read above under the same key lock.
+                null_file_ids
+                    .get(&deleted_version.key)
+                    .map(|file_id| (deleted_version.key.clone(), file_id.clone()))
+            })
+            .collect();
+        self.blobs
+            .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
+            .await?;
+
+        for deleted_version in deleted.iter().filter(|version| version.current_changed) {
+            self.sync_current_blobs_after_version_change(bucket, &deleted_version.key)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     async fn upload_part_inner(
@@ -537,6 +1409,7 @@ impl ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: &DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
@@ -551,37 +1424,64 @@ impl ObjectStorage {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
         }
 
-        let (etag, size, checksum_algorithm, checksum_value) = match self
+        let staged = self
             .blobs
-            .write_part(bucket, upload_id, part_number, body, checksum)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self
-                    .blobs
-                    .remove_part_file(bucket, upload_id, part_number)
-                    .await;
-                return Err(e);
-            }
-        };
-
+            .stage_part(bucket, body, checksum, declared)
+            .await?;
         let part = PartMeta {
             part_number,
-            etag,
-            size,
+            etag: staged.etag.clone(),
+            size: staged.size,
             last_modified: Self::now_ts(),
-            checksum_algorithm,
-            checksum_value,
+            checksum_algorithm: staged.checksum_algorithm,
+            checksum_value: staged.checksum_value.clone(),
         };
 
-        if let Err(e) = self.meta.upsert_part(upload_id, &part).await {
-            let _ = self
-                .blobs
-                .remove_part_file(bucket, upload_id, part_number)
-                .await;
-            return Err(e);
-        }
+        let part_path = self.blobs.part_path(bucket, upload_id, part_number);
+        let backup_path = self.blobs.new_temp_path(bucket);
+        let meta = Arc::clone(&self.meta);
+        let upload_locks = Arc::clone(&self.upload_locks);
+        let part_locks = Arc::clone(&self.part_locks);
+        let bucket_owned = bucket.to_string();
+        let upload_id_owned = upload_id.to_string();
+        let part_key = format!("{upload_id}/{part_number}");
+        let committed_part = part.clone();
+        let publish_tasks = self.publish_tasks.clone();
+        // Runs in its own task so a dropped request cannot stop the swap between the rename and
+        // the row write.
+        self.publish_tasks
+            .spawn(async move {
+                let _upload_guard = upload_locks.read(&upload_id_owned).await;
+                let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
+                meta.get_multipart_upload(&upload_id_owned).await?;
+                let published =
+                    publish_file_over_previous(staged.temp, part_path, backup_path).await?;
+                if let Err(error) = meta.upsert_part(&upload_id_owned, &committed_part).await {
+                    meta.invalidate_parts(&upload_id_owned).await;
+                    settle_failed_write("upsert_part", error, || {
+                        let meta = Arc::clone(&meta);
+                        let upload_id = upload_id_owned.clone();
+                        let written = committed_part.clone();
+                        async move {
+                            match meta
+                                .get_part_uncached(&upload_id, written.part_number)
+                                .await
+                            {
+                                Ok(Some(row)) => Ok(row.etag == written.etag
+                                    && row.size == written.size
+                                    && row.last_modified == written.last_modified),
+                                Ok(None) => Ok(false),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    })
+                    .await?;
+                }
+                published.commit(&publish_tasks);
+                Ok::<(), StorageError>(())
+            })
+            .await
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))??;
 
         Ok(part)
     }
@@ -589,6 +1489,7 @@ impl ObjectStorage {
     async fn complete_multipart_upload_inner(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError> {
@@ -600,8 +1501,20 @@ impl ObjectStorage {
             ));
         }
 
+        let _upload_guard = self.upload_locks.write(upload_id).await;
+        // Checked under the lock, so a Complete that waited behind the first one finds its result.
+        if let Some(completed) = self.completed_uploads.lookup(upload_id) {
+            if completed.bucket != bucket
+                || completed.key != key
+                || completed.parts.as_slice() != parts
+            {
+                return Err(StorageError::UploadNotFound(upload_id.to_string()));
+            }
+            self.remove_completed_upload_rows(bucket, upload_id).await;
+            return Ok(completed.result);
+        }
         let (upload_meta, listed_parts) = self.meta.load_multipart_session(upload_id).await?;
-        if upload_meta.bucket != bucket {
+        if upload_meta.bucket != bucket || upload_meta.key != key {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
         }
 
@@ -629,12 +1542,6 @@ impl ObjectStorage {
         }
 
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
-        let version_id = if prep.versioning {
-            Some(BlobStorage::generate_version_id())
-        } else {
-            None
-        };
-
         let mut written = self
             .blobs
             .assemble_multipart_temp(
@@ -660,40 +1567,342 @@ impl ObjectStorage {
         written.checksum_value = checksum_value.clone();
 
         let part_sizes: Vec<u64> = selected.iter().map(|p| p.size).collect();
+        let side_rows = upload_meta.side_rows;
+        // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
         let object_meta = ObjectMeta {
             key: upload_meta.key.clone(),
             size: written.size,
             etag: written.etag.clone(),
             content_type: upload_meta.content_type,
-            last_modified: Self::now_ts(),
+            last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
-            acl: None,
-            version_id: version_id.clone(),
+            acl: side_rows.acl,
+            version_id: None,
             is_delete_marker: false,
             checksum_algorithm,
             checksum_value: checksum_value.clone(),
-            tags: None,
+            tags: side_rows.tags,
             part_sizes: Some(part_sizes),
             compressed_size: written.compressed_size,
         };
 
         let result = self
-            .finalize_written_object(
-                bucket,
-                &upload_meta.key,
-                object_meta,
-                written,
-                prep.versioning,
-                Some(&prep),
-            )
+            .finalize_written_object(bucket, &upload_meta.key, object_meta, written, prep)
             .await?;
 
-        self.meta.abort_multipart_upload(upload_id).await?;
-        self.blobs.remove_upload_dir(bucket, upload_id).await?;
+        self.completed_uploads.insert(
+            upload_id.to_string(),
+            CompletedUpload {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                parts: parts.to_vec(),
+                result: result.clone(),
+            },
+        );
+        self.remove_completed_upload_rows(bucket, upload_id).await;
 
         Ok(result)
     }
+
+    /// Removes an upload's row and part files once its object is stored. A failure is logged, not
+    /// returned, since the object is already stored; a retry runs the removal again.
+    async fn remove_completed_upload_rows(&self, bucket: &str, upload_id: &str) {
+        match self.meta.abort_multipart_upload(upload_id).await {
+            Ok(()) | Err(StorageError::UploadNotFound(_)) => {}
+            Err(error) => tracing::warn!("complete: removing upload {upload_id} failed: {error}"),
+        }
+        if let Err(error) = self.blobs.remove_upload_dir(bucket, upload_id).await {
+            tracing::warn!("complete: removing upload directory {upload_id} failed: {error}");
+        }
+    }
+
+    /// Expires the current objects one rule matches, one keyset page at a time. The cursor
+    /// always advances past a page, so keys that fail to delete are not listed again.
+    async fn expire_current_objects(
+        &self,
+        task: &LifecycleTask<'_>,
+    ) -> Result<ExpireOutcome, StorageError> {
+        let prefix = rule_prefix(task.rule);
+        let mut outcome = ExpireOutcome::default();
+        let mut start_after: Option<String> = None;
+        loop {
+            let keys = self
+                .meta
+                .list_expired_current_objects(
+                    task.entry.bucket_id,
+                    prefix,
+                    task.cutoff,
+                    start_after.as_deref(),
+                    LIFECYCLE_SWEEP_BATCH,
+                )
+                .await?;
+            let Some(last_key) = keys.last().cloned() else {
+                break;
+            };
+            // An invalid stored key would fail the whole batch, so it is left out here.
+            let candidate_keys: Vec<String> = keys
+                .into_iter()
+                .filter(|key| {
+                    if let Err(error) = validate_key(key) {
+                        tracing::warn!(
+                            bucket = %task.entry.bucket_name,
+                            key = %key,
+                            "lifecycle: expire object failed: {error}"
+                        );
+                        return false;
+                    }
+                    rule_matches_prefix(task.rule, key)
+                })
+                .collect();
+            outcome.absorb(self.expire_objects_page(task, candidate_keys).await);
+            start_after = Some(last_key);
+        }
+        Ok(outcome)
+    }
+
+    /// Deletes one page of listed current objects that are still due. An unversioned page is one
+    /// set-based batch under one set of key locks. A versioned page is split into chunks, so other
+    /// writers wait for at most one chunk.
+    async fn expire_objects_page(
+        &self,
+        task: &LifecycleTask<'_>,
+        keys: Vec<String>,
+    ) -> ExpireOutcome {
+        let chunk_size = if task.entry.versioned {
+            LIFECYCLE_VERSIONED_CHUNK
+        } else {
+            keys.len().max(1)
+        };
+        let mut outcome = ExpireOutcome::default();
+        for chunk in keys.chunks(chunk_size) {
+            match self.expire_objects_chunk(task, chunk.to_vec()).await {
+                Ok(chunk_outcome) => outcome.absorb(chunk_outcome),
+                Err(error) => {
+                    tracing::warn!(
+                        bucket = %task.entry.bucket_name,
+                        "lifecycle: expire object chunk failed: {error}"
+                    );
+                    outcome.failed = true;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Locks one chunk of listed current keys, rechecks them, and deletes the ones still due. The
+    /// locks are held from the recheck through the delete, so an overwrite cannot land in between.
+    /// Keys overwritten or deleted since listing are skipped and left for the next sweep.
+    async fn expire_objects_chunk(
+        &self,
+        task: &LifecycleTask<'_>,
+        keys: Vec<String>,
+    ) -> Result<ExpireOutcome, StorageError> {
+        let bucket = task.entry.bucket_name.as_str();
+        let _key_guards = self
+            .key_locks
+            .lock_many(bucket, keys.iter().map(String::as_str))
+            .await;
+        let due_keys = self
+            .meta
+            .filter_still_due_current_objects(task.entry.bucket_id, task.cutoff, keys)
+            .await?;
+        let versioned = self.meta.fetch_put_bucket_context(bucket).await?.versioning
+            != VersioningState::Unversioned;
+        let objects: Vec<BatchDeleteObject> = due_keys
+            .into_iter()
+            .map(|key| BatchDeleteObject {
+                key,
+                version_id: None,
+            })
+            .collect();
+        let outcomes = self
+            .delete_objects_batch_locked(bucket, versioned, &objects)
+            .await?;
+        let mut outcome = ExpireOutcome::default();
+        for (object, object_outcome) in outcomes {
+            match object_outcome {
+                Ok(_) => outcome.expired += 1,
+                Err(StorageError::NotFound(_)) => {}
+                Err(error) => {
+                    outcome.failed = true;
+                    tracing::warn!(
+                        bucket = %bucket,
+                        key = %object.key,
+                        "lifecycle: expire object failed: {error}"
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Expires the noncurrent versions one rule matches, one keyset page at a time. The cursor
+    /// advances past every listed version, so one whose delete keeps failing is not listed again.
+    async fn expire_noncurrent_versions(
+        &self,
+        task: &LifecycleTask<'_>,
+    ) -> Result<ExpireOutcome, StorageError> {
+        let prefix = rule_prefix(task.rule);
+        let mut outcome = ExpireOutcome::default();
+        let mut start_after: Option<ExpiredVersionRef> = None;
+        loop {
+            let versions = self
+                .meta
+                .list_expired_noncurrent_versions(
+                    task.entry.bucket_id,
+                    prefix,
+                    task.cutoff,
+                    start_after.as_ref(),
+                    LIFECYCLE_SWEEP_BATCH,
+                )
+                .await?;
+            let Some(last_version) = versions.last().cloned() else {
+                break;
+            };
+            let candidate_versions: Vec<ExpiredVersionRef> = versions
+                .into_iter()
+                .filter(|version| {
+                    if let Err(error) = validate_key(&version.key) {
+                        tracing::warn!(
+                            bucket = %task.entry.bucket_name,
+                            key = %version.key,
+                            "lifecycle: expire noncurrent version failed: {error}"
+                        );
+                        return false;
+                    }
+                    rule_matches_prefix(task.rule, &version.key)
+                })
+                .collect();
+            outcome.absorb(self.expire_noncurrent_page(task, candidate_versions).await);
+            start_after = Some(last_version);
+        }
+        Ok(outcome)
+    }
+
+    /// Deletes one page of listed noncurrent versions that are still due, one chunk at a time.
+    async fn expire_noncurrent_page(
+        &self,
+        task: &LifecycleTask<'_>,
+        versions: Vec<ExpiredVersionRef>,
+    ) -> ExpireOutcome {
+        let mut outcome = ExpireOutcome::default();
+        for chunk in versions.chunks(LIFECYCLE_VERSIONED_CHUNK) {
+            match self.expire_noncurrent_chunk(task, chunk.to_vec()).await {
+                Ok(chunk_outcome) => outcome.absorb(chunk_outcome),
+                Err(error) => {
+                    tracing::warn!(
+                        bucket = %task.entry.bucket_name,
+                        "lifecycle: expire noncurrent chunk failed: {error}"
+                    );
+                    outcome.failed = true;
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Rechecks and deletes one chunk of noncurrent versions with the chunk's key locks held from
+    /// the recheck through the delete.
+    async fn expire_noncurrent_chunk(
+        &self,
+        task: &LifecycleTask<'_>,
+        versions: Vec<ExpiredVersionRef>,
+    ) -> Result<ExpireOutcome, StorageError> {
+        let bucket = task.entry.bucket_name.as_str();
+        let _key_guards = self
+            .key_locks
+            .lock_many(bucket, versions.iter().map(|version| version.key.as_str()))
+            .await;
+        let due_versions = self
+            .meta
+            .filter_still_due_noncurrent_versions(task.entry.bucket_id, task.cutoff, versions)
+            .await?;
+        let mut outcome = ExpireOutcome::default();
+        for version in due_versions {
+            match self
+                .delete_object_version_locked(bucket, &version.key, &version.version_id)
+                .await
+            {
+                Ok(_) => outcome.expired += 1,
+                Err(StorageError::NotFound(_)) | Err(StorageError::VersionNotFound(_)) => {}
+                Err(error) => {
+                    outcome.failed = true;
+                    tracing::warn!(
+                        bucket = %bucket,
+                        key = %version.key,
+                        version_id = %version.version_id,
+                        "lifecycle: expire noncurrent version failed: {error}"
+                    );
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Deletes one version for a caller that already holds the key lock.
+    async fn delete_object_version_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<DeleteResult, StorageError> {
+        if version_id == "null" {
+            let deleted = self
+                .delete_version_pairs_locked(bucket, &[(key.to_string(), version_id.to_string())])
+                .await?;
+            return Ok(DeleteResult {
+                version_id: Some(version_id.to_string()),
+                is_delete_marker: deleted
+                    .first()
+                    .is_some_and(|version| version.is_delete_marker),
+            });
+        }
+
+        let meta = self
+            .meta
+            .get_object_version_meta(bucket, key, version_id)
+            .await?;
+        let current_changed = self
+            .meta
+            .delete_object_version_meta(bucket, key, version_id)
+            .await?;
+        self.blobs
+            .unlink_version_blobs(bucket, key, version_id)
+            .await?;
+        if current_changed {
+            self.sync_current_blobs_after_version_change(bucket, key)
+                .await?;
+        }
+
+        Ok(DeleteResult {
+            version_id: Some(version_id.to_string()),
+            is_delete_marker: meta.is_delete_marker,
+        })
+    }
+}
+
+/// What one lifecycle rule's pass expired, and whether any delete in it failed. A failed delete
+/// leaves its object for a later sweep, and the rule counts as failed in the sweep summary.
+#[derive(Default)]
+struct ExpireOutcome {
+    expired: u64,
+    failed: bool,
+}
+
+impl ExpireOutcome {
+    fn absorb(&mut self, other: ExpireOutcome) {
+        self.expired += other.expired;
+        self.failed |= other.failed;
+    }
+}
+
+/// One enabled rule action of one bucket, with the cutoff it expires against.
+struct LifecycleTask<'a> {
+    entry: &'a BucketLifecycleEntry,
+    rule: &'a LifecycleRule,
+    cutoff: DateTime<Utc>,
+    target: LifecycleTarget,
 }
 
 #[async_trait]
@@ -785,6 +1994,14 @@ impl Storage for ObjectStorage {
         self.meta.get_versioning_state(bucket).await
     }
 
+    async fn repair_orphaned_meta(
+        &self,
+        cache_dir: Option<&str>,
+        orphans: &[crate::db::repos::MetaBlobRef],
+    ) -> Result<u64, StorageError> {
+        super::orphans::delete_orphaned_meta(self, cache_dir, orphans).await
+    }
+
     async fn set_versioning_state(
         &self,
         bucket: &str,
@@ -850,6 +2067,36 @@ impl Storage for ObjectStorage {
         self.meta.fetch_bucket_auth_context(bucket).await
     }
 
+    async fn copy_stored_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        destination_bucket: &str,
+        destination_key: &str,
+        content_type: Option<&str>,
+        requested_checksum: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
+    ) -> Result<Option<PutResult>, StorageError> {
+        let t = std::time::Instant::now();
+        let result = self
+            .copy_stored_object_inner(
+                source_bucket,
+                source_key,
+                source_version_id,
+                destination_bucket,
+                destination_key,
+                content_type,
+                requested_checksum,
+                side_rows,
+            )
+            .await;
+        if let Ok(Some(put)) = &result {
+            self.record("put_object", t.elapsed(), put.size);
+        }
+        result
+    }
+
     async fn put_object(
         &self,
         bucket: &str,
@@ -858,10 +2105,21 @@ impl Storage for ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .put_object_inner(bucket, key, content_type, body, checksum, content_length)
+            .put_object_inner(
+                bucket,
+                key,
+                content_type,
+                body,
+                checksum,
+                content_length,
+                &declared,
+                side_rows,
+            )
             .await;
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);
         self.record("put_object", t.elapsed(), bytes);
@@ -881,8 +2139,23 @@ impl Storage for ObjectStorage {
             if meta.is_delete_marker {
                 return Err(StorageError::NotFound(key.to_string()));
             }
-            let stream = self.blobs.open_object(bucket, key, &meta).await?;
-            Ok((stream, meta))
+            let versioned = self.bucket_is_versioned(bucket).await?;
+            match self.blobs.open_object(bucket, key, &meta, versioned).await {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object(bucket, key, &fresh, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = result.as_ref().map(|(_, meta)| meta.size).unwrap_or(0);
@@ -907,11 +2180,27 @@ impl Storage for ObjectStorage {
             if meta.is_delete_marker {
                 return Err(StorageError::NotFound(key.to_string()));
             }
-            let stream = self
+            let versioned = self.bucket_is_versioned(bucket).await?;
+            match self
                 .blobs
-                .open_object_range(bucket, key, &meta, offset, length)
-                .await?;
-            Ok((stream, meta))
+                .open_object_range(bucket, key, &meta, offset, length, versioned)
+                .await
+            {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = if result.is_ok() { length } else { 0 };
@@ -943,9 +2232,25 @@ impl Storage for ObjectStorage {
         offset: u64,
         length: u64,
     ) -> Result<ByteStream, StorageError> {
-        self.blobs
-            .open_object_range(bucket, key, meta, offset, length)
+        let versioned = self.bucket_is_versioned(bucket).await?;
+        match self
+            .blobs
+            .open_object_range(bucket, key, meta, offset, length, versioned)
             .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(bucket, key, None, meta, &error, true)
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                    .await
+            }
+        }
     }
 
     async fn get_object_tagging(
@@ -955,6 +2260,24 @@ impl Storage for ObjectStorage {
     ) -> Result<HashMap<String, String>, StorageError> {
         validate_key(key)?;
         self.meta.get_object_tags(bucket, key).await
+    }
+
+    async fn get_object_version_tagging(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<HashMap<String, String>, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        let meta = self
+            .meta
+            .get_object_version_meta(bucket, key, version_id)
+            .await?;
+        if meta.is_delete_marker {
+            return Err(StorageError::NotFound(key.to_string()));
+        }
+        Ok(meta.tags.unwrap_or_default())
     }
 
     async fn put_object_tagging(
@@ -1067,11 +2390,12 @@ impl Storage for ObjectStorage {
         key: &str,
         content_type: &str,
         checksum_algorithm: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<MultipartUploadMeta, StorageError> {
         let t = std::time::Instant::now();
         let result = async {
             validate_bucket_name(bucket)?;
-            validate_key(key)?;
+            validate_new_key(key)?;
             let upload_id = uuid::Uuid::new_v4().to_string();
             self.blobs.ensure_upload_dir(bucket, &upload_id).await?;
 
@@ -1082,6 +2406,7 @@ impl Storage for ObjectStorage {
                 content_type: content_type.to_string(),
                 initiated: Self::now_ts(),
                 checksum_algorithm,
+                side_rows,
             };
             self.meta.create_multipart_upload(&meta).await?;
             Ok(meta)
@@ -1098,10 +2423,11 @@ impl Storage for ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .upload_part_inner(bucket, upload_id, part_number, body, checksum)
+            .upload_part_inner(bucket, upload_id, part_number, body, checksum, &declared)
             .await;
         let bytes = result.as_ref().map(|part| part.size).unwrap_or(0);
         self.record("upload_part", t.elapsed(), bytes);
@@ -1111,13 +2437,35 @@ impl Storage for ObjectStorage {
     async fn complete_multipart_upload(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
-        let result = self
-            .complete_multipart_upload_inner(bucket, upload_id, parts)
-            .await;
+        // Runs in its own task so a dropped request cannot stop the object swap halfway, as
+        // UploadPart does.
+        let storage = self.clone();
+        let bucket_owned = bucket.to_string();
+        let key_owned = key.to_string();
+        let upload_id_owned = upload_id.to_string();
+        let parts_owned = parts.to_vec();
+        let result = match self
+            .publish_tasks
+            .spawn(async move {
+                storage
+                    .complete_multipart_upload_inner(
+                        &bucket_owned,
+                        &key_owned,
+                        &upload_id_owned,
+                        &parts_owned,
+                    )
+                    .await
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(StorageError::Io(std::io::Error::other(error))),
+        };
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);
         self.record("complete_multipart_upload", t.elapsed(), bytes);
         result
@@ -1138,6 +2486,8 @@ impl Storage for ObjectStorage {
     ) -> Result<(), StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
+        let _upload_guard = self.upload_locks.write(upload_id).await;
+        self.completed_uploads.remove(upload_id);
         let upload = self.meta.get_multipart_upload(upload_id).await?;
         if upload.bucket != bucket {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
@@ -1187,9 +2537,6 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        if version_id == "null" {
-            return self.get_object(bucket, key).await;
-        }
         let meta = self
             .meta
             .get_object_version_meta(bucket, key, version_id)
@@ -1197,11 +2544,85 @@ impl Storage for ObjectStorage {
         if meta.is_delete_marker {
             return Err(StorageError::NotFound(key.to_string()));
         }
-        let stream = self
+        // A current null has no version id, so its bytes are the current object's.
+        if meta.version_id.is_none() {
+            return self.get_object(bucket, key).await;
+        }
+        match self
             .blobs
-            .open_version(bucket, key, version_id, &meta)
-            .await?;
-        Ok((stream, meta))
+            .open_version(bucket, key, &meta.version_file_id(), &meta)
+            .await
+        {
+            Ok(stream) => Ok((stream, meta)),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        &meta,
+                        &error,
+                        false,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                let stream = self
+                    .blobs
+                    .open_version(bucket, key, &fresh.version_file_id(), &fresh)
+                    .await?;
+                Ok((stream, fresh))
+            }
+        }
+    }
+
+    async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        // A current null has no version id, so its bytes are the current object's.
+        let Some(version_id) = meta.version_id.as_deref() else {
+            return self.open_range(bucket, key, meta, offset, length).await;
+        };
+        match self
+            .blobs
+            .open_version_range(bucket, key, &meta.version_file_id(), meta, offset, length)
+            .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        meta,
+                        &error,
+                        true,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_version_range(
+                        bucket,
+                        key,
+                        &fresh.version_file_id(),
+                        &fresh,
+                        offset,
+                        length,
+                    )
+                    .await
+            }
+        }
     }
 
     async fn head_object_version(
@@ -1212,15 +2633,15 @@ impl Storage for ObjectStorage {
     ) -> Result<ObjectMeta, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        if version_id == "null" {
-            return self.head_object(bucket, key).await;
-        }
         let meta = self
             .meta
             .get_object_version_meta(bucket, key, version_id)
             .await?;
         if meta.is_delete_marker {
             return Err(StorageError::NotFound(key.to_string()));
+        }
+        if meta.version_id.is_none() {
+            return self.head_object(bucket, key).await;
         }
         Ok(meta)
     }
@@ -1234,40 +2655,8 @@ impl Storage for ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         let _key_guard = self.key_locks.lock(bucket, key).await;
-
-        if version_id == "null" {
-            return self.delete_null_version_locked(bucket, key).await;
-        }
-
-        let meta = self
-            .meta
-            .get_object_version_meta(bucket, key, version_id)
-            .await?;
-        let current_changed = self
-            .meta
-            .delete_object_version_meta(bucket, key, version_id)
-            .await?;
-        self.blobs
-            .unlink_version_blobs(bucket, key, version_id)
-            .await?;
-        if current_changed {
-            self.sync_current_blobs_after_version_change(bucket, key)
-                .await?;
-        }
-
-        Ok(DeleteResult {
-            version_id: Some(version_id.to_string()),
-            is_delete_marker: meta.is_delete_marker,
-        })
-    }
-
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        validate_bucket_name(bucket)?;
-        self.meta.list_object_versions(bucket, prefix).await
+        self.delete_object_version_locked(bucket, key, version_id)
+            .await
     }
 
     async fn list_object_versions_page(
@@ -1284,119 +2673,182 @@ impl Storage for ObjectStorage {
             .await
     }
 
+    async fn drain_publish_tasks(&self, timeout: Duration) {
+        self.publish_tasks.close();
+        if tokio::time::timeout(timeout, self.publish_tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "shutdown: publish tasks still running after {}s",
+                timeout.as_secs()
+            );
+        }
+    }
+
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64) {
         let stale_before = chrono::Utc::now() - stale_after;
-        let uploads_removed = self
+        let stale_uploads = self
             .meta
-            .cleanup_stale_uploads(stale_before)
+            .list_stale_uploads(stale_before)
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("housekeeping: stale upload cleanup failed: {}", e);
-                0
+            .unwrap_or_else(|error| {
+                tracing::warn!("housekeeping: listing stale uploads failed: {error}");
+                Vec::new()
             });
+        let mut uploads_removed = 0;
+        for (bucket, upload_id) in stale_uploads {
+            match self.abort_multipart_upload(&bucket, &upload_id).await {
+                Ok(()) => uploads_removed += 1,
+                // Finished or removed since the listing; nothing left to do.
+                Err(StorageError::UploadNotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: removing stale upload {bucket}/{upload_id} failed: {error}"
+                    );
+                }
+            }
+        }
         let temp_removed = self.blobs.housekeeping_temp_sweep().await;
         (uploads_removed, temp_removed)
     }
 
-    async fn lifecycle_sweep(&self) -> Result<u64, StorageError> {
+    /// Runs every enabled rule once. Returns `(expired, failed_rules)`: a rule or bucket whose
+    /// listing or recheck fails is logged and counted, and the rest of the sweep still runs.
+    async fn lifecycle_sweep(&self) -> Result<(u64, u64), StorageError> {
         let now = chrono::Utc::now();
         let entries = self.meta.list_buckets_with_lifecycle().await?;
-        let mut total = 0u64;
 
-        for entry in entries {
-            let versioned = matches!(
-                self.meta.get_versioning_state(&entry.bucket_name).await,
-                Ok(crate::storage::VersioningState::Enabled)
-                    | Ok(crate::storage::VersioningState::Suspended)
-            );
-
-            for rule in &entry.rules {
-                if !rule.enabled {
-                    continue;
-                }
-                let prefix = rule_prefix(rule);
-
+        let mut tasks = Vec::new();
+        for entry in &entries {
+            for rule in entry.rules.iter().filter(|rule| rule.enabled) {
                 for action in &rule.actions {
                     let Some(cutoff) = action_cutoff(action, now) else {
                         continue;
                     };
-
-                    match action {
-                        LifecycleAction::ExpireObjects { .. } => loop {
-                            let keys = self
-                                .meta
-                                .list_expired_current_objects(
-                                    entry.bucket_id,
-                                    prefix,
-                                    cutoff,
-                                    LIFECYCLE_SWEEP_BATCH,
-                                )
-                                .await?;
-                            if keys.is_empty() {
-                                break;
-                            }
-                            for key in keys {
-                                if !rule_matches_prefix(rule, &key) {
-                                    continue;
-                                }
-                                match self.delete_object_inner(&entry.bucket_name, &key).await {
-                                    Ok(_) => total += 1,
-                                    Err(StorageError::NotFound(_)) => {}
-                                    Err(e) => tracing::warn!(
-                                        bucket = %entry.bucket_name,
-                                        key = %key,
-                                        "lifecycle: expire object failed: {e}"
-                                    ),
-                                }
-                            }
-                        },
+                    let target = match action {
+                        LifecycleAction::ExpireObjects { .. } => LifecycleTarget::CurrentObjects,
                         LifecycleAction::NoncurrentVersionExpiration { .. } => {
-                            if !versioned {
+                            if !entry.versioned {
                                 continue;
                             }
-                            loop {
-                                let versions = self
-                                    .meta
-                                    .list_expired_noncurrent_versions(
-                                        entry.bucket_id,
-                                        prefix,
-                                        cutoff,
-                                        LIFECYCLE_SWEEP_BATCH,
-                                    )
-                                    .await?;
-                                if versions.is_empty() {
-                                    break;
-                                }
-                                for version in versions {
-                                    if !rule_matches_prefix(rule, &version.key) {
-                                        continue;
-                                    }
-                                    match self
-                                        .delete_object_version(
-                                            &entry.bucket_name,
-                                            &version.key,
-                                            &version.version_id,
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => total += 1,
-                                        Err(StorageError::NotFound(_))
-                                        | Err(StorageError::VersionNotFound(_)) => {}
-                                        Err(e) => tracing::warn!(
-                                            bucket = %entry.bucket_name,
-                                            key = %version.key,
-                                            version_id = %version.version_id,
-                                            "lifecycle: expire noncurrent version failed: {e}"
-                                        ),
-                                    }
-                                }
-                            }
+                            LifecycleTarget::NoncurrentVersions
                         }
-                    }
+                    };
+                    tasks.push(LifecycleTask {
+                        entry,
+                        rule,
+                        cutoff,
+                        target,
+                    });
                 }
             }
         }
 
-        Ok(total)
+        let probes: Vec<LifecycleProbe> = tasks
+            .iter()
+            .map(|task| LifecycleProbe {
+                bucket_id: task.entry.bucket_id,
+                prefix: rule_prefix(task.rule).to_string(),
+                cutoff: task.cutoff,
+                target: task.target,
+            })
+            .collect();
+        let due = self.meta.list_due_lifecycle_probes(&probes).await?;
+
+        let mut total = 0u64;
+        let mut failed_rules = 0u64;
+        for index in due {
+            let task = &tasks[index];
+            let outcome = match task.target {
+                LifecycleTarget::CurrentObjects => self.expire_current_objects(task).await,
+                LifecycleTarget::NoncurrentVersions => self.expire_noncurrent_versions(task).await,
+            };
+            match outcome {
+                Ok(rule_outcome) => {
+                    total += rule_outcome.expired;
+                    if rule_outcome.failed {
+                        failed_rules += 1;
+                        tracing::warn!(
+                            bucket = %task.entry.bucket_name,
+                            rule = %task.rule.id,
+                            "lifecycle: sweep had failed deletes"
+                        );
+                    }
+                }
+                Err(error) => {
+                    failed_rules += 1;
+                    tracing::warn!(
+                        bucket = %task.entry.bucket_name,
+                        rule = %task.rule.id,
+                        "lifecycle: sweep failed: {error}"
+                    );
+                }
+            }
+        }
+        Ok((total, failed_rules))
+    }
+}
+
+#[cfg(test)]
+mod key_lock_stripe_tests {
+    use super::KeyLocks;
+
+    #[test]
+    fn non_canonical_spellings_share_a_stripe_with_their_canonical_key() {
+        for (spelling, canonical) in [
+            ("a//b", "a/b"),
+            ("a/./b", "a/b"),
+            ("./a/b", "a/b"),
+            ("a/b/.", "a/b"),
+            ("g//", "g/"),
+            ("g/./", "g/"),
+        ] {
+            assert_eq!(
+                KeyLocks::stripe("bucket", spelling),
+                KeyLocks::stripe("bucket", canonical),
+                "{spelling} should lock with {canonical}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod settle_failed_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn lost_reply_error() -> StorageError {
+        StorageError::InvalidKey("reply lost".into())
+    }
+
+    #[tokio::test]
+    async fn lost_reply_for_a_committed_row_counts_as_committed() {
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || async {
+            Ok::<bool, StorageError>(true)
+        })
+        .await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_write_whose_row_is_not_this_write_is_an_error() {
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || async {
+            Ok::<bool, StorageError>(false)
+        })
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn unreadable_row_is_retried_then_restored() {
+        let attempts = AtomicU32::new(0);
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async { Err::<bool, StorageError>(StorageError::InvalidKey("read failed".into())) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(attempts.load(Ordering::Relaxed) > 1, "read was not retried");
     }
 }

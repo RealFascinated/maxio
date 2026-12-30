@@ -6,7 +6,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Characters that do NOT get percent-encoded in S3 SigV4 canonical URI.
 /// Per AWS spec: A-Z, a-z, 0-9, '-', '_', '.', '~'
-const S3_URI_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+pub(crate) const S3_URI_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
@@ -45,18 +45,7 @@ pub fn parse_authorization_header(header: &str) -> Result<ParsedAuth, &'static s
     let signed_headers = signed_headers.ok_or("Missing SignedHeaders")?;
     let signature = signature.ok_or("Missing Signature")?;
 
-    let cred_parts: Vec<&str> = credential.splitn(5, '/').collect();
-    if cred_parts.len() != 5 {
-        return Err("Invalid Credential format");
-    }
-
-    Ok(ParsedAuth {
-        access_key: cred_parts[0].to_string(),
-        date: cred_parts[1].to_string(),
-        region: cred_parts[2].to_string(),
-        signed_headers: signed_headers.split(';').map(|s| s.to_string()).collect(),
-        signature: signature.to_string(),
-    })
+    parsed_auth(credential, signed_headers, signature)
 }
 
 /// Parse presigned URL query parameters into auth components.
@@ -104,20 +93,30 @@ pub fn parse_presigned_query(query: &str) -> Result<(ParsedAuth, String, u64), &
     let credential_decoded = percent_encoding::percent_decode_str(credential)
         .decode_utf8()
         .map_err(|_| "Invalid Credential encoding")?;
-    let cred_parts: Vec<&str> = credential_decoded.splitn(5, '/').collect();
+    let parsed = parsed_auth(&credential_decoded, signed_headers, signature)?;
+
+    Ok((parsed, timestamp, expires_secs))
+}
+
+/// Splits the `access_key/date/region/service/aws4_request` credential scope and
+/// builds the auth components; shared by the header and presigned parsers.
+fn parsed_auth(
+    credential: &str,
+    signed_headers: &str,
+    signature: &str,
+) -> Result<ParsedAuth, &'static str> {
+    let cred_parts: Vec<&str> = credential.splitn(5, '/').collect();
     if cred_parts.len() != 5 {
         return Err("Invalid Credential format");
     }
 
-    let parsed = ParsedAuth {
+    Ok(ParsedAuth {
         access_key: cred_parts[0].to_string(),
         date: cred_parts[1].to_string(),
         region: cred_parts[2].to_string(),
         signed_headers: signed_headers.split(';').map(|s| s.to_string()).collect(),
         signature: signature.to_string(),
-    };
-
-    Ok((parsed, timestamp, expires_secs))
+    })
 }
 
 fn build_canonical_request(
@@ -126,16 +125,12 @@ fn build_canonical_request(
     query_string: &str,
     headers: &HeaderMap,
     parsed: &ParsedAuth,
+    payload_hash: &str,
 ) -> String {
     let canonical_uri = canonical_uri(uri);
     let canonical_qs = canonical_query_string(query_string);
     let canonical_headers = canonical_headers(headers, &parsed.signed_headers);
     let signed_headers = parsed.signed_headers.join(";");
-
-    let payload_hash = headers
-        .get("x-amz-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("UNSIGNED-PAYLOAD");
 
     format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -144,14 +139,13 @@ fn build_canonical_request(
 }
 
 fn canonical_uri(uri: &str) -> String {
-    let path = uri.split('?').next().unwrap_or("/");
-    if path.is_empty() || path == "/" {
+    if uri.is_empty() || uri == "/" {
         return "/".to_string();
     }
     // Decode first (path arrives percent-encoded from HTTP), then re-encode
     // to normalize per AWS SigV4 spec. Without decoding first, already-encoded
     // characters like %20 would be double-encoded to %2520.
-    let segments: Vec<String> = path
+    let segments: Vec<String> = uri
         .split('/')
         .map(|s| {
             let decoded = percent_encoding::percent_decode_str(s).decode_utf8_lossy();
@@ -170,17 +164,15 @@ fn canonical_query_string(qs: &str) -> String {
         .filter(|s| !s.is_empty())
         .map(|pair| {
             let mut parts = pair.splitn(2, '=');
-            let key = parts.next().unwrap_or("").to_string();
-            let val = parts.next().unwrap_or("").to_string();
             // Decode first (values arrive already percent-encoded from HTTP),
             // then re-encode to normalize per AWS SigV4 spec.
-            let key_decoded = percent_encoding::percent_decode_str(&key)
+            let key = percent_encoding::percent_decode_str(parts.next().unwrap_or(""))
                 .decode_utf8_lossy()
                 .into_owned();
-            let val_decoded = percent_encoding::percent_decode_str(&val)
+            let val = percent_encoding::percent_decode_str(parts.next().unwrap_or(""))
                 .decode_utf8_lossy()
                 .into_owned();
-            (key_decoded, val_decoded)
+            (key, val)
         })
         .collect();
     pairs.sort();
@@ -218,8 +210,13 @@ fn canonical_headers(headers: &HeaderMap, signed_headers: &[String]) -> String {
     result
 }
 
-fn build_string_to_sign(canonical_request: &str, timestamp: &str, parsed: &ParsedAuth) -> String {
-    let scope = format!("{}/{}/s3/aws4_request", parsed.date, parsed.region);
+pub(crate) fn build_string_to_sign(
+    canonical_request: &str,
+    timestamp: &str,
+    date: &str,
+    region: &str,
+) -> String {
+    let scope = format!("{}/{}/s3/aws4_request", date, region);
 
     let hash = Sha256::digest(canonical_request.as_bytes());
     let canonical_hash = hex::encode(hash);
@@ -230,24 +227,33 @@ fn build_string_to_sign(canonical_request: &str, timestamp: &str, parsed: &Parse
     )
 }
 
+/// HMAC-SHA256 of `data` keyed by `key`.
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
 pub fn derive_signing_key(secret_key: &str, date: &str, region: &str) -> Vec<u8> {
     let key = format!("AWS4{}", secret_key);
 
-    let mut mac = HmacSha256::new_from_slice(key.as_bytes()).unwrap();
-    mac.update(date.as_bytes());
-    let date_key = mac.finalize().into_bytes();
+    let date_key = hmac_sha256(key.as_bytes(), date.as_bytes());
+    let date_region_key = hmac_sha256(&date_key, region.as_bytes());
+    let date_region_service_key = hmac_sha256(&date_region_key, b"s3");
+    hmac_sha256(&date_region_service_key, b"aws4_request").to_vec()
+}
 
-    let mut mac = HmacSha256::new_from_slice(&date_key).unwrap();
-    mac.update(region.as_bytes());
-    let date_region_key = mac.finalize().into_bytes();
-
-    let mut mac = HmacSha256::new_from_slice(&date_region_key).unwrap();
-    mac.update(b"s3");
-    let date_region_service_key = mac.finalize().into_bytes();
-
-    let mut mac = HmacSha256::new_from_slice(&date_region_service_key).unwrap();
-    mac.update(b"aws4_request");
-    mac.finalize().into_bytes().to_vec()
+/// Compares the request signature against the string to sign built from `canonical_request`.
+fn signature_matches(
+    canonical_request: &str,
+    timestamp: &str,
+    parsed: &ParsedAuth,
+    signing_key: &[u8],
+) -> bool {
+    let string_to_sign =
+        build_string_to_sign(canonical_request, timestamp, &parsed.date, &parsed.region);
+    let computed = hex::encode(hmac_sha256(signing_key, string_to_sign.as_bytes()));
+    constant_time_eq(computed.as_bytes(), parsed.signature.as_bytes())
 }
 
 /// Verify a standard SigV4 request using an already-derived signing key.
@@ -259,16 +265,17 @@ pub fn verify_with_signing_key(
     parsed: &ParsedAuth,
     signing_key: &[u8],
 ) -> bool {
-    let canonical_request = build_canonical_request(method, uri, query_string, headers, parsed);
+    let payload_hash = headers
+        .get("x-amz-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("UNSIGNED-PAYLOAD");
+    let canonical_request =
+        build_canonical_request(method, uri, query_string, headers, parsed, payload_hash);
     let timestamp = headers
         .get("x-amz-date")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let string_to_sign = build_string_to_sign(&canonical_request, timestamp, parsed);
-    let mut mac = HmacSha256::new_from_slice(signing_key).unwrap();
-    mac.update(string_to_sign.as_bytes());
-    let computed = hex::encode(mac.finalize().into_bytes());
-    constant_time_eq(computed.as_bytes(), parsed.signature.as_bytes())
+    signature_matches(&canonical_request, timestamp, parsed, signing_key)
 }
 
 /// Verify a presigned URL using an already-derived signing key.
@@ -287,20 +294,15 @@ pub fn verify_presigned_with_signing_key(
         .collect::<Vec<_>>()
         .join("&");
 
-    let canonical_uri = canonical_uri(uri);
-    let canonical_qs = canonical_query_string(&filtered_qs);
-    let canonical_hdrs = canonical_headers(headers, &parsed.signed_headers);
-    let signed_headers = parsed.signed_headers.join(";");
-
-    let canonical_request = format!(
-        "{}\n{}\n{}\n{}\n{}\nUNSIGNED-PAYLOAD",
-        method, canonical_uri, canonical_qs, canonical_hdrs, signed_headers
+    let canonical_request = build_canonical_request(
+        method,
+        uri,
+        &filtered_qs,
+        headers,
+        parsed,
+        "UNSIGNED-PAYLOAD",
     );
-    let string_to_sign = build_string_to_sign(&canonical_request, timestamp, parsed);
-    let mut mac = HmacSha256::new_from_slice(signing_key).unwrap();
-    mac.update(string_to_sign.as_bytes());
-    let computed = hex::encode(mac.finalize().into_bytes());
-    constant_time_eq(computed.as_bytes(), parsed.signature.as_bytes())
+    signature_matches(&canonical_request, timestamp, parsed, signing_key)
 }
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

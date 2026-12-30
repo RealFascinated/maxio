@@ -15,7 +15,7 @@ use crate::metrics::MetricsRegistry;
 use crate::server::AppState;
 use crate::stats::BucketStatsCache;
 use crate::storage::blob::BlobStorage;
-use crate::storage::cache::CacheLayer;
+use crate::storage::cache::{CacheLayer, MetadataPayloadRows};
 use crate::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
 
 pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
@@ -47,6 +47,7 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
         .with_metrics(Arc::clone(&metrics));
         metrics.init_object_disk_cache(config.cache_max_size);
         let cache = Arc::new(cache);
+        cache.set_payload_rows(Arc::new(MetadataPayloadRows::new(Arc::clone(&meta))));
         cache_handle = Some(Arc::clone(&cache));
         cache.clone().spawn_scan_task();
         cache.clone().spawn_gauge_task();
@@ -69,7 +70,7 @@ pub async fn build_app_state(config: Config) -> anyhow::Result<AppState> {
     let pg_iam = Arc::new(PgIamStore::new(pool.clone()));
     let user_store: Arc<dyn IamStore> = Arc::new(CachingIamStore::new(
         pg_iam,
-        Duration::from_secs(5 * 60),
+        crate::iam::IAM_CACHE_TTL,
         Arc::clone(&signing_key_cache),
         Some(Arc::clone(&metrics)),
         cache_limits.iam_max_entries,
@@ -122,12 +123,17 @@ pub fn build_job_manager(
                     storage: Arc::clone(&storage),
                 }),
             ),
-            (JobKind::Lifecycle, Arc::new(LifecycleJob { storage })),
+            (
+                JobKind::Lifecycle,
+                Arc::new(LifecycleJob {
+                    storage: Arc::clone(&storage),
+                }),
+            ),
             (
                 JobKind::OrphanMetaRepair,
                 Arc::new(OrphanMetaRepairJob {
                     pool,
-                    meta,
+                    storage: Arc::clone(&storage),
                     data_dir: config.data_dir.clone(),
                     cache_dir: config.cache_dir.clone(),
                 }),

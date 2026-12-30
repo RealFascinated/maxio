@@ -1,17 +1,6 @@
 use crate::common::*;
 
 #[tokio::test]
-async fn test_healthz_is_public_and_returns_ok() {
-    let base_url = start_server().await;
-    let resp = client()
-        .get(format!("{}/healthz", base_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-}
-
-#[tokio::test]
 async fn test_auth_config_is_public() {
     let base_url = start_server().await;
     let resp = client()

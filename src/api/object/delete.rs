@@ -6,13 +6,16 @@ use axum::{
 };
 use std::collections::HashMap;
 
-use crate::api::authz::{check_bucket_access, check_object_access, get_principal};
+use crate::api::authz::{check_object_access, check_objects_access, get_principal};
 use crate::api::multipart;
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
-use crate::xml::types::{DeleteChild, DeleteRequest};
+use crate::xml::{
+    response::xml_response,
+    types::{DeleteChild, DeleteRequest},
+};
 
 use super::tagging::delete_object_tagging;
 
@@ -53,8 +56,9 @@ pub async fn delete_object(
                 _ => S3Error::internal(e),
             })?;
 
-        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
-        builder = builder.header("x-amz-version-id", version_id.as_str());
+        let mut builder = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("x-amz-version-id", version_id.as_str());
         if deleted.is_delete_marker {
             builder = builder.header("x-amz-delete-marker", "true");
         }
@@ -82,31 +86,37 @@ pub async fn delete_object(
 
 const DELETE_BODY_MAX: usize = 1024 * 1024;
 
-pub fn parse_delete_objects_xml(
-    bytes: &[u8],
-) -> Result<Vec<crate::storage::BatchDeleteObject>, S3Error> {
+/// Parsed DeleteObjects body: the non-empty object entries in request order, and whether the
+/// caller asked for `<Quiet>true</Quiet>` (report only failures).
+pub struct DeleteObjectsBody {
+    pub objects: Vec<crate::storage::BatchDeleteObject>,
+    pub quiet: bool,
+}
+
+pub fn parse_delete_objects_xml(bytes: &[u8]) -> Result<DeleteObjectsBody, S3Error> {
     let body_str = String::from_utf8_lossy(bytes);
     let request: DeleteRequest =
         quick_xml::de::from_str(&body_str).map_err(|_| S3Error::malformed_xml())?;
-    let objects: Vec<crate::storage::BatchDeleteObject> = request
-        .children
-        .into_iter()
-        .filter_map(|child| match child {
-            DeleteChild::Object(entry) => Some(entry),
-            DeleteChild::Other => None,
-        })
-        .filter(|entry| !entry.key.is_empty())
-        .map(|entry| crate::storage::BatchDeleteObject {
-            key: entry.key,
-            version_id: entry.version_id.filter(|version_id| !version_id.is_empty()),
-        })
-        .collect();
+    let mut quiet = false;
+    let mut objects = Vec::new();
+    for child in request.children {
+        match child {
+            DeleteChild::Object(entry) if !entry.key.is_empty() => {
+                objects.push(crate::storage::BatchDeleteObject {
+                    key: entry.key,
+                    version_id: entry.version_id.filter(|version_id| !version_id.is_empty()),
+                });
+            }
+            DeleteChild::Quiet(is_quiet) => quiet = is_quiet,
+            DeleteChild::Object(_) | DeleteChild::Other => {}
+        }
+    }
 
     if objects.is_empty() {
         return Err(S3Error::malformed_xml());
     }
 
-    Ok(objects)
+    Ok(DeleteObjectsBody { objects, quiet })
 }
 
 /// Handle POST /{bucket}?delete — multi-object delete (DeleteObjects API).
@@ -125,41 +135,81 @@ pub async fn delete_objects(
     let principal = get_principal(req.extensions());
     let body = req.into_body();
     multipart::ensure_bucket_exists(&state, &bucket).await?;
-    check_bucket_access(&state, &principal, &bucket, "s3:DeleteObject").await?;
 
     let bytes = axum::body::to_bytes(body, DELETE_BODY_MAX)
         .await
         .map_err(|e| S3Error::internal(e))?;
-    let objects = parse_delete_objects_xml(&bytes)?;
+    let DeleteObjectsBody { objects, quiet } = parse_delete_objects_xml(&bytes)?;
 
-    let batch_results = state
+    let keys: Vec<&str> = objects.iter().map(|object| object.key.as_str()).collect();
+    let is_allowed =
+        check_objects_access(&state, &principal, &bucket, &keys, "s3:DeleteObject").await?;
+
+    let allowed_objects: Vec<crate::storage::BatchDeleteObject> = objects
+        .iter()
+        .zip(&is_allowed)
+        .filter(|(_, allowed)| **allowed)
+        .map(|(object, _)| object.clone())
+        .collect();
+    let mut batch_results = state
         .storage
-        .delete_objects_batch(&bucket, &objects)
+        .delete_objects_batch(&bucket, &allowed_objects)
         .await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(|e| S3Error::internal(e))?
+        .into_iter();
 
-    let mut deleted_xml = String::new();
-    let mut error_xml = String::new();
-    for (obj, delete_result) in batch_results {
+    let access_denied = S3Error::access_denied("Access Denied");
+    let mut entries_xml = String::new();
+    for (object, allowed) in objects.iter().zip(is_allowed) {
+        if !allowed {
+            let version_xml = object
+                .version_id
+                .as_ref()
+                .map(|vid| format!("<VersionId>{}</VersionId>", quick_xml::escape::escape(vid)))
+                .unwrap_or_default();
+            entries_xml.push_str(&format!(
+                "<Error><Key>{}</Key>{}<Code>{}</Code><Message>{}</Message></Error>",
+                quick_xml::escape::escape(&object.key),
+                version_xml,
+                access_denied.code.as_str(),
+                quick_xml::escape::escape(&access_denied.message)
+            ));
+            continue;
+        }
+
+        // The batch returns one result per allowed object, in the same order.
+        let Some((_, delete_result)) = batch_results.next() else {
+            return Err(S3Error::internal(
+                "DeleteObjects batch returned fewer results than objects",
+            ));
+        };
         match delete_result {
             Ok(dr) => {
-                let mut entry = format!(
+                if quiet {
+                    continue;
+                }
+                entries_xml.push_str(&format!(
                     "<Deleted><Key>{}</Key>",
-                    quick_xml::escape::escape(&obj.key)
-                );
+                    quick_xml::escape::escape(&object.key)
+                ));
                 if let Some(vid) = &dr.version_id {
-                    entry.push_str(&format!("<VersionId>{}</VersionId>", vid));
+                    entries_xml.push_str(&format!("<VersionId>{}</VersionId>", vid));
                 }
                 if dr.is_delete_marker {
-                    entry.push_str("<DeleteMarker>true</DeleteMarker>");
+                    entries_xml.push_str("<DeleteMarker>true</DeleteMarker>");
+                    if let Some(vid) = &dr.version_id {
+                        entries_xml.push_str(&format!(
+                            "<DeleteMarkerVersionId>{}</DeleteMarkerVersionId>",
+                            vid
+                        ));
+                    }
                 }
-                entry.push_str("</Deleted>");
-                deleted_xml.push_str(&entry);
+                entries_xml.push_str("</Deleted>");
             }
             Err(e) => {
-                error_xml.push_str(&format!(
+                entries_xml.push_str(&format!(
                     "<Error><Key>{}</Key><Code>InternalError</Code><Message>{}</Message></Error>",
-                    quick_xml::escape::escape(&obj.key),
+                    quick_xml::escape::escape(&object.key),
                     quick_xml::escape::escape(&e.to_string())
                 ));
             }
@@ -168,13 +218,9 @@ pub async fn delete_objects(
 
     let response_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-         <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}{}</DeleteResult>",
-        deleted_xml, error_xml
+         <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{}</DeleteResult>",
+        entries_xml
     );
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/xml")
-        .body(Body::from(response_xml))
-        .unwrap())
+    Ok(xml_response(response_xml))
 }

@@ -18,6 +18,10 @@ use crate::storage::StorageError;
 /// Upper bound on one shared load, so a hung query cannot hold every later request for its key.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a server keeps users and their policies cached, so also the longest an access change
+/// made by another process takes to apply.
+pub const IAM_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
 /// How long an unknown access key stays cached as missing. Short, so a flood of bad keys
 /// costs one query per key per window; creating a key clears the cache at once.
 const UNKNOWN_KEY_TTL: Duration = Duration::from_secs(5);
@@ -386,8 +390,9 @@ impl IamStore for CachingIamStore {
         self.inner.list_users().await
     }
 
-    /// Only `user.username` is read: the load takes its own snapshot of the user, because the
-    /// caller's may predate an attach or detach that has since invalidated the cache.
+    /// Only `user.username` is read. The load fetches the user from the inner store rather than
+    /// the user cache, because a cached user can be up to one TTL old and an external change
+    /// (such as the `maxio` CLI writing to Postgres) does not invalidate it.
     async fn effective_policies(&self, user: &IamUser) -> Result<Policies, StorageError> {
         let state = Arc::clone(&self.state);
         let username = user.username.clone();
@@ -405,7 +410,7 @@ impl IamStore for CachingIamStore {
                 },
                 &user.username,
                 async move {
-                    let Some(user) = state.user(&username).await? else {
+                    let Some(user) = state.inner.get_user(&username).await? else {
                         return Ok(None);
                     };
                     state.inner.effective_policies(&user).await.map(Some)

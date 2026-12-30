@@ -1,18 +1,67 @@
-use super::StorageError;
 use super::disk_cache_state::{CacheStateHandle, DiskCacheState, ObjectKey};
+use super::metadata::MetadataStore;
+use super::{ObjectMeta, StorageError};
 use crate::metrics::{MetricsRegistry, cache_name};
+use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::sync::Notify;
 
+/// Reads the committed metadata row of an object. The row says which payload length is the
+/// committed one, which the cache needs after a restart to tell its own leftovers from data.
+#[async_trait]
+pub trait PayloadRows: Send + Sync {
+    /// Returns `None` when the object has no current row.
+    async fn current_row(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, StorageError>;
+}
+
+/// Answers [`PayloadRows`] from the metadata store's current-object read.
+pub struct MetadataPayloadRows {
+    meta: Arc<dyn MetadataStore>,
+}
+
+impl MetadataPayloadRows {
+    pub fn new(meta: Arc<dyn MetadataStore>) -> Self {
+        Self { meta }
+    }
+}
+
+#[async_trait]
+impl PayloadRows for MetadataPayloadRows {
+    async fn current_row(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        match self.meta.get_object_meta(bucket, key).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 const INDEX_MAGIC: &[u8; 4] = b"MXIO";
 const INDEX_VERSION: u8 = 1;
+/// Slack before the index save time. Writes stamped just before the snapshot still count as
+/// possibly unsaved, since ctime and the snapshot time are read separately.
+const INDEX_SAVE_SLACK: Duration = Duration::from_secs(2);
+
+/// Index contents plus the time the index was saved.
+type LoadedIndex = (Vec<(String, String, u64)>, HashSet<ObjectKey>, SystemTime);
 
 pub struct CacheLayer {
     cache_dir: PathBuf,
@@ -33,9 +82,69 @@ pub struct CacheLayer {
     index_loaded: AtomicBool,
     /// Merge scan finished (index-loaded restarts only). Writers use `scan_complete`.
     merge_scan_complete: AtomicBool,
+    /// The startup scan has found every unflushed file. Until then (or for good, if the scan
+    /// fails) writeback does not save the index and checks clean victims before evicting them.
+    unflushed_files_known: AtomicBool,
+    /// When this process created the layer. Writes ctime-stamped after this are handled by PUTs.
+    started_at: SystemTime,
+    /// Save time of the loaded index. Cache writes after it may be missing from the index.
+    index_saved_at: Option<SystemTime>,
+    /// Hash of the encoded index last written by this process; `None` until a write succeeds.
+    saved_index_hash: tokio::sync::Mutex<Option<u64>>,
     metrics: Option<Arc<MetricsRegistry>>,
-    /// Objects with a read-miss fill running, so concurrent misses don't copy the same file twice.
-    in_flight_fills: std::sync::Mutex<HashSet<ObjectKey>>,
+    write_tracker: std::sync::Mutex<WriteTracker>,
+    /// Runs one flush at a time. Two overlapping flushes could copy the same key and race their
+    /// renames onto the data disk, leaving an older copy in place.
+    flush_lock: tokio::sync::Mutex<()>,
+    /// Set once at startup, before the scan can flush. Unset in unit tests, where the flush
+    /// then trusts the cache file as it always has.
+    payload_rows: OnceLock<Arc<dyn PayloadRows>>,
+}
+
+/// Publish pins and flush bookkeeping, behind one lock so a flush's "unchanged since the copy"
+/// check and its mark-clean are atomic with respect to new pins.
+#[derive(Default)]
+struct WriteTracker {
+    /// Keys whose cache file is being swapped or is waiting for its row. Eviction, flush and
+    /// read-path deletion leave these alone.
+    publishing: HashSet<ObjectKey>,
+    /// Pin sequence taken when an unflushed key was last pinned. A flush copy is only trusted to
+    /// mark the key clean if this value is unchanged when the copy finishes.
+    pin_sequence: HashMap<ObjectKey, u64>,
+    next_pin_sequence: u64,
+    /// Read-miss fills that may still link a cache file, keyed by object, with their ids. A
+    /// publish pin removes the key's entry, which cancels the fill: its install then finds no
+    /// matching id. Concurrent misses cannot both start a fill for the same key.
+    active_fills: HashMap<ObjectKey, u64>,
+    next_fill_id: u64,
+}
+
+impl WriteTracker {
+    /// Drops pin sequences for keys that are neither dirty nor publishing, so failed new writes
+    /// do not leave entries behind.
+    fn prune_pin_sequences(&mut self, dirty: &HashSet<ObjectKey>) {
+        let publishing = &self.publishing;
+        self.pin_sequence
+            .retain(|key, _| dirty.contains(key) || publishing.contains(key));
+    }
+}
+
+/// Holds a publishing pin on one key. Dropping it unpins the key, so a request that is cancelled
+/// mid-publish still releases the pin.
+pub struct PublishPin {
+    layer: Arc<CacheLayer>,
+    key: ObjectKey,
+}
+
+impl Drop for PublishPin {
+    fn drop(&mut self) {
+        self.layer
+            .write_tracker
+            .lock()
+            .unwrap()
+            .publishing
+            .remove(&self.key);
+    }
 }
 
 impl CacheLayer {
@@ -51,7 +160,7 @@ impl CacheLayer {
         fs::create_dir_all(&buckets_dir).await?;
         let state = Arc::new(DiskCacheState::new());
         let state_handle = CacheStateHandle::spawn(Arc::clone(&state));
-        let layer = Self {
+        let mut layer = Self {
             cache_dir,
             buckets_dir,
             data_buckets_dir,
@@ -67,19 +176,24 @@ impl CacheLayer {
             dirty_scan_ready: Notify::new(),
             index_loaded: AtomicBool::new(false),
             merge_scan_complete: AtomicBool::new(false),
+            unflushed_files_known: AtomicBool::new(false),
+            started_at: SystemTime::now(),
+            index_saved_at: None,
+            saved_index_hash: tokio::sync::Mutex::new(None),
             metrics: None,
-            in_flight_fills: std::sync::Mutex::new(HashSet::new()),
+            write_tracker: std::sync::Mutex::new(WriteTracker::default()),
+            flush_lock: tokio::sync::Mutex::new(()),
+            payload_rows: OnceLock::new(),
         };
-        if let Some((entries, dirty)) = layer.load_index().await? {
+        if let Some((entries, dirty, saved_at)) = layer.load_index().await? {
             // Trust the on-disk index for eviction sizing and dirty writeback state;
             // reconcile with the filesystem in the background so PUTs and writeback
             // flush are not blocked for minutes on large caches (596k+ entries).
-            layer.apply_index(entries, dirty).await;
+            layer.index_saved_at = Some(saved_at);
+            layer.state.apply_bulk(&entries, &dirty);
             layer.index_loaded.store(true, Ordering::Release);
             layer.scan_complete.store(true, Ordering::Release);
-            layer.scan_ready.notify_waiters();
             layer.dirty_scan_complete.store(true, Ordering::Release);
-            layer.dirty_scan_ready.notify_waiters();
             tracing::info!(
                 entries = layer.state.entry_count(),
                 dirty = layer.state.dirty_count(),
@@ -89,6 +203,7 @@ impl CacheLayer {
             let found = layer.scan_lru_entries().await?;
             layer.apply_lru_entries(found).await;
             layer.scan_dirty_entries().await;
+            layer.unflushed_files_known.store(true, Ordering::Release);
             layer.scan_complete.store(true, Ordering::Release);
             layer.dirty_scan_complete.store(true, Ordering::Release);
         }
@@ -99,17 +214,21 @@ impl CacheLayer {
         self.cache_dir.join(".lru-index.bin")
     }
 
-    async fn load_index(
-        &self,
-    ) -> Result<Option<(Vec<(String, String, u64)>, HashSet<ObjectKey>)>, anyhow::Error> {
+    async fn load_index(&self) -> Result<Option<LoadedIndex>, anyhow::Error> {
         let path = self.index_path();
+        // Stat before reading: a save in between only moves the window's start earlier, which adds checks.
+        let saved_at = match fs::metadata(&path).await {
+            Ok(metadata) => metadata.modified()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let data = match fs::read(&path).await {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         match decode_index(&data) {
-            Ok(index) => Ok(Some(index)),
+            Ok((entries, dirty)) => Ok(Some((entries, dirty, saved_at))),
             Err(e) => {
                 tracing::warn!("cache: ignoring corrupt index at {}: {e}", path.display());
                 Ok(None)
@@ -117,20 +236,49 @@ impl CacheLayer {
         }
     }
 
-    async fn apply_index(&self, entries: Vec<(String, String, u64)>, dirty: HashSet<ObjectKey>) {
-        self.state.apply_bulk(&entries, &dirty);
-    }
-
+    /// Saves the LRU index. Does nothing until the startup scan has found the unflushed files:
+    /// saving earlier would record them as clean, and the next start would trust that.
     pub async fn save_index(&self) -> Result<(), anyhow::Error> {
+        if self.unflushed_scan_pending() {
+            return Ok(());
+        }
         self.state_handle.drain().await;
+        // Held across the write so the hash always describes the file currently on disk.
+        let mut saved_index_hash = self.saved_index_hash.lock().await;
+        let saved_at = SystemTime::now();
+        let publishing: Vec<ObjectKey> = self
+            .write_tracker
+            .lock()
+            .unwrap()
+            .publishing
+            .iter()
+            .cloned()
+            .collect();
         let entries = self.state.all_entries();
-        let dirty = self.state.all_dirty();
+        let mut dirty = self.state.all_dirty();
+        // A publishing key may hold uncommitted bytes, so it reloads as dirty.
+        dirty.extend(
+            publishing
+                .into_iter()
+                .filter(|key| self.state.contains_key(key)),
+        );
 
         let path = self.index_path();
-        let tmp = path.with_extension("bin.tmp");
         let data = encode_index(&entries, &dirty)?;
-        fs::write(&tmp, data).await?;
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        let hash = hasher.finish();
+        // Unchanged contents: only advance the mtime, which sets the crash suspect window.
+        if *saved_index_hash == Some(hash) && stamp_mtime(&path, saved_at).is_ok() {
+            return Ok(());
+        }
+        // Cleared before writing so a failed write leaves no hash describing the old file.
+        *saved_index_hash = None;
+        let tmp = path.with_extension("bin.tmp");
+        fs::write(&tmp, &data).await?;
+        stamp_mtime(&tmp, saved_at)?;
         fs::rename(&tmp, &path).await?;
+        *saved_index_hash = Some(hash);
         Ok(())
     }
 
@@ -182,12 +330,10 @@ impl CacheLayer {
                     elapsed_ms = start.elapsed().as_millis() as u64,
                     "cache: directory scan complete"
                 );
-                if let Err(e) = self.save_index().await {
-                    tracing::warn!("cache index save after scan: {e}");
-                }
                 if self.writeback {
                     let dirty_start = Instant::now();
                     self.scan_dirty_entries().await;
+                    self.unflushed_files_known.store(true, Ordering::Release);
                     let dirty_count = self.state.dirty_count();
                     self.dirty_scan_complete.store(true, Ordering::Release);
                     self.dirty_scan_ready.notify_waiters();
@@ -200,6 +346,9 @@ impl CacheLayer {
                         tracing::warn!("cache index save after dirty scan: {e}");
                     }
                 } else {
+                    if let Err(e) = self.save_index().await {
+                        tracing::warn!("cache index save after scan: {e}");
+                    }
                     self.dirty_scan_complete.store(true, Ordering::Release);
                     self.dirty_scan_ready.notify_waiters();
                 }
@@ -233,9 +382,23 @@ impl CacheLayer {
                 return;
             }
         };
-        let on_disk: HashMap<ObjectKey, u64> =
-            found.into_iter().map(|(b, k, s)| ((b, k), s)).collect();
+        let window_keys: Vec<ObjectKey> = if self.writeback {
+            found
+                .iter()
+                .filter(|file| self.in_suspect_window(file.ctime))
+                .map(|file| (file.bucket.clone(), file.key.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let on_disk: HashMap<ObjectKey, u64> = found
+            .into_iter()
+            .map(|file| ((file.bucket, file.key), file.size))
+            .collect();
         let (removed, added) = self.state.merge_reconcile(&pre_scan_keys, &on_disk);
+        for key in self.mismatched_keys(window_keys).await {
+            self.state.mark_existing_dirty_sync(&key.0, &key.1);
+        }
         let entries = self.state.entry_count();
         tracing::info!(
             removed,
@@ -244,18 +407,16 @@ impl CacheLayer {
             elapsed_ms = start.elapsed().as_millis() as u64,
             "cache: merged index with filesystem"
         );
+        self.unflushed_files_known.store(true, Ordering::Release);
         if let Err(e) = self.save_index().await {
             tracing::warn!("cache: index save after merge: {e}");
         }
         self.merge_scan_complete.store(true, Ordering::Release);
-        // Index load already seeded the dirty set; per-object flush reconciles with
-        // the data directory. Re-scanning every key here blocks on hundreds of
-        // thousands of stat calls against a slow data volume.
-        if self.writeback && !self.index_loaded.load(Ordering::Acquire) {
-            self.scan_dirty_entries().await;
-        }
-        self.dirty_scan_complete.store(true, Ordering::Release);
-        self.dirty_scan_ready.notify_waiters();
+    }
+
+    /// Sets the row source for flush checks. Only the first call takes effect.
+    pub fn set_payload_rows(&self, payload_rows: Arc<dyn PayloadRows>) {
+        let _ = self.payload_rows.set(payload_rows);
     }
 
     pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
@@ -271,21 +432,21 @@ impl CacheLayer {
         self.writeback
     }
 
+    /// Whether the index-loaded merge scan has finished, successfully or not.
+    pub fn merge_scan_finished(&self) -> bool {
+        self.merge_scan_complete.load(Ordering::Acquire)
+    }
+
     pub async fn purge_bucket(&self, bucket: &str) {
         self.state_handle.drain().await;
         self.state.purge_bucket_sync(bucket);
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
-        if key.ends_with('/') {
-            let dir = key.trim_end_matches('/');
-            self.buckets_dir.join(bucket).join(dir).join(".folder")
-        } else {
-            self.buckets_dir.join(bucket).join(key)
-        }
+        super::blob::object_path_in(&self.buckets_dir, bucket, key)
     }
 
-    async fn scan_lru_entries(&self) -> Result<Vec<(String, String, u64)>, anyhow::Error> {
+    async fn scan_lru_entries(&self) -> Result<Vec<ScannedFile>, anyhow::Error> {
         let buckets_dir = self.buckets_dir.clone();
         tokio::task::spawn_blocking(move || scan_buckets_sync(&buckets_dir))
             .await
@@ -293,29 +454,78 @@ impl CacheLayer {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn apply_lru_entries(&self, found: Vec<(String, String, u64)>) {
-        self.state.apply_bulk(&found, &HashSet::new());
+    async fn apply_lru_entries(&self, found: Vec<ScannedFile>) {
+        let entries: Vec<(String, String, u64)> = found
+            .into_iter()
+            .map(|file| (file.bucket, file.key, file.size))
+            .collect();
+        self.state.apply_bulk(&entries, &HashSet::new());
     }
 
-    async fn scan_dirty_entries(&self) {
-        let candidates: Vec<ObjectKey> = self.state.all_keys().into_iter().collect();
-        let data_buckets_dir = self.data_buckets_dir.clone();
-        let dirty: HashSet<ObjectKey> = stream::iter(candidates)
+    /// Whether a cache file with this ctime was written after the loaded index was saved, and
+    /// before this process started, so the index may not know about the write.
+    fn in_suspect_window(&self, ctime: SystemTime) -> bool {
+        let Some(saved_at) = self.index_saved_at else {
+            return false;
+        };
+        let window_start = saved_at
+            .checked_sub(INDEX_SAVE_SLACK)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        ctime >= window_start && ctime <= self.started_at
+    }
+
+    /// Whether some entries marked clean may still be unflushed writes of an earlier process.
+    fn unflushed_scan_pending(&self) -> bool {
+        self.writeback && !self.unflushed_files_known.load(Ordering::Acquire)
+    }
+
+    /// Whether a clean cache file in the suspect window no longer matches its data file, so it
+    /// may hold the only copy of newer bytes.
+    fn is_unverified_suspect(&self, key: &ObjectKey) -> bool {
+        let cache_path = self.object_path(&key.0, &key.1);
+        let Ok(cache_meta) = std::fs::metadata(&cache_path) else {
+            return false;
+        };
+        let data_path = super::blob::object_path_in(&self.data_buckets_dir, &key.0, &key.1);
+        self.in_suspect_window(ctime_of(&cache_meta)) && !matches_data_file(&cache_meta, &data_path)
+    }
+
+    /// The candidates whose cache file exists and no longer matches its data file. A missing cache
+    /// file is not reported: there is nothing to flush.
+    async fn mismatched_keys(&self, candidates: Vec<ObjectKey>) -> Vec<ObjectKey> {
+        stream::iter(candidates)
             .map(|(bucket, key)| {
-                let data_buckets_dir = data_buckets_dir.clone();
+                let cache_path = self.object_path(&bucket, &key);
+                let data_path = super::blob::object_path_in(&self.data_buckets_dir, &bucket, &key);
                 async move {
-                    let data_path = super::blob::object_path_in(&data_buckets_dir, &bucket, &key);
-                    if fs::try_exists(&data_path).await.unwrap_or(false) {
-                        None
-                    } else {
-                        Some((bucket, key))
-                    }
+                    let mismatched = tokio::task::spawn_blocking(move || {
+                        std::fs::metadata(&cache_path)
+                            .is_ok_and(|cache_meta| !matches_data_file(&cache_meta, &data_path))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    mismatched.then_some((bucket, key))
                 }
             })
             .buffer_unordered(512)
             .filter_map(|entry| async move { entry })
             .collect()
-            .await;
+            .await
+    }
+
+    async fn scan_dirty_entries(&self) {
+        let candidates: Vec<ObjectKey> = self.state.all_keys().into_iter().collect();
+        let mut dirty: HashSet<ObjectKey> =
+            self.mismatched_keys(candidates).await.into_iter().collect();
+        // A publishing key may hold uncommitted bytes; keep it dirty so eviction cannot drop it.
+        dirty.extend(
+            self.write_tracker
+                .lock()
+                .unwrap()
+                .publishing
+                .iter()
+                .cloned(),
+        );
         self.state.set_dirty_set(dirty);
     }
 
@@ -323,7 +533,75 @@ impl CacheLayer {
         if let Some(m) = &self.metrics {
             m.record_cache_hit(cache_name::OBJECT_DISK);
         }
+        // An entry bigger than the cache would make every trim evict the rest of the cache.
+        if self.is_publishing(bucket, key) || self.exceeds_cache(size) {
+            return;
+        }
         self.state_handle.record_hit(bucket, key, size);
+    }
+
+    /// Pins the key for a publish. Hold the returned guard across the file swap and the row write.
+    pub fn pin_publishing(self: &Arc<Self>, bucket: &str, key: &str) -> PublishPin {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if self.writeback {
+            tracker.next_pin_sequence += 1;
+            let sequence = tracker.next_pin_sequence;
+            tracker.pin_sequence.insert(object_key.clone(), sequence);
+        }
+        tracker.active_fills.remove(&object_key);
+        tracker.publishing.insert(object_key.clone());
+        PublishPin {
+            layer: Arc::clone(self),
+            key: object_key,
+        }
+    }
+
+    fn is_publishing(&self, bucket: &str, key: &str) -> bool {
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .publishing
+            .contains(&(bucket.to_string(), key.to_string()))
+    }
+
+    /// Drops the key's cache file and entry. Write-through callers use it so a cached copy of the
+    /// previous version is never served.
+    pub async fn discard_entry(&self, bucket: &str, key: &str) {
+        match fs::remove_file(self.object_path(bucket, key)).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(bucket, key, "cache: failed to remove entry file: {e}"),
+        }
+        self.state_handle.remove(bucket, key).await;
+    }
+
+    /// Drops a cache entry whose file no longer matches its row. Dirty entries hold the only copy
+    /// of their bytes and publishing entries may hold uncommitted bytes, so both are kept and the
+    /// caller reads the data path instead. Returns whether the entry was dropped.
+    pub async fn discard_stale_entry(&self, bucket: &str, key: &str) -> bool {
+        self.state_handle.drain().await;
+        {
+            // The lock is held across the check and the delete so a publish cannot pin the key
+            // between them and have its new file removed.
+            let tracker = self.write_tracker.lock().unwrap();
+            if tracker
+                .publishing
+                .contains(&(bucket.to_string(), key.to_string()))
+                || self.state.is_dirty_sync(bucket, key)
+            {
+                return false;
+            }
+            match std::fs::remove_file(self.object_path(bucket, key)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(bucket, key, "cache: failed to remove stale file: {e}"),
+            }
+            // Removed under the lock, not queued: a queued removal could land after a publish's
+            // dirty mark and drop the entry that now guards its only copy.
+            self.state.remove_sync(bucket, key);
+        }
+        true
     }
 
     async fn sync_gauges(&self) {
@@ -343,12 +621,25 @@ impl CacheLayer {
         );
     }
 
+    /// Drops the key's entry for an object delete. Also cancels a read-miss fill still copying the
+    /// key, so its install cannot bring the deleted bytes back into the cache.
     pub async fn remove_entry(&self, bucket: &str, key: &str) {
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .active_fills
+            .remove(&(bucket.to_string(), key.to_string()));
         self.state_handle.remove(bucket, key).await;
     }
 
+    /// Marks the entry dirty before returning. Callers do this while still pinned, so a
+    /// discard that runs right after the pin is released sees the dirty mark.
     pub async fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
-        self.state_handle.mark_dirty(bucket, key, size);
+        self.state_handle.drain().await;
+        // Under the tracker lock, so an eviction that is restoring a held pinned entry cannot
+        // re-mark it clean after this dirty mark.
+        let _tracker = self.write_tracker.lock().unwrap();
+        self.state.mark_dirty_sync(bucket, key, size);
     }
 
     pub async fn mark_clean(&self, bucket: &str, key: &str, size: u64) {
@@ -356,7 +647,17 @@ impl CacheLayer {
         self.state.mark_clean_sync(bucket, key, size);
     }
 
+    /// Whether an object of `size` bytes could ever be held by the cache at once.
+    fn exceeds_cache(&self, size: u64) -> bool {
+        size > self.max_size
+    }
+
+    /// Evicts clean LRU entries to make room for `needed` bytes. Fails without touching the
+    /// cache when `needed` alone exceeds the cache size, since no eviction can make room for it.
     pub async fn reserve_space(&self, needed: u64) -> Result<Vec<PathBuf>, StorageError> {
+        if self.exceeds_cache(needed) {
+            return Err(StorageError::InvalidKey("object larger than cache".into()));
+        }
         self.wait_until_scan_complete().await;
         if self.writeback {
             // A fresh scan marks everything clean until the dirty scan runs; evicting before then
@@ -370,7 +671,7 @@ impl CacheLayer {
             if self.state.total_size() + needed <= self.max_size {
                 break;
             }
-            let Some((key, size)) = self.state.pop_clean_lru() else {
+            let Some(path) = self.remove_victim()? else {
                 if self.writeback && !flushed && self.state.dirty_count() > 0 {
                     flushed = true;
                     self.flush_dirty().await?;
@@ -381,80 +682,14 @@ impl CacheLayer {
                     "cache full and no clean entries to evict".into(),
                 ));
             };
-            if let Some(m) = &self.metrics {
-                m.record_cache_eviction(cache_name::OBJECT_DISK);
-            }
-            let path = self.object_path(&key.0, &key.1);
-            match fs::remove_file(&path).await {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Io(e)),
-            }
-            let _ = size;
             evicted.push(path);
         }
         Ok(evicted)
     }
 
+    /// Copies `data_path` into the cache. An object larger than the cache is left on the data
+    /// drive only, so the rest of the cache is untouched.
     pub async fn populate_from_data(
-        &self,
-        bucket: &str,
-        key: &str,
-        data_path: &Path,
-        size: u64,
-    ) -> Result<PathBuf, StorageError> {
-        if let Some(m) = &self.metrics {
-            m.record_cache_miss(cache_name::OBJECT_DISK);
-        }
-        self.reserve_space(size).await?;
-        let cache_path = self.object_path(bucket, key);
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent).await.map_err(StorageError::Io)?;
-        }
-        fs::copy(data_path, &cache_path)
-            .await
-            .map_err(StorageError::Io)?;
-        if let Some(m) = &self.metrics {
-            m.record_drive_read_op();
-        }
-        self.state_handle.record_hit(bucket, key, size);
-        Ok(cache_path)
-    }
-
-    /// Fills the cache after a read miss without delaying the response: the caller streams
-    /// straight from `data_path` while this copies it into the cache in the background.
-    pub fn fill_in_background(
-        self: &Arc<Self>,
-        bucket: &str,
-        key: &str,
-        data_path: PathBuf,
-        size: u64,
-    ) {
-        let object_key = (bucket.to_string(), key.to_string());
-        if !self
-            .in_flight_fills
-            .lock()
-            .unwrap()
-            .insert(object_key.clone())
-        {
-            return;
-        }
-        let layer = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(e) = layer
-                .fill_from_data(&object_key.0, &object_key.1, &data_path, size)
-                .await
-            {
-                tracing::warn!(bucket = %object_key.0, key = %object_key.1, "cache fill failed: {e}");
-            }
-            layer.in_flight_fills.lock().unwrap().remove(&object_key);
-        });
-    }
-
-    /// Copies via a temp file and links it into place only if no cache file exists yet, so a
-    /// concurrent PUT of the same key (which writes the cache file) is never overwritten with
-    /// stale bytes. A source that changed during the copy is discarded.
-    async fn fill_from_data(
         &self,
         bucket: &str,
         key: &str,
@@ -464,28 +699,138 @@ impl CacheLayer {
         if let Some(m) = &self.metrics {
             m.record_cache_miss(cache_name::OBJECT_DISK);
         }
-        let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
+        if self.exceeds_cache(size) {
+            // The data-drive copy is newer than any cached file, so a stale one must not be served.
+            self.discard_stale_entry(bucket, key).await;
+            return Ok(());
+        }
         self.reserve_space(size).await?;
+        let modified = fs::metadata(data_path).await?.modified()?;
         let cache_path = self.object_path(bucket, key);
-        let parent = cache_path
+        let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
+        super::blob::retry_after_creating_dir(cache_dir, Some(data_path), || {
+            fs::copy(data_path, &cache_path)
+        })
+        .await
+        .map_err(StorageError::Io)?;
+        // Without the source's mtime a versioned read would take the copy for another version.
+        stamp_mtime(&cache_path, modified)?;
+        if let Some(m) = &self.metrics {
+            m.record_drive_read_op();
+        }
+        self.state_handle.record_hit(bucket, key, size);
+        Ok(())
+    }
+
+    /// Fills the cache after a read miss without delaying the response: the caller streams
+    /// straight from `data_path` while this copies it into the cache in the background.
+    pub fn fill_in_background(self: &Arc<Self>, bucket: &str, key: &str, data_path: PathBuf) {
+        let Some(fill_id) = self.start_fill(bucket, key) else {
+            return;
+        };
+        let object_key = (bucket.to_string(), key.to_string());
+        let layer = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = layer
+                .fill_from_data(&object_key.0, &object_key.1, fill_id, &data_path)
+                .await
+            {
+                tracing::warn!(bucket = %object_key.0, key = %object_key.1, "cache fill failed: {e}");
+            }
+            layer.finish_fill(&object_key.0, &object_key.1, fill_id);
+        });
+    }
+
+    /// Registers a read-miss fill for the key and returns its id. Returns `None` when the key is
+    /// being published or already has a fill, so concurrent misses don't copy the same file twice.
+    /// The check and the insert share one lock, so two misses cannot both start a fill.
+    fn start_fill(&self, bucket: &str, key: &str) -> Option<u64> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.active_fills.contains_key(&object_key)
+        {
+            return None;
+        }
+        tracker.next_fill_id += 1;
+        let fill_id = tracker.next_fill_id;
+        tracker.active_fills.insert(object_key, fill_id);
+        Some(fill_id)
+    }
+
+    /// Removes the key's fill entry once the fill ends, on success and error alike. The entry is
+    /// removed only if it still holds this fill's id, so a cancelled fill cannot remove a newer one.
+    fn finish_fill(&self, bucket: &str, key: &str, fill_id: u64) {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.active_fills.get(&object_key) == Some(&fill_id) {
+            tracker.active_fills.remove(&object_key);
+        }
+    }
+
+    /// Links the copied temp file into the cache path, but only while this fill is still the key's
+    /// active fill. The check and the link run under the tracker lock, so a publish pin or delete
+    /// that cancels the fill cannot interleave between them. Returns `false` when the fill was
+    /// cancelled or a cache file already exists.
+    fn install_fill(
+        &self,
+        bucket: &str,
+        key: &str,
+        fill_id: u64,
+        temp_path: &Path,
+        cache_path: &Path,
+    ) -> io::Result<bool> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let tracker = self.write_tracker.lock().unwrap();
+        if tracker.active_fills.get(&object_key) != Some(&fill_id) {
+            return Ok(false);
+        }
+        let cache_dir = cache_path
             .parent()
             .expect("cache object path always has a parent");
-        fs::create_dir_all(parent).await.map_err(StorageError::Io)?;
+        match super::blob::retry_after_creating_dir_blocking(cache_dir, Some(temp_path), || {
+            std::fs::hard_link(temp_path, cache_path)
+        }) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Copies via a temp file and links it into place only if the fill is still active, so a
+    /// concurrent PUT of the same key (which pins the key and writes the cache file) is never
+    /// overwritten with stale bytes. The size is taken from the stat of the copied source, so the
+    /// recorded entry matches what was copied. A source that changed during the copy is discarded.
+    async fn fill_from_data(
+        &self,
+        bucket: &str,
+        key: &str,
+        fill_id: u64,
+        data_path: &Path,
+    ) -> Result<(), StorageError> {
+        if let Some(m) = &self.metrics {
+            m.record_cache_miss(cache_name::OBJECT_DISK);
+        }
+        let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
+        let size = source.len();
+        if self.exceeds_cache(size) {
+            return Ok(());
+        }
+        self.reserve_space(size).await?;
+        let cache_path = self.object_path(bucket, key);
         let temp_path = super::blob::temp_payload_path(self.buckets_dir(), bucket);
         let outcome = async {
             super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
                 fs::copy(data_path, path)
             })
             .await?;
+            // Keeps the source's mtime so matches_data_file reads the copy as current.
+            stamp_mtime(&temp_path, source.modified()?)?;
             let after = fs::metadata(data_path).await?;
             if after.len() != source.len() || after.modified()? != source.modified()? {
                 return Ok(false);
             }
-            match fs::hard_link(&temp_path, &cache_path).await {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
+            self.install_fill(bucket, key, fill_id, &temp_path, &cache_path)
         }
         .await;
         let _ = fs::remove_file(&temp_path).await;
@@ -498,17 +843,121 @@ impl CacheLayer {
         Ok(())
     }
 
+    /// Reads the key's pin sequence before a flush copy starts, or returns `None` when the key is
+    /// publishing. Both checks run under one lock: a publish that pins the key before the copy
+    /// must be seen here, or the copy could predate its rename and be marked clean.
+    fn flush_pin_sequence(&self, bucket: &str, key: &str) -> Option<Option<u64>> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key) {
+            return None;
+        }
+        Some(tracker.pin_sequence.get(&object_key).copied())
+    }
+
+    /// Renames a copied temp file over the data path and marks the entry clean, under the tracker
+    /// lock. A pinned key is skipped: its cache file may hold uncommitted bytes, and the publish
+    /// that pinned it marks the key dirty again. Returns `false` when skipped. `cache_meta` is the
+    /// stat taken before the copy; the copy takes its mtime so a later scan sees it as flushed.
+    fn install_flushed_copy(
+        &self,
+        bucket: &str,
+        key: &str,
+        temp_path: &Path,
+        data_path: &Path,
+        cache_meta: &std::fs::Metadata,
+        pin_sequence: Option<u64>,
+    ) -> io::Result<bool> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+        {
+            return Ok(false);
+        }
+        stamp_mtime(temp_path, cache_meta.modified()?)?;
+        let size = cache_meta.len();
+        let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
+        super::blob::retry_after_creating_dir_blocking(data_dir, Some(temp_path), || {
+            std::fs::rename(temp_path, data_path)
+        })?;
+        tracker.pin_sequence.remove(&object_key);
+        if self.exceeds_cache(size) {
+            // Kept as a clean entry it would sit over the limit and make every trim evict the
+            // rest of the cache, so it is dropped once its bytes are on the data drive.
+            ignore_deleted(std::fs::remove_file(self.object_path(bucket, key)))?;
+            self.state.remove_sync(bucket, key);
+        } else {
+            self.state.mark_clean_sync(bucket, key, size);
+        }
+        Ok(true)
+    }
+
+    /// Whether the committed row accepts the data-disk copy but not this cache file, so the cache
+    /// file is an overwrite that never committed. Without a row source nothing is superseded.
+    async fn is_superseded_by_data_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        cache_len: u64,
+        data_path: &Path,
+    ) -> Result<bool, StorageError> {
+        let Some(payload_rows) = self.payload_rows.get() else {
+            return Ok(false);
+        };
+        let Some(row) = payload_rows.current_row(bucket, key).await? else {
+            return Ok(false);
+        };
+        if row.accepts_stored_len(cache_len) {
+            return Ok(false);
+        }
+        let data_len = match fs::metadata(data_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        Ok(row.accepts_stored_len(data_len))
+    }
+
+    /// Deletes a superseded cache file and its entry under the tracker lock, with the same
+    /// publish/pin check as `install_flushed_copy`. A pinned key is left alone; its publish marks
+    /// it dirty again.
+    fn discard_superseded_cache_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        cache_path: &Path,
+        pin_sequence: Option<u64>,
+    ) -> io::Result<()> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+        {
+            return Ok(());
+        }
+        ignore_deleted(std::fs::remove_file(cache_path))?;
+        tracker.pin_sequence.remove(&object_key);
+        self.state.remove_sync(bucket, key);
+        Ok(())
+    }
+
     pub async fn flush_dirty(&self) -> Result<(), StorageError> {
         if !self.writeback {
             return Ok(());
         }
+        let _flush_guard = self.flush_lock.lock().await;
         self.wait_until_scan_complete().await;
         self.wait_until_dirty_scan_complete().await;
         self.state_handle.drain().await;
 
         let start = Instant::now();
-        let dirty_keys: Vec<ObjectKey> = self.state.all_dirty().into_iter().collect();
+        let dirty_keys = self.state.all_dirty();
         let dirty_count = dirty_keys.len();
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .prune_pin_sequences(&dirty_keys);
         if dirty_count == 0 {
             self.writeback_halted.store(false, Ordering::Relaxed);
             return Ok(());
@@ -518,48 +967,77 @@ impl CacheLayer {
         let mut flushed_bytes = 0u64;
         let mut flushed_objects = 0u64;
         for (bucket, key) in dirty_keys {
+            // A publishing key's cache file may be uncommitted; its commit marks it dirty again.
+            let Some(pin_sequence) = self.flush_pin_sequence(&bucket, &key) else {
+                continue;
+            };
             let cache_path = self.object_path(&bucket, &key);
             let data_path = super::blob::object_path_in(&self.data_buckets_dir, &bucket, &key);
-            let size = match fs::metadata(&cache_path).await {
-                Ok(m) => m.len(),
+            let cache_meta = match fs::metadata(&cache_path).await {
+                Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     self.state.remove_sync(&bucket, &key);
                     continue;
                 }
                 Err(e) => return Err(StorageError::Io(e)),
             };
-            if fs::try_exists(&data_path).await.unwrap_or(false) {
-                let data_size = fs::metadata(&data_path)
+            let size = cache_meta.len();
+            if ctime_of(&cache_meta) <= self.started_at {
+                match self
+                    .is_superseded_by_data_file(&bucket, &key, size, &data_path)
                     .await
-                    .map_err(StorageError::Io)?
-                    .len();
-                if data_size == size {
-                    self.mark_clean(&bucket, &key, size).await;
-                    flushed_objects += 1;
-                    continue;
+                {
+                    Ok(true) => {
+                        if let Err(e) = self.discard_superseded_cache_file(
+                            &bucket,
+                            &key,
+                            &cache_path,
+                            pin_sequence,
+                        ) {
+                            tracing::error!(bucket, key, error = %e, "writeback flush: failed to drop uncommitted cache file");
+                            had_failure = true;
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(bucket, key, error = %e, "writeback flush: could not read committed row, key stays dirty");
+                        had_failure = true;
+                        continue;
+                    }
                 }
             }
-            if let Some(parent) = data_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent).await {
-                    tracing::error!(
-                        bucket,
-                        key,
-                        error = %e,
-                        "writeback flush: failed to create data dir"
-                    );
-                    had_failure = true;
-                    continue;
-                }
+            // Copy into a temp file on the data disk first, so a crash never leaves a partial
+            // object at the final path. The rename is done under the tracker lock.
+            let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, &bucket);
+            let installed =
+                match super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
+                    fs::copy(&cache_path, path)
+                })
+                .await
+                {
+                    Ok(_) => self.install_flushed_copy(
+                        &bucket,
+                        &key,
+                        &temp_path,
+                        &data_path,
+                        &cache_meta,
+                        pin_sequence,
+                    ),
+                    Err(error) => Err(error),
+                };
+            if !matches!(installed, Ok(true)) {
+                let _ = fs::remove_file(&temp_path).await;
             }
-            match fs::copy(&cache_path, &data_path).await {
-                Ok(_) => {
+            match installed {
+                Ok(true) => {
                     flushed_bytes += size;
                     flushed_objects += 1;
                     if let Some(m) = &self.metrics {
                         m.record_drive_write_op();
                     }
-                    self.mark_clean(&bucket, &key, size).await;
                 }
+                Ok(false) => {}
                 Err(e) => {
                     tracing::error!(
                         bucket,
@@ -573,21 +1051,22 @@ impl CacheLayer {
         }
 
         let elapsed = start.elapsed();
+        self.writeback_halted.store(had_failure, Ordering::Relaxed);
+        if let Some(m) = &self.metrics {
+            m.record_cache_flush(
+                cache_name::OBJECT_DISK,
+                !had_failure,
+                flushed_bytes,
+                elapsed,
+            );
+        }
         if had_failure {
-            self.writeback_halted.store(true, Ordering::Relaxed);
-            if let Some(m) = &self.metrics {
-                m.record_cache_flush(cache_name::OBJECT_DISK, false, flushed_bytes, elapsed);
-            }
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "writeback flush failed",
             )));
         }
 
-        self.writeback_halted.store(false, Ordering::Relaxed);
-        if let Some(m) = &self.metrics {
-            m.record_cache_flush(cache_name::OBJECT_DISK, true, flushed_bytes, elapsed);
-        }
         tracing::info!(
             flushed_objects,
             flushed_bytes,
@@ -606,7 +1085,6 @@ impl CacheLayer {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            self.sync_gauges().await;
             loop {
                 ticker.tick().await;
                 self.sync_gauges().await;
@@ -663,43 +1141,73 @@ impl CacheLayer {
         self.state_handle.drain().await;
         let mut evicted = 0u64;
         let mut flushed = false;
+        // Set when a flush fails: clean entries are then evicted even though dirty bytes stay over
+        // the limit, since the flush that would free them is not going to succeed.
+        let mut flush_failed = false;
         while self.state.total_size() > self.max_size {
-            match self.evict_one_clean().await {
-                Ok(true) => {
-                    evicted += 1;
-                    if evicted.is_multiple_of(64) {
-                        tokio::task::yield_now().await;
-                    }
+            // Evicting every clean entry still leaves the dirty bytes over the limit, so skip
+            // eviction and flush them instead.
+            let can_reach_limit = self.state.dirty_bytes() <= self.max_size;
+            if (can_reach_limit || flush_failed) && self.evict_one_clean().await? {
+                evicted += 1;
+                if evicted.is_multiple_of(64) {
+                    tokio::task::yield_now().await;
                 }
-                Ok(false) => {
-                    if self.writeback && !flushed && self.state.dirty_count() > 0 {
-                        flushed = true;
-                        self.flush_dirty().await?;
-                        self.state_handle.drain().await;
-                        continue;
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
+                continue;
             }
+            if self.writeback && !flushed && self.state.dirty_count() > 0 {
+                flushed = true;
+                if let Err(error) = self.flush_dirty().await {
+                    tracing::warn!("cache: flush before eviction failed: {error}");
+                    flush_failed = true;
+                }
+                self.state_handle.drain().await;
+                continue;
+            }
+            break;
         }
         Ok(evicted)
     }
 
     async fn evict_one_clean(&self) -> Result<bool, StorageError> {
         self.state_handle.drain().await;
-        let Some((key, _size)) = self.state.pop_clean_lru() else {
-            return Ok(false);
+        Ok(self.remove_victim()?.is_some())
+    }
+
+    /// Pops the least recently used clean entry that no publish holds and removes its cache file.
+    /// The tracker lock covers the pin check and the removal, so a publish cannot pin the key
+    /// between them and have its new file deleted. Pinned entries are put back untouched.
+    /// Returns the removed path, or `None` when no victim exists.
+    fn remove_victim(&self) -> Result<Option<PathBuf>, StorageError> {
+        let tracker = self.write_tracker.lock().unwrap();
+        let mut held = Vec::new();
+        let check_suspects = self.unflushed_scan_pending();
+        let victim = loop {
+            match self.state.pop_clean_lru() {
+                Some((key, size)) if tracker.publishing.contains(&key) => held.push((key, size)),
+                // The copy may hold the only new bytes, so it goes back as dirty for a flush to copy.
+                Some((key, size)) if check_suspects && self.is_unverified_suspect(&key) => {
+                    self.state.mark_dirty_sync(&key.0, &key.1, size);
+                }
+                other => break other,
+            }
+        };
+        for (key, size) in held {
+            self.state.mark_clean_sync(&key.0, &key.1, size);
+        }
+        let Some((key, _size)) = victim else {
+            return Ok(None);
         };
         if let Some(m) = &self.metrics {
             m.record_cache_eviction(cache_name::OBJECT_DISK);
         }
         let path = self.object_path(&key.0, &key.1);
-        match fs::remove_file(&path).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(StorageError::Io(e)),
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StorageError::Io(e)),
         }
+        Ok(Some(path))
     }
 
     /// Periodically persists the LRU index so restarts re-discover fewer files.
@@ -756,7 +1264,57 @@ fn path_to_object_key(buckets_dir: &Path, path: &Path) -> Option<(String, String
     Some((bucket, key))
 }
 
-fn scan_buckets_sync(buckets_dir: &Path) -> io::Result<Vec<(String, String, u64)>> {
+/// A cache file found by the directory walk.
+struct ScannedFile {
+    bucket: String,
+    key: String,
+    size: u64,
+    ctime: SystemTime,
+}
+
+/// Sets a file's mtime. Copies take their source's mtime so `matches_data_file` can tell a copy
+/// from a later write.
+pub(super) fn stamp_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
+    std::fs::File::open(path)?.set_modified(modified)
+}
+
+/// Whether the data file at `data_path` exists and is a copy of the cache file.
+fn matches_data_file(cache_meta: &std::fs::Metadata, data_path: &Path) -> bool {
+    std::fs::metadata(data_path).is_ok_and(|data_meta| is_copy(cache_meta, &data_meta))
+}
+
+/// Whether the data file is a copy of the cache file: same length and same mtime. Filesystems
+/// with coarser timestamps may keep only part of the nanoseconds, so those are accepted too.
+pub(super) fn is_copy(cache_meta: &std::fs::Metadata, data_meta: &std::fs::Metadata) -> bool {
+    if data_meta.len() != cache_meta.len() || data_meta.mtime() != cache_meta.mtime() {
+        return false;
+    }
+    let cache_nanos = cache_meta.mtime_nsec();
+    [
+        cache_nanos,
+        cache_nanos / 100 * 100,
+        cache_nanos / 1_000 * 1_000,
+        0,
+    ]
+    .contains(&data_meta.mtime_nsec())
+}
+
+/// The inode change time. A process cannot set it, so it shows when a file last changed on disk.
+fn ctime_of(metadata: &std::fs::Metadata) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::new(metadata.ctime() as u64, metadata.ctime_nsec() as u32)
+}
+
+/// Maps NotFound to `None`: the entry was deleted while the walk ran, so it is not indexed.
+/// Other errors still fail the walk.
+fn ignore_deleted<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn scan_buckets_sync(buckets_dir: &Path) -> io::Result<Vec<ScannedFile>> {
     let bucket_dirs: Vec<PathBuf> = match std::fs::read_dir(buckets_dir) {
         Ok(read_dir) => read_dir
             .filter_map(|entry| entry.ok())
@@ -767,10 +1325,6 @@ fn scan_buckets_sync(buckets_dir: &Path) -> io::Result<Vec<(String, String, u64)
         Err(e) => return Err(e),
     };
 
-    if bucket_dirs.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for bucket_dir in bucket_dirs {
@@ -778,32 +1332,35 @@ fn scan_buckets_sync(buckets_dir: &Path) -> io::Result<Vec<(String, String, u64)
             let buckets_dir = buckets_dir.to_path_buf();
             scope.spawn(move || {
                 let mut found = Vec::new();
-                if walk_bucket_dir(&buckets_dir, &bucket_dir, &mut found).is_ok() {
-                    let _ = tx.send(found);
-                }
+                let walked = walk_bucket_dir(&buckets_dir, &bucket_dir, &mut found).map(|()| found);
+                let _ = tx.send(walked);
             });
         }
         drop(tx);
     });
 
+    // One failed walk fails the scan: its files are unknown, so they must not be dropped.
     let mut found = Vec::new();
-    for chunk in rx {
-        found.extend(chunk);
+    for walked in rx {
+        found.extend(walked?);
     }
     Ok(found)
 }
 
-fn walk_bucket_dir(
-    buckets_dir: &Path,
-    dir: &Path,
-    found: &mut Vec<(String, String, u64)>,
-) -> io::Result<()> {
+fn walk_bucket_dir(buckets_dir: &Path, dir: &Path, found: &mut Vec<ScannedFile>) -> io::Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+        let Some(entries) = ignore_deleted(std::fs::read_dir(&dir))? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = ignore_deleted(entry)? else {
+                continue;
+            };
             let path = entry.path();
-            let meta = entry.metadata()?;
+            let Some(meta) = ignore_deleted(entry.metadata())? else {
+                continue;
+            };
             if meta.is_dir() {
                 if path
                     .file_name()
@@ -818,7 +1375,12 @@ fn walk_bucket_dir(
                 continue;
             }
             if let Some((bucket, key)) = path_to_object_key(buckets_dir, &path) {
-                found.push((bucket, key, meta.len()));
+                found.push(ScannedFile {
+                    bucket,
+                    key,
+                    size: meta.len(),
+                    ctime: ctime_of(&meta),
+                });
             }
         }
     }
@@ -829,6 +1391,9 @@ pub fn encode_index(
     entries: &[(String, String, u64)],
     dirty: &HashSet<ObjectKey>,
 ) -> io::Result<Vec<u8>> {
+    // Sorted so equal contents always encode to identical bytes.
+    let mut sorted_dirty: Vec<&ObjectKey> = dirty.iter().collect();
+    sorted_dirty.sort_unstable();
     let mut buf = Vec::with_capacity(entries.len() * 48 + dirty.len() * 32 + 32);
     buf.extend_from_slice(INDEX_MAGIC);
     buf.push(INDEX_VERSION);
@@ -839,7 +1404,7 @@ pub fn encode_index(
         buf.extend_from_slice(&size.to_le_bytes());
     }
     buf.extend_from_slice(&(dirty.len() as u64).to_le_bytes());
-    for (bucket, key) in dirty {
+    for (bucket, key) in sorted_dirty {
         write_string(&mut buf, bucket.as_bytes(), u16::MAX as usize)?;
         write_string(&mut buf, key.as_bytes(), u32::MAX as usize)?;
     }
@@ -940,12 +1505,6 @@ fn read_string(data: &[u8], offset: &mut usize, max_len: usize) -> io::Result<St
         let bytes = read_bytes(data, offset, 4)?;
         u32::from_le_bytes(bytes.try_into().unwrap()) as usize
     };
-    if len > max_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cache index string length out of range",
-        ));
-    }
     let value = read_bytes(data, offset, len)?;
     String::from_utf8(value.to_vec()).map_err(|_| {
         io::Error::new(
@@ -953,4 +1512,153 @@ fn read_string(data: &[u8], offset: &mut usize, max_len: usize) -> io::Result<St
             "cache index string is not valid UTF-8",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a write-through layer under `root`. Fills only need the read path, so writeback stays off.
+    async fn test_layer(root: &Path) -> Arc<CacheLayer> {
+        let layer = CacheLayer::new(
+            root.join("cache").to_str().unwrap(),
+            root.join("data"),
+            1 << 20,
+            false,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        Arc::new(layer)
+    }
+
+    /// Writes `contents` to `path`, creating its parent directories first.
+    async fn write_file(path: &Path, contents: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        fs::write(path, contents).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pin_and_unpin_before_install_leaves_no_cache_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let fill_id = layer.start_fill("bucket", "key").unwrap();
+        let temp_path = layer.buckets_dir().join("bucket/.uploads/staged");
+        write_file(&temp_path, b"old bytes").await;
+
+        drop(layer.pin_publishing("bucket", "key"));
+        let cache_path = layer.object_path("bucket", "key");
+        let installed = layer
+            .install_fill("bucket", "key", fill_id, &temp_path, &cache_path)
+            .unwrap();
+
+        assert!(!installed);
+        assert!(!cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn fill_cannot_start_while_key_is_pinned() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let pin = layer.pin_publishing("bucket", "key");
+
+        assert!(layer.start_fill("bucket", "key").is_none());
+        drop(pin);
+    }
+
+    #[tokio::test]
+    async fn cancelled_fill_does_not_remove_newer_fill_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let cancelled_id = layer.start_fill("bucket", "key").unwrap();
+        drop(layer.pin_publishing("bucket", "key"));
+        let newer_id = layer.start_fill("bucket", "key").unwrap();
+
+        layer.finish_fill("bucket", "key", cancelled_id);
+
+        assert!(layer.start_fill("bucket", "key").is_none());
+        layer.finish_fill("bucket", "key", newer_id);
+    }
+
+    #[tokio::test]
+    async fn fill_records_length_of_copied_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let data_path = root.path().join("data/bucket/key");
+        write_file(&data_path, &[7u8; 4096]).await;
+        let fill_id = layer.start_fill("bucket", "key").unwrap();
+
+        layer
+            .fill_from_data("bucket", "key", fill_id, &data_path)
+            .await
+            .unwrap();
+        layer.state_handle.drain().await;
+
+        assert_eq!(layer.state.total_size(), 4096);
+        assert_eq!(
+            fs::metadata(layer.object_path("bucket", "key"))
+                .await
+                .unwrap()
+                .len(),
+            4096
+        );
+    }
+
+    #[tokio::test]
+    async fn unchanged_index_save_keeps_file_and_advances_mtime() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.record_hit_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        let first = std::fs::metadata(&path).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        layer.save_index().await.unwrap();
+        let second = std::fs::metadata(&path).unwrap();
+
+        assert_eq!(first.ino(), second.ino());
+        assert!(second.modified().unwrap() > first.modified().unwrap());
+    }
+
+    #[tokio::test]
+    async fn changed_index_save_rewrites_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.mark_dirty_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        let mut inode = std::fs::metadata(&path).unwrap().ino();
+
+        layer.state.mark_dirty_sync("bucket-a", "k", 20);
+        layer.save_index().await.unwrap();
+        let size_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, size_inode, "size change must rewrite");
+        inode = size_inode;
+
+        layer.state.mark_clean_sync("bucket-a", "k", 20);
+        layer.save_index().await.unwrap();
+        let dirty_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, dirty_inode, "dirty flag change must rewrite");
+        inode = dirty_inode;
+
+        layer.state.record_hit_sync("bucket-a", "other", 5);
+        layer.save_index().await.unwrap();
+        let entry_inode = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(inode, entry_inode, "new entry must rewrite");
+    }
+
+    #[tokio::test]
+    async fn deleted_index_file_is_recreated_on_save() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer.state.record_hit_sync("bucket-a", "k", 10);
+        layer.save_index().await.unwrap();
+        let path = layer.index_path();
+        std::fs::remove_file(&path).unwrap();
+
+        layer.save_index().await.unwrap();
+
+        assert!(path.exists());
+    }
 }

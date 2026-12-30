@@ -7,10 +7,6 @@ use lru::LruCache;
 
 use crate::metrics::MetricsRegistry;
 
-fn capacity(max_entries: usize) -> NonZeroUsize {
-    NonZeroUsize::new(max_entries.max(1)).expect("non-zero capacity")
-}
-
 /// Bounded LRU cache with optional hit/miss/eviction metrics.
 pub struct MetricsLruCache<K, V> {
     inner: RwLock<LruCache<K, V>>,
@@ -28,7 +24,9 @@ where
         max_entries: usize,
     ) -> Self {
         Self {
-            inner: RwLock::new(LruCache::new(capacity(max_entries))),
+            inner: RwLock::new(LruCache::new(
+                NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN),
+            )),
             metrics,
             name,
         }
@@ -83,7 +81,7 @@ where
                 self.record_hit();
                 return Some(value);
             }
-            self.discard(key);
+            self.remove(key);
         }
         None
     }
@@ -114,8 +112,8 @@ where
         }
     }
 
-    /// Removes an entry (invalidation; does not count as an LRU eviction).
-    pub fn remove<Q>(&self, key: &Q) -> bool
+    /// Removes an entry without counting it as an LRU eviction (invalidation or e.g. TTL expiry).
+    pub fn remove<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -123,25 +121,8 @@ where
         if let Ok(mut map) = self.inner.write() {
             if map.pop(key).is_some() {
                 self.sync_entries(map.len());
-                return true;
             }
         }
-        false
-    }
-
-    /// Drops an entry without recording an eviction (e.g. TTL expiry).
-    pub fn discard<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if let Ok(mut map) = self.inner.write() {
-            if map.pop(key).is_some() {
-                self.sync_entries(map.len());
-                return true;
-            }
-        }
-        false
     }
 
     pub fn remove_where<F>(&self, mut pred: F) -> u64

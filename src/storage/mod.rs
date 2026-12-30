@@ -3,6 +3,7 @@ pub mod cache;
 pub mod checksum;
 pub mod compression;
 pub mod compression_job;
+mod copy;
 pub mod disk_cache_state;
 pub mod hashing;
 pub mod lifecycle;
@@ -11,6 +12,7 @@ pub mod object_storage;
 pub mod orphans;
 pub mod pg_metadata;
 pub mod traits;
+mod upload_locks;
 
 pub use checksum::ChecksumAlgorithm;
 pub use lifecycle::{LifecycleAction, LifecycleRule};
@@ -36,6 +38,7 @@ pub fn validate_bucket_name(name: &str) -> Result<(), StorageError> {
     }
 }
 
+#[derive(Clone)]
 pub struct PutResult {
     pub size: u64,
     pub etag: String,
@@ -57,19 +60,12 @@ pub struct BatchDeleteObject {
     pub version_id: Option<String>,
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorsRule {
     pub allowed_origins: Vec<String>,
     pub allowed_methods: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_headers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expose_headers: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_age_seconds: Option<u32>,
 }
 
@@ -80,41 +76,16 @@ pub enum VersioningState {
     Suspended,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct BucketMeta {
     pub name: String,
     pub created_at: String,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub versioning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cors_rules: Option<Vec<CorsRule>>,
-    #[serde(default = "default_owner_id", skip_serializing_if = "is_root_owner")]
     pub owner_id: String,
-    #[serde(
-        default = "default_owner_display_name",
-        skip_serializing_if = "is_root_owner_display"
-    )]
     pub owner_display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<crate::iam::Acl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
-}
-
-fn default_owner_id() -> String {
-    crate::iam::ROOT_CANONICAL_ID.to_string()
-}
-
-fn default_owner_display_name() -> String {
-    crate::iam::ROOT_DISPLAY_NAME.to_string()
-}
-
-fn is_root_owner(id: &str) -> bool {
-    id == crate::iam::ROOT_CANONICAL_ID
-}
-
-fn is_root_owner_display(name: &str) -> bool {
-    name == crate::iam::ROOT_DISPLAY_NAME
 }
 
 impl BucketMeta {
@@ -134,40 +105,60 @@ impl BucketMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Tags and ACL a PUT stores with the object. They are written in the same transaction as the
+/// object row, so a concurrent writer of the key never sees the object without its own tags.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ObjectSideRows {
+    pub tags: Option<HashMap<String, String>>,
+    pub acl: Option<crate::iam::Acl>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ObjectMeta {
     pub key: String,
     pub size: u64,
     pub etag: String,
     pub content_type: String,
     pub last_modified: String,
-    #[serde(default = "default_owner_id", skip_serializing_if = "is_root_owner")]
     pub owner_id: String,
-    #[serde(
-        default = "default_owner_display_name",
-        skip_serializing_if = "is_root_owner_display"
-    )]
     pub owner_display_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl: Option<crate::iam::Acl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub is_delete_marker: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_sizes: Option<Vec<u64>>,
     /// Size of the stored file when the payload is LZ4-compressed; `None` when stored raw.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compressed_size: Option<u64>,
 }
 
+/// Names a version's payload file under `.versions/<name>/`. A null version has no id of its own,
+/// so it is named by `last_modified`, which keeps each null's file distinct from the shared
+/// `null.data` that would otherwise be overwritten. Callers pass the stored string, so every
+/// caller derives the same name from the same row.
+pub fn version_payload_name(version_id: Option<&str>, last_modified: &str) -> String {
+    match version_id {
+        Some(version_id) if version_id != "null" => version_id.to_string(),
+        _ => {
+            // Stored timestamps are always RFC 3339 (see `now_ts`), so a parse failure means
+            // a corrupt row; panicking beats naming two nulls the same.
+            let micros = chrono::DateTime::parse_from_rfc3339(last_modified)
+                .expect("object last_modified is RFC 3339")
+                .timestamp_micros();
+            format!("null-{micros}")
+        }
+    }
+}
+
 impl ObjectMeta {
+    /// Names this version's payload file under `.versions/<name>/`. A null version has no id of
+    /// its own, so it is named by `last_modified`, which keeps each null's file distinct from
+    /// the shared `null.data` that would otherwise be overwritten.
+    pub fn version_file_id(&self) -> String {
+        version_payload_name(self.version_id.as_deref(), &self.last_modified)
+    }
+
     /// Whether a payload file of `len` bytes belongs to this object.
     ///
     /// `compressed_size` is recorded before the file is swapped, so until the swap lands
@@ -183,27 +174,26 @@ impl ObjectMeta {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MultipartUploadMeta {
     pub upload_id: String,
     pub bucket: String,
     pub key: String,
     pub content_type: String,
     pub initiated: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    /// Tags and ACL the create request asked for; applied to the object when the upload completes.
+    pub side_rows: ObjectSideRows,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PartMeta {
     pub part_number: u32,
     pub etag: String,
     /// Plaintext byte length of the part (what the client uploaded).
     pub size: u64,
     pub last_modified: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_value: Option<String>,
 }
 
@@ -266,9 +256,6 @@ pub async fn batch_delete_keys(
     chunk_size: usize,
 ) -> Result<BatchDeleteOutcome, StorageError> {
     let mut outcome = BatchDeleteOutcome::default();
-    if keys.is_empty() {
-        return Ok(outcome);
-    }
     for chunk in keys.chunks(chunk_size.max(1)) {
         let batch: Vec<BatchDeleteObject> = chunk
             .iter()
@@ -313,9 +300,6 @@ pub async fn list_objects_all(
 /// Create each bucket in `default_buckets` (comma-separated) if it does not
 /// already exist. Invalid S3 names are logged and skipped; errors are non-fatal.
 pub async fn provision_default_buckets(storage: &dyn Storage, default_buckets: &str) {
-    if default_buckets.is_empty() {
-        return;
-    }
     for bucket_name in default_buckets.split(',') {
         let bucket_name = bucket_name.trim();
         if bucket_name.is_empty() {
@@ -327,8 +311,8 @@ pub async fn provision_default_buckets(storage: &dyn Storage, default_buckets: &
         }
         let meta = BucketMeta::new_for_owner(
             bucket_name.to_string(),
-            default_owner_id(),
-            default_owner_display_name(),
+            crate::iam::ROOT_CANONICAL_ID.to_string(),
+            crate::iam::ROOT_DISPLAY_NAME.to_string(),
         );
         match storage.create_bucket(&meta).await {
             Ok(true) => tracing::info!("Created default bucket: {}", bucket_name),
@@ -356,4 +340,6 @@ pub enum StorageError {
     VersionNotFound(String),
     #[error("Checksum mismatch: {0}")]
     ChecksumMismatch(String),
+    #[error("Content-MD5 mismatch: {0}")]
+    DigestMismatch(String),
 }

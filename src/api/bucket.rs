@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::api::authz::{check_bucket_access, get_principal};
@@ -17,7 +17,10 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::lifecycle::{lifecycle_rules_from_xml, lifecycle_rules_to_xml};
 use crate::storage::{BucketMeta, CorsRule, StorageError, is_valid_bucket_name};
-use crate::xml::{response::to_xml, types::*};
+use crate::xml::{
+    response::{to_xml, xml_response},
+    types::*,
+};
 
 pub async fn list_buckets(
     State(state): State<AppState>,
@@ -49,21 +52,10 @@ pub async fn list_buckets(
             .map_err(S3Error::internal)?
     };
 
-    let owner_id = if principal.is_anonymous {
-        crate::iam::ROOT_CANONICAL_ID.to_string()
-    } else {
-        principal.canonical_id.clone()
-    };
-    let owner_name = if principal.is_anonymous {
-        crate::iam::ROOT_DISPLAY_NAME.to_string()
-    } else {
-        principal.display_name.clone()
-    };
-
     let result = ListAllMyBucketsResult {
         owner: Owner {
-            id: owner_id,
-            display_name: owner_name,
+            id: principal.canonical_id.clone(),
+            display_name: principal.display_name.clone(),
         },
         buckets: Buckets {
             bucket: buckets
@@ -78,11 +70,7 @@ pub async fn list_buckets(
 
     let xml = to_xml(&result).map_err(|e| S3Error::internal(e))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub async fn create_bucket(
@@ -90,7 +78,9 @@ pub async fn create_bucket(
     Path(bucket): Path<String>,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    validate_bucket_name(&bucket)?;
+    if !is_valid_bucket_name(&bucket) {
+        return Err(S3Error::invalid_bucket_name(&bucket));
+    }
     crate::iam::authz::authorize(
         &state,
         &principal,
@@ -131,17 +121,9 @@ pub async fn head_bucket(
     Extension(principal): Extension<Principal>,
 ) -> Result<Response<Body>, S3Error> {
     check_bucket_access(&state, &principal, &bucket, "s3:ListBucket").await?;
-    match state.storage.head_bucket(&bucket).await {
-        Ok(true) => {}
-        Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),
-        Err(StorageError::InvalidKey(_)) => return Err(S3Error::no_such_bucket(&bucket)),
-        Err(e) => return Err(S3Error::internal(e)),
-    }
+    require_bucket(&state, &bucket).await?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub async fn delete_bucket(
@@ -161,10 +143,7 @@ pub async fn delete_bucket(
     }
     check_bucket_access(&state, &principal, &bucket, "s3:DeleteBucket").await?;
     match state.storage.delete_bucket(&bucket).await {
-        Ok(true) => Ok(Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(Body::empty())
-            .unwrap()),
+        Ok(true) => Ok(StatusCode::NO_CONTENT.into_response()),
         Ok(false) => Err(S3Error::no_such_bucket(&bucket)),
         Err(StorageError::BucketNotEmpty) => Err(S3Error::bucket_not_empty(&bucket)),
         Err(e) => Err(S3Error::internal(e)),
@@ -184,8 +163,7 @@ pub async fn handle_bucket_put(
         return put_bucket_policy(state, bucket, body, principal).await;
     }
     if params.contains_key("acl") {
-        return super::acl::handle_bucket_put_acl(state, bucket, params, headers, body, principal)
-            .await;
+        return super::acl::handle_bucket_put_acl(state, bucket, headers, body, principal).await;
     }
     if params.contains_key("versioning") {
         return put_bucket_versioning(State(state), Path(bucket), body, principal).await;
@@ -199,16 +177,14 @@ pub async fn handle_bucket_put(
     let bucket_name = bucket.clone();
     let state_for_acl = state.clone();
     let resp = create_bucket(State(state), Path(bucket), principal.clone()).await?;
-    if resp.status().is_success() {
-        let _ = super::acl::apply_create_bucket_acl(
-            &state_for_acl,
-            &bucket_name,
-            &headers,
-            &principal.canonical_id,
-            &principal.display_name,
-        )
-        .await;
-    }
+    let _ = super::acl::apply_create_bucket_acl(
+        &state_for_acl,
+        &bucket_name,
+        &headers,
+        &principal.canonical_id,
+        &principal.display_name,
+    )
+    .await;
     Ok(resp)
 }
 
@@ -238,15 +214,9 @@ async fn put_bucket_versioning(
         .storage
         .set_versioning_state(&bucket, versioning_state)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            e => S3Error::internal(e),
-        })?;
+        .map_err(bucket_error(&bucket))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub async fn get_bucket_versioning(
@@ -258,10 +228,7 @@ pub async fn get_bucket_versioning(
         .storage
         .get_versioning_state(&bucket)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            e => S3Error::internal(e),
-        })?;
+        .map_err(bucket_error(&bucket))?;
 
     let result = VersioningConfiguration {
         status: match status {
@@ -272,11 +239,7 @@ pub async fn get_bucket_versioning(
     };
 
     let xml = to_xml(&result).map_err(|e| S3Error::internal(e))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 async fn put_bucket_cors(
@@ -334,10 +297,7 @@ async fn put_bucket_cors(
         .await
         .map_err(|e| S3Error::internal(e))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub async fn get_bucket_cors(state: AppState, bucket: String) -> Result<Response<Body>, S3Error> {
@@ -345,10 +305,7 @@ pub async fn get_bucket_cors(state: AppState, bucket: String) -> Result<Response
         .storage
         .get_bucket_cors(&bucket)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            e => S3Error::internal(e),
-        })?;
+        .map_err(bucket_error(&bucket))?;
 
     if rules.is_empty() {
         return Err(S3Error::no_such_cors_configuration());
@@ -368,11 +325,7 @@ pub async fn get_bucket_cors(state: AppState, bucket: String) -> Result<Response
     };
 
     let xml = to_xml(&config).map_err(|e| S3Error::internal(e))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 async fn delete_bucket_cors(
@@ -388,10 +341,7 @@ async fn delete_bucket_cors(
         .await
         .map_err(|e| S3Error::internal(e))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn put_bucket_lifecycle(
@@ -401,11 +351,7 @@ async fn put_bucket_lifecycle(
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
     check_bucket_access(&state, &principal, &bucket, "s3:PutLifecycleConfiguration").await?;
-    match state.storage.head_bucket(&bucket).await {
-        Ok(true) => {}
-        Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),
-        Err(e) => return Err(S3Error::internal(e)),
-    }
+    super::multipart::ensure_bucket_exists(&state, &bucket).await?;
 
     let body_bytes = axum::body::to_bytes(body, 256 * 1024)
         .await
@@ -423,10 +369,7 @@ async fn put_bucket_lifecycle(
         .await
         .map_err(|e| S3Error::internal(e))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub async fn get_bucket_lifecycle(
@@ -437,10 +380,7 @@ pub async fn get_bucket_lifecycle(
         .storage
         .get_bucket_lifecycle(&bucket)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
-            e => S3Error::internal(e),
-        })?;
+        .map_err(bucket_error(&bucket))?;
 
     if rules.is_empty() {
         return Err(S3Error::no_such_lifecycle_configuration());
@@ -448,11 +388,7 @@ pub async fn get_bucket_lifecycle(
 
     let config = lifecycle_rules_to_xml(&rules);
     let xml = to_xml(&config).map_err(|e| S3Error::internal(e))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 async fn delete_bucket_lifecycle(
@@ -461,11 +397,7 @@ async fn delete_bucket_lifecycle(
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
     check_bucket_access(&state, &principal, &bucket, "s3:PutLifecycleConfiguration").await?;
-    match state.storage.head_bucket(&bucket).await {
-        Ok(true) => {}
-        Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),
-        Err(e) => return Err(S3Error::internal(e)),
-    }
+    super::multipart::ensure_bucket_exists(&state, &bucket).await?;
 
     state
         .storage
@@ -473,17 +405,24 @@ async fn delete_bucket_lifecycle(
         .await
         .map_err(|e| S3Error::internal(e))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-fn validate_bucket_name(name: &str) -> Result<(), S3Error> {
-    if is_valid_bucket_name(name) {
-        Ok(())
-    } else {
-        Err(S3Error::invalid_bucket_name(name))
+/// Maps a storage failure for an existing-bucket operation: a missing bucket becomes NoSuchBucket.
+pub(super) fn bucket_error(bucket: &str) -> impl FnOnce(StorageError) -> S3Error {
+    move |error| match error {
+        StorageError::NotFound(_) => S3Error::no_such_bucket(bucket),
+        error => S3Error::internal(error),
+    }
+}
+
+/// Fails with NoSuchBucket when the bucket is missing or its name is malformed (InvalidKey).
+pub(super) async fn require_bucket(state: &AppState, bucket: &str) -> Result<(), S3Error> {
+    match state.storage.head_bucket(bucket).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(S3Error::no_such_bucket(bucket)),
+        Err(StorageError::InvalidKey(_)) => Err(S3Error::no_such_bucket(bucket)),
+        Err(error) => Err(S3Error::internal(error)),
     }
 }
 
@@ -499,10 +438,7 @@ async fn put_bucket_policy(
         .map_err(S3Error::internal)?;
     let policy_str = String::from_utf8_lossy(&body_bytes).trim().to_string();
     apply_bucket_policy(&state, &bucket, &policy_str).await?;
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Validate and store a bucket policy document (shared by S3 and console handlers).
@@ -511,12 +447,7 @@ pub async fn apply_bucket_policy(
     bucket: &str,
     policy_str: &str,
 ) -> Result<(), S3Error> {
-    match state.storage.head_bucket(bucket).await {
-        Ok(true) => {}
-        Ok(false) => return Err(S3Error::no_such_bucket(bucket)),
-        Err(StorageError::InvalidKey(_)) => return Err(S3Error::no_such_bucket(bucket)),
-        Err(e) => return Err(S3Error::internal(e)),
-    }
+    require_bucket(state, bucket).await?;
     validate_bucket_policy_for_put(policy_str, bucket)
         .map_err(|e| S3Error::malformed_policy(&e))?;
     state
@@ -565,10 +496,7 @@ async fn delete_bucket_policy(
         .delete_bucket_policy(&bucket)
         .await
         .map_err(S3Error::internal)?;
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn get_bucket_policy_status(
@@ -586,9 +514,5 @@ pub async fn get_bucket_policy_status(
         policy_has_public_read(policy.as_deref()) || policy_has_public_list(policy.as_deref());
     let status = crate::xml::types::PolicyStatus { is_public };
     let xml = crate::xml::response::to_xml(&status).map_err(S3Error::internal)?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }

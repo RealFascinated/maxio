@@ -1,7 +1,6 @@
-use std::sync::Arc;
-
 use crate::common::*;
 use maxio::server;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 #[tokio::test]
@@ -29,7 +28,7 @@ async fn test_default_buckets_created_on_boot() {
 async fn test_default_buckets_skip_existing() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
     // First provision: creates the bucket
@@ -39,7 +38,6 @@ async fn test_default_buckets_skip_existing() {
 
     let config = test_config(data_dir.clone(), database_url, "");
     let state = test_app_state(storage, Arc::new(config)).await;
-    let _postgres = postgres;
     let app = server::build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

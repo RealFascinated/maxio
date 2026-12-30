@@ -22,8 +22,7 @@ pub fn rule_prefix(rule: &LifecycleRule) -> &str {
 }
 
 pub fn rule_matches_prefix(rule: &LifecycleRule, key: &str) -> bool {
-    let prefix = rule_prefix(rule);
-    prefix.is_empty() || key.starts_with(prefix)
+    key.starts_with(rule_prefix(rule))
 }
 
 pub fn action_cutoff(action: &LifecycleAction, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -34,7 +33,10 @@ pub fn action_cutoff(action: &LifecycleAction, now: DateTime<Utc>) -> Option<Dat
     if days == 0 {
         return None;
     }
-    Some(now - Duration::days(days as i64))
+    // A cutoff outside chrono's range or before the epoch matches no stored object, and one
+    // outside Postgres' timestamp range would fail the probe query for every bucket.
+    let cutoff = now.checked_sub_signed(Duration::try_days(days as i64)?)?;
+    (cutoff >= DateTime::UNIX_EPOCH).then_some(cutoff)
 }
 
 pub fn lifecycle_rules_from_xml(
@@ -164,6 +166,6 @@ mod tests {
     fn action_cutoff_subtracts_days() {
         let now = Utc::now();
         let cutoff = action_cutoff(&LifecycleAction::ExpireObjects { days: 30 }, now).unwrap();
-        assert!(cutoff < now);
+        assert_eq!(cutoff, now - Duration::days(30));
     }
 }

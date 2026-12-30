@@ -12,12 +12,14 @@ categories = ["web-programming::http-server", "filesystem"]
 [dependencies]
 # HTTP server
 axum = "0.8"
+socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 http = "1"
 bytes = "1"
+tower-http = { version = "0.7", features = ["compression-gzip", "compression-br"] }
 
 # XML
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -37,11 +39,11 @@ clap = { version = "4", features = ["derive", "env"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 aws-lc-rs = "1"
-aws-lc-sys = "0.47"
+aws-lc-sys = "0.48"
 percent-encoding = "2"
 thiserror = "2"
 anyhow = "1"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 futures = "0.3"
 serde_urlencoded = "0.7"
 base64 = "0.23"
@@ -58,20 +60,24 @@ prometheus = { version = "0.14", features = ["process"] }
 diesel = { version = "2.4", features = ["postgres", "chrono", "uuid", "serde_json"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool", "async-connection-wrapper", "tokio"] }
 diesel_migrations = "2.4"
+# Already in the lock as diesel-async's transitive deps; named here for connection options and the pool runtime.
+tokio-postgres = "0.7.19"
+deadpool = { version = "0.13.1", features = ["rt_tokio_1"] }
 async-trait = "0.1"
 lru = "0.19"
 crc-fast = "1.10.0"
-lz4_flex = "0.14.2"
+lz4_flex = "1.0.1"
 
 [target.'cfg(unix)'.dependencies]
 # Raises RLIMIT_NOFILE at startup (src/fd_limit.rs)
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "gzip", "brotli"] }
 tempfile = "3"
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["postgres"] }
+testcontainers = { version = "0.29", features = ["watchdog"] }
+libc = "0.2"
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
 
 [profile.dev]
 debug = "line-tables-only"
