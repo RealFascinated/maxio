@@ -13,7 +13,7 @@ use crate::api::{acl, multipart};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::{ObjectMeta, StorageError};
+use crate::storage::{ByteStream, ObjectMeta};
 
 use super::conditions::{
     ConditionalResult, check_conditions, not_modified_response, parse_range, to_http_date,
@@ -54,6 +54,51 @@ fn object_headers(meta: &ObjectMeta) -> axum::http::response::Builder {
     add_checksum_header_from_meta(builder, meta)
 }
 
+/// Fetches metadata for the requested version, or the current object when no `versionId` is given.
+pub(super) async fn head_requested_object(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> Result<ObjectMeta, S3Error> {
+    match version_id {
+        Some(version_id) => state
+            .storage
+            .head_object_version(bucket, key, version_id)
+            .await
+            .map_err(|error| object_error(error, key, Some(version_id))),
+        None => state
+            .storage
+            .head_object(bucket, key)
+            .await
+            .map_err(|error| object_error(error, key, None)),
+    }
+}
+
+/// Opens `length` bytes at `offset` of the requested version, or of the current object when no `versionId` is given.
+pub(super) async fn open_requested_range(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    meta: &ObjectMeta,
+    offset: u64,
+    length: u64,
+) -> Result<ByteStream, S3Error> {
+    match version_id {
+        Some(version_id) => state
+            .storage
+            .open_version_range(bucket, key, version_id, meta, offset, length)
+            .await
+            .map_err(|error| object_error(error, key, Some(version_id))),
+        None => state
+            .storage
+            .open_range(bucket, key, meta, offset, length)
+            .await
+            .map_err(|error| object_error(error, key, None)),
+    }
+}
+
 pub async fn get_object(
     State(state): State<AppState>,
     Path((bucket, key)): Path<(String, String)>,
@@ -80,29 +125,21 @@ pub async fn get_object(
 
     check_object_access(&state, &principal, &bucket, &key, "s3:GetObject").await?;
 
+    let version_id = params.get("versionId").map(String::as_str);
+
     if let Some(part_num_str) = params.get("partNumber") {
         let part_num: u32 = part_num_str
             .parse()
             .map_err(|_| S3Error::invalid_argument("invalid partNumber"))?;
-        let meta = state
-            .storage
-            .head_object(&bucket, &key)
-            .await
-            .map_err(|error| object_error(error, &key, None))?;
+        let meta = head_requested_object(&state, &bucket, &key, version_id).await?;
         let (offset, length, total_parts) = part_range(&meta, part_num)?;
 
-        let reader = state
-            .storage
-            .open_range(&bucket, &key, &meta, offset, length)
-            .await
-            .map_err(|e| match e {
-                StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                _ => S3Error::internal(e),
-            })?;
+        let reader =
+            open_requested_range(&state, &bucket, &key, version_id, &meta, offset, length).await?;
 
         let stream = ReaderStream::with_capacity(reader, 256 * 1024);
         let body = Body::from_stream(stream);
-        return Ok(Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header("Content-Type", &meta.content_type)
             .header("Content-Length", length.to_string())
@@ -112,19 +149,17 @@ pub async fn get_object(
             )
             .header("ETag", &meta.etag)
             .header("Last-Modified", to_http_date(&meta.last_modified))
-            .header("x-amz-mp-parts-count", total_parts.to_string())
-            .body(body)
-            .unwrap());
+            .header("x-amz-mp-parts-count", total_parts.to_string());
+        if let Some(vid) = &meta.version_id {
+            builder = builder.header("x-amz-version-id", vid.as_str());
+        }
+        return Ok(builder.body(body).unwrap());
     }
 
     let range_header = headers.get("range").and_then(|v| v.to_str().ok());
 
     if let Some(range_str) = range_header {
-        let meta = state
-            .storage
-            .head_object(&bucket, &key)
-            .await
-            .map_err(|error| object_error(error, &key, None))?;
+        let meta = head_requested_object(&state, &bucket, &key, version_id).await?;
 
         // Evaluate conditional headers before streaming any bytes
         if let Some(result) = check_conditions(&headers, &meta) {
@@ -137,19 +172,14 @@ pub async fn get_object(
         match parse_range(range_str, meta.size) {
             Ok(Some((start, end))) => {
                 let length = end - start + 1;
-                let reader = state
-                    .storage
-                    .open_range(&bucket, &key, &meta, start, length)
-                    .await
-                    .map_err(|e| match e {
-                        StorageError::NotFound(_) => S3Error::no_such_key(&key),
-                        _ => S3Error::internal(e),
-                    })?;
+                let reader =
+                    open_requested_range(&state, &bucket, &key, version_id, &meta, start, length)
+                        .await?;
 
                 let stream = ReaderStream::with_capacity(reader, 256 * 1024);
                 let body = Body::from_stream(stream);
 
-                return Ok(Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header("Content-Type", &meta.content_type)
                     .header("Content-Length", length.to_string())
@@ -159,9 +189,11 @@ pub async fn get_object(
                     )
                     .header("Accept-Ranges", "bytes")
                     .header("ETag", &meta.etag)
-                    .header("Last-Modified", to_http_date(&meta.last_modified))
-                    .body(body)
-                    .unwrap());
+                    .header("Last-Modified", to_http_date(&meta.last_modified));
+                if let Some(vid) = &meta.version_id {
+                    builder = builder.header("x-amz-version-id", vid.as_str());
+                }
+                return Ok(builder.body(body).unwrap());
             }
             Ok(None) => {
                 // Unparseable or multi-range — fall through to full 200

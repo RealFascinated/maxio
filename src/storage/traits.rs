@@ -231,6 +231,17 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<(ByteStream, ObjectMeta), StorageError>;
+    /// Byte-range counterpart of [`Storage::get_object_version`], using pre-fetched `ObjectMeta`
+    /// as [`Storage::open_range`] does for the current object.
+    async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError>;
     async fn head_object_version(
         &self,
         bucket: &str,
