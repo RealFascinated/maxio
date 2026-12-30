@@ -129,6 +129,7 @@ async fn dropped_part_reupload_keeps_previous_part() {
             1,
             Box::pin(io::Cursor::new(original.clone())),
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -140,6 +141,7 @@ async fn dropped_part_reupload_keeps_previous_part() {
             1,
             dropped_body(vec![0x42; 16 * 1024]),
             None,
+            Default::default(),
         )
         .await;
 
@@ -164,6 +166,7 @@ async fn checksum_mismatch_reupload_keeps_previous_part() {
             1,
             Box::pin(io::Cursor::new(original.clone())),
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -175,6 +178,7 @@ async fn checksum_mismatch_reupload_keeps_previous_part() {
             1,
             Box::pin(io::Cursor::new(vec![0x44; 64 * 1024])),
             Some((ChecksumAlgorithm::CRC32, Some("AAAAAA==".to_string()))),
+            Default::default(),
         )
         .await;
 
@@ -196,7 +200,14 @@ async fn overlapping_uploads_of_one_part_leave_file_and_row_agreeing() {
     let fast_payload = vec![0x52; 512 * 1024];
     let (mut slow_writer, slow_reader) = tokio::io::duplex(512 * 1024);
 
-    let slow_upload = storage.upload_part(BUCKET, &upload_id, 1, Box::pin(slow_reader), None);
+    let slow_upload = storage.upload_part(
+        BUCKET,
+        &upload_id,
+        1,
+        Box::pin(slow_reader),
+        None,
+        Default::default(),
+    );
     let fast_upload = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         storage
@@ -206,6 +217,7 @@ async fn overlapping_uploads_of_one_part_leave_file_and_row_agreeing() {
                 1,
                 Box::pin(io::Cursor::new(fast_payload.clone())),
                 None,
+                Default::default(),
             )
             .await
     };
@@ -290,6 +302,7 @@ async fn different_parts_of_one_upload_write_rows_concurrently() {
             part_number,
             Box::pin(io::Cursor::new(vec![part_number as u8; 64 * 1024])),
             None,
+            Default::default(),
         )
     };
     let (first, second, third, fourth) = tokio::join!(upload(1), upload(2), upload(3), upload(4));
@@ -328,6 +341,7 @@ async fn upload_part_recreates_missing_upload_directory() {
             1,
             Box::pin(io::Cursor::new(payload.clone())),
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -351,6 +365,7 @@ async fn failed_row_write_on_reupload_restores_previous_part() {
             1,
             Box::pin(io::Cursor::new(original.clone())),
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -363,6 +378,7 @@ async fn failed_row_write_on_reupload_restores_previous_part() {
             1,
             Box::pin(io::Cursor::new(vec![0x47; FAILING_PART_SIZE])),
             None,
+            Default::default(),
         )
         .await;
 

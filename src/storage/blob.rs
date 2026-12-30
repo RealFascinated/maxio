@@ -3,7 +3,10 @@ use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
-use crate::storage::checksum::ChecksumHasher;
+use crate::storage::checksum::{
+    ChecksumHasher, DeclaredDigests, trailer_checksum_value, truncated_body_error,
+};
+use base64::Engine;
 use rand::RngExt;
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
@@ -283,6 +286,7 @@ impl BlobStorage {
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
@@ -299,6 +303,7 @@ impl BlobStorage {
                         body,
                         checksum,
                         compression,
+                        declared,
                     )
                     .await;
             }
@@ -314,6 +319,7 @@ impl BlobStorage {
                     data,
                     checksum,
                     compression,
+                    declared,
                 )
                 .await;
         }
@@ -336,6 +342,7 @@ impl BlobStorage {
                         body,
                         checksum,
                         compression,
+                        declared,
                     )
                     .await;
             }
@@ -348,6 +355,7 @@ impl BlobStorage {
             prefix,
             checksum,
             compression,
+            declared,
         )
         .await
     }
@@ -360,10 +368,12 @@ impl BlobStorage {
         data: Vec<u8>,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let size = data.len() as u64;
         let started = crate::perf::start();
-        let (etag, checksum_algorithm, checksum_value) = digest_flat_write(&data, checksum)?;
+        let (etag, checksum_algorithm, checksum_value) =
+            digest_flat_write(&data, checksum, declared)?;
 
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
         let compressed = (compression == Compression::Lz4)
@@ -398,6 +408,7 @@ impl BlobStorage {
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         compression: Compression,
+        declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let mut tmp_guard = TempPathGuard::new(write_path.clone());
 
@@ -452,7 +463,7 @@ impl BlobStorage {
 
         let hash_started = Instant::now();
         let (etag, checksum_algorithm, checksum_value) =
-            finalize_flat_write_hashes(hasher, checksum_hasher, checksum)?;
+            finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
         write_elapsed += hash_started.elapsed();
 
         tmp_guard.disarm();
@@ -755,6 +766,7 @@ impl BlobStorage {
         bucket: &str,
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: &DeclaredDigests,
     ) -> Result<StagedPart, StorageError> {
         let temp_path = self.new_temp_path(bucket);
         let temp = TempPathGuard::new(temp_path.clone());
@@ -782,22 +794,8 @@ impl BlobStorage {
         }
         writer.flush().await?;
 
-        let (checksum_algorithm, checksum_value) = if let Some((algo, expected)) = checksum {
-            let computed = checksum_hasher.unwrap().finalize_base64();
-            if let Some(expected_val) = expected {
-                if computed != expected_val {
-                    return Err(StorageError::ChecksumMismatch(format!(
-                        "expected {}, got {}",
-                        expected_val, computed
-                    )));
-                }
-            }
-            (Some(algo), Some(computed))
-        } else {
-            (None, None)
-        };
-
-        let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
+        let (etag, checksum_algorithm, checksum_value) =
+            finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
         self.record_drive_write();
         Ok(StagedPart {
             temp,
@@ -1059,6 +1057,7 @@ async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
 fn digest_flat_write(
     data: &[u8],
     checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
 ) -> Result<(String, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
     let mut hasher = EtagMd5::new();
     hasher.update(data);
@@ -1069,15 +1068,19 @@ fn digest_flat_write(
             ch.update(data);
             ch
         });
-    finalize_flat_write_hashes(hasher, checksum_hasher, checksum)
+    finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)
 }
 
+/// Verifies a fully written payload against the client's expectations and returns its ETag and
+/// checksum. Callers must run this before publishing the payload, so a mismatch leaves the
+/// previous object in place.
 fn finalize_flat_write_hashes(
     hasher: EtagMd5,
     checksum_hasher: Option<ChecksumHasher>,
     checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
 ) -> Result<(String, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
-    let etag = format!("\"{}\"", hex::encode(hasher.finalize()));
+    let md5 = hasher.finalize();
     let (checksum_algorithm, checksum_value) = if let Some((algo, expected)) = checksum {
         let computed = checksum_hasher.unwrap().finalize_base64();
         if let Some(expected_val) = expected {
@@ -1092,7 +1095,69 @@ fn finalize_flat_write_hashes(
     } else {
         (None, None)
     };
-    Ok((etag, checksum_algorithm, checksum_value))
+    verify_declared_digests(&md5, checksum_value.as_deref(), declared)?;
+    Ok((
+        format!("\"{}\"", hex::encode(md5)),
+        checksum_algorithm,
+        checksum_value,
+    ))
+}
+
+/// Checks the payload's MD5 against `Content-MD5` and, for aws-chunked uploads, its computed
+/// checksum against the trailer. Both trailer and MD5 are known only once the body is fully read.
+fn verify_declared_digests(
+    md5: &[u8; 16],
+    computed_checksum: Option<&str>,
+    declared: &DeclaredDigests,
+) -> Result<(), StorageError> {
+    if let Some(expected_md5) = &declared.content_md5 {
+        let computed_md5 = base64::engine::general_purpose::STANDARD.encode(md5);
+        if computed_md5 != *expected_md5 {
+            return Err(StorageError::DigestMismatch(format!(
+                "expected {}, got {}",
+                expected_md5, computed_md5
+            )));
+        }
+    }
+    if let Some(trailer) = &declared.trailer {
+        let lines = trailer.lines.lock().unwrap();
+        // A declared trailer that never arrived means the aws-chunked framing was cut short.
+        let Some(expected) = trailer_checksum_value(&lines, trailer.algorithm) else {
+            return Err(StorageError::Io(truncated_body_error()));
+        };
+        if computed_checksum != Some(expected.as_str()) {
+            return Err(StorageError::ChecksumMismatch(
+                "trailer checksum does not match payload".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads a folder marker's body and verifies the digests declared for it. Markers store no
+/// payload, so the body is only hashed; a mismatch rejects the marker before it is created.
+pub async fn verify_folder_marker_body(
+    mut body: ByteStream,
+    checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
+) -> Result<(), StorageError> {
+    let mut hasher = EtagMd5::new();
+    let mut checksum_hasher = checksum
+        .as_ref()
+        .map(|(algorithm, _)| ChecksumHasher::new(*algorithm));
+    let mut buf = vec![0u8; IO_BUFFER_SIZE];
+    loop {
+        let n = body.read(&mut buf).await.map_err(StorageError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(checksum_hasher) = checksum_hasher.as_mut() {
+            checksum_hasher.update(&buf[..n]);
+        }
+    }
+    finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
+    Ok(())
 }
 
 /// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the

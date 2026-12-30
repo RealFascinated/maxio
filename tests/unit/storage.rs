@@ -26,7 +26,10 @@ async fn write_test_part(
     part_number: u32,
     body: ByteStream,
 ) -> (String, u64) {
-    let staged = blobs.stage_part(bucket, body, None).await.unwrap();
+    let staged = blobs
+        .stage_part(bucket, body, None, &Default::default())
+        .await
+        .unwrap();
     let result = (staged.etag.clone(), staged.size);
     let part_path = blobs.part_path(bucket, upload_id, part_number);
     publish_part_file(part_path, blobs.new_temp_path(bucket), staged)
@@ -508,6 +511,7 @@ async fn put_blob(
             None,
             Some(payload.len() as u64),
             Compression::None,
+            &Default::default(),
         )
         .await?;
     BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await
@@ -969,6 +973,7 @@ async fn blob_small_flat_write_uses_buffered_path() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1102,6 +1107,7 @@ async fn blob_nested_key_crash_leftover_is_swept_once_old() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1186,6 +1192,7 @@ async fn blob_write_recreates_missing_uploads_dir() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1205,6 +1212,7 @@ async fn blob_write_recreates_missing_uploads_dir() {
             None,
             Some(300 * 1024),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
