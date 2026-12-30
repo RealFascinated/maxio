@@ -835,9 +835,14 @@ impl ObjectStorage {
                 .key_locks
                 .lock_many(bucket, objects.iter().map(|object| object.key.as_str()))
                 .await;
-            return self
-                .delete_objects_batch_locked(bucket, false, objects)
-                .await;
+            // The state read before the locks is stale if versioning was enabled while this batch
+            // waited. The re-read is served from the bucket cache, so the normal path costs no query.
+            // If the bucket is now versioned, the marker deletes below take the versioned path.
+            if self.meta.get_versioning_state(bucket).await? == VersioningState::Unversioned {
+                return self
+                    .delete_objects_batch_locked(bucket, false, objects)
+                    .await;
+            }
         }
 
         let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
@@ -921,21 +926,28 @@ impl ObjectStorage {
                 let deleted = self
                     .delete_version_pairs_locked(bucket, &version_pairs)
                     .await?;
-                let deleted_set: HashSet<(&str, &str)> = deleted
+                let deleted_markers: HashMap<(&str, &str), bool> = deleted
                     .iter()
-                    .map(|deleted| (deleted.key.as_str(), deleted.version_id.as_str()))
+                    .map(|deleted| {
+                        (
+                            (deleted.key.as_str(), deleted.version_id.as_str()),
+                            deleted.is_delete_marker,
+                        )
+                    })
                     .collect();
                 for (key, vid) in &version_pairs {
-                    // Deleting a missing null version succeeds, as it does in S3.
-                    let outcome =
-                        if vid == "null" || deleted_set.contains(&(key.as_str(), vid.as_str())) {
-                            Ok(DeleteResult {
-                                version_id: Some(vid.clone()),
-                                is_delete_marker: false,
-                            })
-                        } else {
-                            Err(StorageError::VersionNotFound(vid.clone()))
-                        };
+                    let outcome = match deleted_markers.get(&(key.as_str(), vid.as_str())) {
+                        Some(is_delete_marker) => Ok(DeleteResult {
+                            version_id: Some(vid.clone()),
+                            is_delete_marker: *is_delete_marker,
+                        }),
+                        // Deleting a missing null version succeeds, as it does in S3.
+                        None if vid == "null" => Ok(DeleteResult {
+                            version_id: Some(vid.clone()),
+                            is_delete_marker: false,
+                        }),
+                        None => Err(StorageError::VersionNotFound(vid.clone())),
+                    };
                     results.insert((key.clone(), Some(vid.clone())), outcome);
                 }
             }
@@ -1482,11 +1494,14 @@ impl ObjectStorage {
         version_id: &str,
     ) -> Result<DeleteResult, StorageError> {
         if version_id == "null" {
-            self.delete_version_pairs_locked(bucket, &[(key.to_string(), version_id.to_string())])
+            let deleted = self
+                .delete_version_pairs_locked(bucket, &[(key.to_string(), version_id.to_string())])
                 .await?;
             return Ok(DeleteResult {
                 version_id: Some(version_id.to_string()),
-                is_delete_marker: false,
+                is_delete_marker: deleted
+                    .first()
+                    .is_some_and(|version| version.is_delete_marker),
             });
         }
 

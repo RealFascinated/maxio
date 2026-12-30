@@ -47,7 +47,9 @@ struct RacingMetadataStore {
     after_listing: StdMutex<Option<ListingHook>>,
     after_recheck: StdMutex<Option<ListingHook>>,
     after_commit_key_write: StdMutex<Option<ListingHook>>,
+    before_version_batch: StdMutex<Option<ListingHook>>,
     after_version_batch: StdMutex<Option<ListingHook>>,
+    after_put_bucket_context: StdMutex<Option<ListingHook>>,
     failing_version_id: StdMutex<Option<String>>,
     failing_commit_key: StdMutex<Option<String>>,
     failing_batch_delete: AtomicBool,
@@ -63,7 +65,9 @@ impl RacingMetadataStore {
             after_listing: StdMutex::new(None),
             after_recheck: StdMutex::new(None),
             after_commit_key_write: StdMutex::new(None),
+            before_version_batch: StdMutex::new(None),
             after_version_batch: StdMutex::new(None),
+            after_put_bucket_context: StdMutex::new(None),
             failing_version_id: StdMutex::new(None),
             failing_commit_key: StdMutex::new(None),
             failing_batch_delete: AtomicBool::new(false),
@@ -249,6 +253,20 @@ impl Harness {
         hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     ) {
         *self.racing.after_version_batch.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn before_next_version_batch(
+        &self,
+        hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        *self.racing.before_version_batch.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn after_next_put_bucket_context(
+        &self,
+        hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        *self.racing.after_put_bucket_context.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -500,7 +518,9 @@ impl MetadataStore for RacingMetadataStore {
         &self,
         bucket: &str,
     ) -> Result<PutBucketContext, StorageError> {
-        self.inner.fetch_put_bucket_context(bucket).await
+        let context = self.inner.fetch_put_bucket_context(bucket).await?;
+        Self::run_hook(&self.after_put_bucket_context).await;
+        Ok(context)
     }
 
     async fn fetch_bucket_auth_context(
@@ -668,6 +688,7 @@ impl MetadataStore for RacingMetadataStore {
         bucket: &str,
         pairs: &[(String, String)],
     ) -> Result<Vec<maxio::db::repos::DeletedVersion>, StorageError> {
+        Self::run_hook(&self.before_version_batch).await;
         let deleted = self
             .inner
             .delete_object_versions_batch(bucket, pairs)
@@ -1478,6 +1499,91 @@ async fn delete_objects_duplicate_marker_entries_write_one_marker() {
             .iter()
             .all(|(_, outcome)| outcome.as_ref().unwrap().is_delete_marker)
     );
+}
+
+/// Regression: an unversioned DeleteObjects batch re-reads the versioning state under its key locks.
+/// A bucket that turned versioned while the batch waited must get a delete marker, not a plain delete.
+#[tokio::test]
+async fn delete_objects_batch_that_races_enabling_versioning_writes_a_marker() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-enable", false).await;
+    harness.put("race-enable", "k", b"body").await;
+
+    let storage = harness.storage.clone();
+    harness.after_next_put_bucket_context(move || {
+        Box::pin(async move {
+            storage
+                .set_versioning_state("race-enable", VersioningState::Enabled)
+                .await
+                .unwrap();
+        })
+    });
+    harness
+        .storage
+        .delete_objects_batch(
+            "race-enable",
+            &[BatchDeleteObject {
+                key: "k".to_string(),
+                version_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness
+            .count_rows(
+                "SELECT COUNT(*) AS count FROM object_versions \
+                 WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-enable') \
+                 AND key = 'k' AND is_delete_marker = TRUE"
+            )
+            .await,
+        1,
+        "the batch ran under the enabled state, so it wrote a delete marker"
+    );
+}
+
+/// Regression: an orphan repair whose row is deleted by a concurrent writer before the batch delete
+/// reports nothing removed, so the repair count matches the rows it actually removed.
+#[tokio::test]
+async fn orphan_repair_that_loses_its_row_to_a_concurrent_delete_reports_nothing_removed() {
+    let harness = Harness::new().await;
+    harness.create_bucket("orphan-race", false).await;
+    harness.put("orphan-race", "k", b"body").await;
+    tokio::fs::remove_file(
+        std::path::Path::new(&harness.data_dir_path)
+            .join("buckets")
+            .join("orphan-race")
+            .join("k"),
+    )
+    .await
+    .unwrap();
+    let pool = Arc::new(
+        maxio::db::create_pool(&harness.database_url, Default::default())
+            .await
+            .unwrap(),
+    );
+    let blobs = BlobStorage::new(&harness.data_dir_path).await.unwrap();
+    let orphans = maxio::storage::orphans::scan_orphaned_meta(pool, &blobs, None)
+        .await
+        .unwrap();
+    assert_eq!(orphans.len(), 1);
+
+    let meta: Arc<dyn MetadataStore> = harness.racing.clone();
+    let repair_storage = ObjectStorage::new(
+        BlobStorage::new(&harness.data_dir_path).await.unwrap(),
+        meta,
+    );
+    let writer = harness.writer.clone();
+    harness.before_next_version_batch(move || {
+        Box::pin(async move {
+            writer.delete_object("orphan-race", "k").await.unwrap();
+        })
+    });
+    let removed = maxio::storage::orphans::delete_orphaned_meta(&repair_storage, None, &orphans)
+        .await
+        .unwrap();
+    assert_eq!(removed, 0);
 }
 
 /// Regression: a version-id DeleteObjects batch locks one chunk of keys at a time, so an overwrite

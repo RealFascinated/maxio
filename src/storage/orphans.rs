@@ -139,11 +139,11 @@ async fn repair_orphan(
     if any_path_may_exist(&payload_paths(&storage.blobs, cache_buckets, reference)).await {
         return Ok(false);
     }
-    storage
+    let deleted = storage
         .meta
         .delete_object_versions_batch(bucket, &[(reference.key.clone(), pair_version_id)])
         .await?;
-    Ok(true)
+    Ok(!deleted.is_empty())
 }
 
 /// Every path where the bytes of `reference` may live. A current row can be stored as its version
