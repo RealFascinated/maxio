@@ -790,6 +790,16 @@ impl BlobStorage {
             cache.remove_entry(bucket, key).await;
             let cache_path = cache.object_path(bucket, key);
             let _ = remove_file_if_exists(&cache_path).await;
+            if cleanup_parents {
+                let cache_bucket_dir = cache.buckets_dir().join(bucket);
+                if let Some(cache_parent) = cache_path.parent() {
+                    remove_emptied_ancestors(
+                        HashSet::from([cache_parent.to_path_buf()]),
+                        &cache_bucket_dir,
+                    )
+                    .await;
+                }
+            }
         }
 
         if writeback {
@@ -1755,12 +1765,19 @@ fn swap_over_previous(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(StorageError::Io(error)),
     };
-    // A directory is not a previous file; moving it aside would silently relocate it.
-    if existing.as_ref().is_some_and(|metadata| metadata.is_dir()) {
-        return Err(StorageError::Io(std::io::Error::from(
-            std::io::ErrorKind::IsADirectory,
-        )));
-    }
+    // A directory is not a previous file; moving it aside would silently relocate it. Only an
+    // emptied folder tree (left by a delete or a crash) is cleared so the file can take its name.
+    let existing = match existing {
+        Some(metadata) if metadata.is_dir() => {
+            if !remove_empty_directory_tree(&final_path) {
+                return Err(StorageError::Io(std::io::Error::from(
+                    std::io::ErrorKind::IsADirectory,
+                )));
+            }
+            None
+        }
+        other => other,
+    };
     if existing.is_none() {
         retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
             std::fs::rename(&temp.path, &final_path)
@@ -1785,6 +1802,27 @@ fn swap_over_previous(
     .map_err(StorageError::Io)?;
     temp.disarm();
     Ok(published)
+}
+
+/// Removes `directory` and its subfolders bottom-up, but only when none of them holds a file.
+/// Returns `false` as soon as anything is left, so the caller keeps the folder and its contents.
+/// Subfolders emptied before a file is found are removed too, which loses nothing.
+fn remove_empty_directory_tree(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() || !remove_empty_directory_tree(&entry.path()) {
+            return false;
+        }
+    }
+    std::fs::remove_dir(directory).is_ok()
 }
 
 /// Keeps a copy of the current file at `backup_path` so an uncommitted publish can restore it. A

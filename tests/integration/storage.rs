@@ -210,13 +210,17 @@ async fn test_put_rollback_when_publish_fails() {
         .await
         .unwrap();
 
-    // Block publish by occupying the final object path with a directory.
+    // Block publish by occupying the final object path with a directory that holds a file; an empty
+    // one would be cleared.
     let blocked = tmp
         .path()
         .join("buckets")
         .join("rollback-bucket")
         .join("blocked.txt");
     tokio::fs::create_dir_all(&blocked).await.unwrap();
+    tokio::fs::write(blocked.join("kept.txt"), b"kept")
+        .await
+        .unwrap();
 
     let put_err = storage
         .put_object(

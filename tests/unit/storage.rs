@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
 use maxio::storage::blob::{
-    BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, publish_file_over_previous, stream_to_writer,
+    BlobStorage, IO_BUFFER_SIZE, PublishedFile, TEMP_SWEEP_MIN_AGE, TempPathGuard,
+    publish_file_over_previous, stream_to_writer,
 };
 use maxio::storage::cache::{CacheLayer, PayloadRows, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
@@ -928,6 +929,34 @@ async fn put_blob(
     BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await
 }
 
+/// Writes `payload` to `key` the way PutObject does: the temp file is published over whatever is
+/// at `key` by `publish_file_over_previous`, which `put_blob` does not use. The returned guard
+/// must stay alive until the test is done, since dropping it uncommitted removes the new file.
+async fn put_blob_over_previous(
+    blobs: &BlobStorage,
+    bucket: &str,
+    key: &str,
+    payload: &[u8],
+) -> Result<PublishedFile, maxio::storage::StorageError> {
+    let written = blobs
+        .write_flat_object_temp(
+            bucket,
+            key,
+            Box::pin(std::io::Cursor::new(payload.to_vec())),
+            None,
+            Some(payload.len() as u64),
+            Compression::None,
+            &Default::default(),
+        )
+        .await?;
+    publish_file_over_previous(
+        TempPathGuard::new(written.tmp_path),
+        written.final_path,
+        blobs.new_temp_path(bucket),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn blob_put_after_single_delete_in_same_folder_succeeds() {
     let data_root = TempDir::new().unwrap();
@@ -1145,6 +1174,103 @@ async fn blob_batch_delete_prunes_parent_shared_by_emptied_folders() {
     // A leftover empty folder would make a later object with the folder's name fail.
     put_blob(&blobs, "bucket", "d", b"file").await.unwrap();
     put_blob(&blobs, "bucket", "a", b"file").await.unwrap();
+}
+
+/// Caches `p/a` by reading it, deletes it, then publishes an object named `p`. The emptied folder
+/// `p/` left behind must not block that publish, whichever cache mode is on.
+async fn assert_put_at_parent_name_after_delete(writeback: bool) {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let cache = Arc::new(
+        CacheLayer::new(
+            cache_root.path().to_str().unwrap(),
+            data_root.path().join("buckets"),
+            1024 * 1024,
+            writeback,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    );
+    cache.clone().spawn_scan_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
+    blobs
+        .open_object("bucket", "p/a", &blob_meta(5))
+        .await
+        .unwrap();
+    wait_for_cache_file(&cache_root.path().join("buckets/bucket/p/a"), b"first").await;
+    blobs.unlink_object("bucket", "p/a").await.unwrap();
+
+    let _published = put_blob_over_previous(&blobs, "bucket", "p", b"file")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_write_path("bucket", "p").unwrap())
+            .await
+            .unwrap(),
+        b"file"
+    );
+}
+
+#[tokio::test]
+async fn blob_writeback_delete_then_put_at_parent_name() {
+    assert_put_at_parent_name_after_delete(true).await;
+}
+
+#[tokio::test]
+async fn blob_readonly_cache_delete_then_put_at_parent_name() {
+    assert_put_at_parent_name_after_delete(false).await;
+}
+
+#[tokio::test]
+async fn blob_put_replaces_leftover_empty_folder() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::create_dir_all(data_root.path().join("buckets/bucket/p/x/y"))
+        .await
+        .unwrap();
+
+    let _published = put_blob_over_previous(&blobs, "bucket", "p", b"file")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p"))
+            .await
+            .unwrap(),
+        b"file"
+    );
+}
+
+#[tokio::test]
+async fn blob_put_at_folder_name_keeps_folder_holding_a_file() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/x/y/f", b"kept")
+        .await
+        .unwrap();
+
+    assert!(
+        put_blob_over_previous(&blobs, "bucket", "p", b"file")
+            .await
+            .is_err()
+    );
+
+    assert_eq!(
+        tokio::fs::read(blobs.object_path("bucket", "p/x/y/f"))
+            .await
+            .unwrap(),
+        b"kept"
+    );
 }
 
 #[tokio::test]
