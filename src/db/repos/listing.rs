@@ -56,6 +56,13 @@ pub fn delimited_common_prefix(key: &str, prefix: &str, delimiter: &str) -> Opti
     None
 }
 
+/// True when the common prefix `folder` covers the keys under it, i.e. it ends with `delimiter`. A bare
+/// folder marker (`foo/` under `::`) is one entry only: the keys after it are ordinary entries, so
+/// scans must not skip past it.
+pub(super) fn folder_covers_keys(folder: &str, delimiter: &str) -> bool {
+    folder.ends_with(delimiter)
+}
+
 /// Smallest string greater than every string that starts with `prefix`, or `None` when no such
 /// string exists (the prefix is empty or only largest-code-point characters). Serves as the
 /// exclusive end of a prefix range scan.
@@ -260,8 +267,10 @@ pub(super) fn next_batch_start(
 ) -> Option<KeyStart> {
     let last_key = &batch.last()?.key;
     match delimited_common_prefix(last_key, prefix, delimiter) {
-        Some(folder) => prefix_upper_bound(&folder).map(KeyStart::From),
-        None => Some(KeyStart::After(last_key.clone())),
+        Some(folder) if folder_covers_keys(&folder, delimiter) => {
+            prefix_upper_bound(&folder).map(KeyStart::From)
+        }
+        _ => Some(KeyStart::After(last_key.clone())),
     }
 }
 
@@ -357,8 +366,13 @@ async fn list_objects_delimited_page_key_scan(
                 open_folder = None;
                 index += 1;
             } else if let Some(common) = delimited_common_prefix(key, prefix, delimiter) {
-                index = first_key_past_folder(&batch, index, &common);
-                open_folder = Some(common.clone());
+                if folder_covers_keys(&common, delimiter) {
+                    index = first_key_past_folder(&batch, index, &common);
+                    open_folder = Some(common.clone());
+                } else {
+                    index += 1;
+                    open_folder = None;
+                }
                 prefix_set.insert(common);
             } else {
                 index += 1;

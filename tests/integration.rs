@@ -57,6 +57,9 @@ mod list_v1;
 mod list_v2;
 #[path = "integration/listing_pagination.rs"]
 mod listing_pagination;
+
+#[path = "integration/listing_cursors.rs"]
+mod listing_cursors;
 #[path = "integration/metrics.rs"]
 mod metrics;
 #[path = "integration/multipart.rs"]

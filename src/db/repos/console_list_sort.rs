@@ -9,8 +9,8 @@ use diesel::sql_types::Bool;
 use diesel_async::RunQueryDsl;
 
 use super::listing::{
-    DELIMITED_SCAN_BATCH, KeyStart, delimited_common_prefix, first_key_past_folder, key_contains,
-    list_key_batch, next_batch_start,
+    DELIMITED_SCAN_BATCH, KeyStart, delimited_common_prefix, first_key_past_folder,
+    folder_covers_keys, key_contains, list_key_batch, next_batch_start,
 };
 use super::objects::{ObjectRow, row_into_read_meta};
 use super::{db_err, get_conn, resolve_bucket_id};
@@ -98,28 +98,26 @@ pub async fn list_objects_delimited_page_composed(
         file_slots.max(1)
     };
 
-    let (files, mut next_continuation) = if file_slots > 0 || is_file_cursor(start_after) {
-        list_delimited_direct_files_page(
-            ctx,
-            bucket_name,
-            prefix,
-            delimiter,
-            sort,
-            order,
-            file_cursor,
-            file_limit,
-            search,
-        )
-        .await?
-    } else {
-        (Vec::new(), None)
-    };
+    let (files, mut next_continuation, last_cursor) =
+        if file_slots > 0 || is_file_cursor(start_after) {
+            list_delimited_direct_files_page(
+                ctx,
+                bucket_name,
+                prefix,
+                delimiter,
+                sort,
+                order,
+                file_cursor,
+                file_limit,
+                search,
+            )
+            .await?
+        } else {
+            (Vec::new(), None, None)
+        };
 
     if next_continuation.is_none() {
-        let probe = files
-            .last()
-            .map(|meta| encode_file_cursor(sort, meta))
-            .unwrap_or_else(encode_file_start_cursor);
+        let probe = last_cursor.unwrap_or_else(encode_file_start_cursor);
         if has_more_direct_files(
             ctx,
             bucket_name,
@@ -175,7 +173,11 @@ async fn list_delimited_prefixes(
         while index < batch.len() {
             match delimited_common_prefix(&batch[index].key, prefix, delimiter) {
                 Some(common) => {
-                    index = first_key_past_folder(&batch, index, &common);
+                    index = if folder_covers_keys(&common, delimiter) {
+                        first_key_past_folder(&batch, index, &common)
+                    } else {
+                        index + 1
+                    };
                     prefix_set.insert(common);
                 }
                 None => index += 1,
@@ -208,7 +210,7 @@ async fn list_delimited_direct_files_page(
     start_after: Option<&str>,
     max_keys: usize,
     search: Option<&str>,
-) -> Result<(Vec<ObjectMeta>, Option<String>), StorageError> {
+) -> Result<(Vec<ObjectMeta>, Option<String>, Option<String>), StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 
@@ -241,16 +243,14 @@ async fn list_delimited_direct_files_page(
         .map_err(db_err)?;
 
     let truncated = rows.len() > max_keys;
-    let metas: Vec<ObjectMeta> = rows
-        .into_iter()
-        .take(max_keys)
-        .map(row_into_read_meta)
-        .collect();
-    let next = truncated
-        .then(|| metas.last().map(|meta| encode_file_cursor(sort, meta)))
-        .flatten();
+    let page_rows: Vec<ObjectRow> = rows.into_iter().take(max_keys).collect();
+    // Encoded from the row, not `ObjectMeta`: the metadata timestamp is millisecond-rounded, and a
+    // cursor built from it would resume before rows that share its millisecond.
+    let last_cursor = page_rows.last().map(|row| encode_file_cursor(sort, row));
+    let next = truncated.then(|| last_cursor.clone()).flatten();
+    let metas: Vec<ObjectMeta> = page_rows.into_iter().map(row_into_read_meta).collect();
 
-    Ok((metas, next))
+    Ok((metas, next, last_cursor))
 }
 
 async fn has_more_direct_files(
@@ -263,7 +263,7 @@ async fn has_more_direct_files(
     after_cursor: Option<&str>,
     search: Option<&str>,
 ) -> Result<bool, StorageError> {
-    let (files, _) = list_delimited_direct_files_page(
+    let (files, _, _) = list_delimited_direct_files_page(
         ctx,
         bucket_name,
         prefix,
@@ -309,19 +309,21 @@ fn encode_file_start_cursor() -> String {
     format!("{FILE_CURSOR_PREFIX}start")
 }
 
-fn encode_file_cursor(sort: ConsoleListSort, meta: &ObjectMeta) -> String {
+/// Cursor naming the last row of a page, so the next page resumes strictly after it in `sort` order.
+/// Timestamps are encoded in full microseconds to match the database column.
+fn encode_file_cursor(sort: ConsoleListSort, row: &ObjectRow) -> String {
     match sort {
-        ConsoleListSort::Name => format!("{FILE_CURSOR_PREFIX}name\x1f{}", meta.key),
+        ConsoleListSort::Name => format!("{FILE_CURSOR_PREFIX}name\x1f{}", row.key),
         ConsoleListSort::Size => {
-            format!("{FILE_CURSOR_PREFIX}size\x1f{}\x1f{}", meta.size, meta.key)
+            format!("{FILE_CURSOR_PREFIX}size\x1f{}\x1f{}", row.size, row.key)
         }
         ConsoleListSort::Modified => {
-            let micros = parse_modified_micros(&meta.last_modified).unwrap_or(0);
-            format!("{FILE_CURSOR_PREFIX}modified\x1f{micros}\x1f{}", meta.key)
+            let micros = row.last_modified.timestamp_micros();
+            format!("{FILE_CURSOR_PREFIX}modified\x1f{micros}\x1f{}", row.key)
         }
         ConsoleListSort::Type => format!(
             "{FILE_CURSOR_PREFIX}type\x1f{}\x1f{}",
-            meta.content_type, meta.key
+            row.content_type, row.key
         ),
     }
 }
@@ -360,12 +362,6 @@ fn parse_file_cursor(cursor: &str) -> Option<FileCursor> {
         }
         _ => None,
     }
-}
-
-fn parse_modified_micros(value: &str) -> Option<i64> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.timestamp_micros())
 }
 
 fn apply_file_sort_order<'a>(
