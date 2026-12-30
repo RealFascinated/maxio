@@ -7,6 +7,7 @@ use maxio::iam::policy::PolicyDocument;
 use maxio::iam::types::*;
 use maxio::iam::{CachingIamStore, IamStore};
 use maxio::storage::StorageError;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -247,4 +248,256 @@ async fn user_snapshot_older_than_a_detach_is_not_cached() {
             .unwrap()
             .is_empty()
     );
+}
+
+const KNOWN_KEY: &str = "AKKNOWNFIXTURE0000001";
+const NEW_KEY: &str = "AKCREATEDFIXTURE00001";
+const UNKNOWN_KEY: &str = "AKUNKNOWNFIXTURE00001";
+const REVOKING_USER: &str = "keyholder";
+
+/// Access keys held in a set. Every lookup is counted, each takes a moment so concurrent
+/// callers overlap, and a delete commits its write before waiting on `write_gate`.
+struct KeyStore {
+    keys: Mutex<HashSet<String>>,
+    lookups: AtomicUsize,
+    lookup_delay: Duration,
+    write_gate: Semaphore,
+}
+
+fn key_stores() -> (Arc<KeyStore>, Arc<CachingIamStore>) {
+    let inner = Arc::new(KeyStore {
+        keys: Mutex::new(HashSet::from([KNOWN_KEY.to_string()])),
+        lookups: AtomicUsize::new(0),
+        lookup_delay: Duration::from_millis(20),
+        write_gate: Semaphore::new(0),
+    });
+    let cache = Arc::new(CachingIamStore::new(
+        inner.clone(),
+        Duration::from_secs(300),
+        Arc::new(SigningKeyCache::new(None, 10)),
+        None,
+        10,
+    ));
+    (inner, cache)
+}
+
+#[async_trait]
+impl IamStore for KeyStore {
+    async fn lookup_by_access_key(
+        &self,
+        access_key_id: &str,
+    ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.lookup_delay).await;
+        if !self.keys.lock().unwrap().contains(access_key_id) {
+            return Ok(None);
+        }
+        let user = IamUser {
+            user_id: "uid".into(),
+            username: REVOKING_USER.into(),
+            created_at: String::new(),
+            access_keys: vec![],
+            inline_policies: vec![],
+            attached_policies: vec![],
+        };
+        let key = AccessKey {
+            access_key_id: access_key_id.into(),
+            secret_access_key: "secret".into(),
+            status: KeyStatus::Active,
+            created_at: String::new(),
+        };
+        Ok(Some((user, key)))
+    }
+
+    async fn delete_access_key(&self, _: &str, access_key_id: &str) -> Result<(), String> {
+        self.keys.lock().unwrap().remove(access_key_id);
+        self.write_gate.acquire().await.unwrap().forget();
+        Ok(())
+    }
+
+    async fn create_access_key(&self, username: &str) -> Result<AccessKey, String> {
+        self.keys.lock().unwrap().insert(NEW_KEY.to_string());
+        Ok(AccessKey {
+            access_key_id: NEW_KEY.into(),
+            secret_access_key: "secret".into(),
+            status: KeyStatus::Active,
+            created_at: username.into(),
+        })
+    }
+
+    async fn lookup_by_credentials(&self, _: &str, _: &str) -> Option<IamUser> {
+        unimplemented!()
+    }
+    async fn get_user(&self, _: &str) -> Result<Option<IamUser>, StorageError> {
+        unimplemented!()
+    }
+    async fn list_users(&self) -> Vec<IamUser> {
+        unimplemented!()
+    }
+    async fn effective_policies(
+        &self,
+        _: &IamUser,
+    ) -> Result<Arc<Vec<PolicyDocument>>, StorageError> {
+        unimplemented!()
+    }
+    async fn get_managed_policy(&self, _: &str) -> Option<ManagedPolicy> {
+        unimplemented!()
+    }
+    async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
+        unimplemented!()
+    }
+    async fn create_user(&self, _: &str) -> Result<IamUser, String> {
+        unimplemented!()
+    }
+    async fn delete_user(&self, _: &str) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn update_access_key_status(&self, _: &str, _: &str, _: KeyStatus) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn put_user_policy(&self, _: &str, _: &str, _: PolicyDocumentRaw) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn delete_user_policy(&self, _: &str, _: &str) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn attach_user_policy(&self, _: &str, _: &str) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn detach_user_policy(&self, _: &str, _: &str) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn create_managed_policy(
+        &self,
+        _: &str,
+        _: PolicyDocumentRaw,
+    ) -> Result<ManagedPolicy, String> {
+        unimplemented!()
+    }
+    async fn delete_managed_policy(&self, _: &str) -> Result<(), String> {
+        unimplemented!()
+    }
+    async fn add_user_with_keys(&self, _: &str, _: &str, _: &str) -> Result<IamUser, String> {
+        unimplemented!()
+    }
+}
+
+/// A revocation whose caller gives up while the write is in flight must still take effect.
+#[tokio::test]
+async fn revocation_is_enforced_when_caller_is_dropped_mid_write() {
+    let (inner, cache) = key_stores();
+    assert!(
+        cache
+            .lookup_by_access_key(KNOWN_KEY)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let revoke = cache.delete_access_key(REVOKING_USER, KNOWN_KEY);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), revoke)
+            .await
+            .is_err()
+    );
+    inner.write_gate.add_permits(1);
+
+    let denied = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if cache
+                .lookup_by_access_key(KNOWN_KEY)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(denied.is_ok(), "revoked key was still accepted");
+}
+
+/// Repeated misses for one unknown key must not each reach the database.
+#[tokio::test]
+async fn unknown_key_is_looked_up_once() {
+    let (inner, cache) = key_stores();
+    for _ in 0..10 {
+        assert!(
+            cache
+                .lookup_by_access_key(UNKNOWN_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), 1);
+}
+
+/// Concurrent misses for one unknown key share a single load.
+#[tokio::test]
+async fn concurrent_unknown_key_lookups_share_one_load() {
+    let (inner, cache) = key_stores();
+    let handles: Vec<_> = (0..64)
+        .map(|_| {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move { cache.lookup_by_access_key(UNKNOWN_KEY).await })
+        })
+        .collect();
+    for handle in handles {
+        assert!(handle.await.unwrap().unwrap().is_none());
+    }
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), 1);
+}
+
+/// A key created after a miss must be found on the very next lookup.
+#[tokio::test]
+async fn created_key_is_usable_on_the_next_lookup() {
+    let (_inner, cache) = key_stores();
+    assert!(cache.lookup_by_access_key(NEW_KEY).await.unwrap().is_none());
+    cache.create_access_key(REVOKING_USER).await.unwrap();
+    assert!(cache.lookup_by_access_key(NEW_KEY).await.unwrap().is_some());
+}
+
+/// Random unknown keys must neither grow the cache without bound nor push out known keys.
+#[tokio::test]
+async fn unknown_key_flood_is_bounded_and_spares_known_keys() {
+    let (inner, cache) = key_stores();
+    assert!(
+        cache
+            .lookup_by_access_key(KNOWN_KEY)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for index in 0..100 {
+        let flood_key = format!("AKFLOOD{index:014}");
+        assert!(
+            cache
+                .lookup_by_access_key(&flood_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let before_known = inner.lookups.load(Ordering::SeqCst);
+    assert!(
+        cache
+            .lookup_by_access_key(KNOWN_KEY)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), before_known);
+
+    let before_first = inner.lookups.load(Ordering::SeqCst);
+    assert!(
+        cache
+            .lookup_by_access_key("AKFLOOD00000000000000")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), before_first + 1);
 }
