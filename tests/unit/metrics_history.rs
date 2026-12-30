@@ -7,9 +7,6 @@ use maxio::metrics::histogram::{
 use maxio::metrics::history::{
     Counters, Gauges, HistoryRange, HistoryResponse, Sample, build_tick, downsample, rollup,
 };
-use testcontainers::ImageExt;
-use testcontainers::runners::AsyncRunner;
-use testcontainers_modules::postgres::Postgres;
 
 fn histogram_with(slot: usize, count: u64) -> HistogramCounts {
     let mut counts = HistogramCounts::default();
@@ -215,15 +212,8 @@ fn history_response_is_columnar_with_null_gaps() {
 
 #[tokio::test]
 async fn metrics_samples_repo_inserts_aggregates_and_prunes() {
-    let postgres = Postgres::default()
-        .with_tag("18-alpine")
-        .start()
-        .await
-        .unwrap();
-    let port = postgres.get_host_port_ipv4(5432).await.unwrap();
-    let database_url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
-    maxio::db::run_migrations(&database_url).await.unwrap();
-    let pool = maxio::db::create_pool(&database_url, Default::default())
+    let database_url = crate::postgres::start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
         .await
         .unwrap();
 
