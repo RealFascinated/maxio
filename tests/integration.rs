@@ -70,6 +70,8 @@ mod listing_cursors;
 mod metrics;
 #[path = "integration/multipart.rs"]
 mod multipart;
+#[path = "integration/null_versions.rs"]
+mod null_versions;
 #[path = "integration/object.rs"]
 mod object;
 #[path = "integration/overwrite.rs"]
@@ -90,6 +92,8 @@ mod storage;
 mod tagging;
 #[path = "integration/upload_part_copy.rs"]
 mod upload_part_copy;
+#[path = "integration/version_listing.rs"]
+mod version_listing;
 #[path = "integration/versioning.rs"]
 mod versioning;
 

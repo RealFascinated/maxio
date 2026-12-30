@@ -125,7 +125,11 @@ impl ObjectStorage {
             return Ok(CompressOutcome::Skipped);
         }
 
-        let source = self.blobs.open_object(bucket, key, &meta).await?;
+        let versioned = self.bucket_is_versioned(bucket).await?;
+        let source = self
+            .blobs
+            .open_object(bucket, key, &meta, versioned)
+            .await?;
         let final_path = self.blobs.object_write_path(bucket, key)?;
         let Some(temp) = self
             .blobs
@@ -176,15 +180,20 @@ impl ObjectStorage {
             }
             Err(e) => return Err(e),
         };
+        // A null that is still the current object has no version file; the object phase owns it.
+        if meta.version_id.is_none() {
+            return Ok(CompressOutcome::Skipped);
+        }
         if !is_rewritable(&meta) {
             return Ok(CompressOutcome::Skipped);
         }
 
+        let file_id = meta.version_file_id();
         let source = self
             .blobs
-            .open_version(bucket, key, version_id, &meta)
+            .open_version(bucket, key, &file_id, &meta)
             .await?;
-        let final_path = self.blobs.version_data_path(bucket, key, version_id);
+        let final_path = self.blobs.version_data_path(bucket, key, &file_id);
         let Some(temp) = self
             .blobs
             .compress_to_temp(bucket, &self.blobs.buckets_dir, source, meta.size)
@@ -224,13 +233,14 @@ impl ObjectStorage {
             .sample_compression_candidates(bucket, ESTIMATE_SAMPLE_OBJECTS)
             .await?;
 
+        let versioned = self.bucket_is_versioned(bucket).await?;
         let measured: Vec<(u64, u64)> = futures::stream::iter(sample)
             .map(|(key, size)| async move {
                 let meta = self.meta.get_object_meta(bucket, &key).await.ok()?;
                 let length = size.min(ESTIMATE_BYTES_PER_OBJECT);
                 let mut stream = self
                     .blobs
-                    .open_object_range(bucket, &key, &meta, 0, length)
+                    .open_object_range(bucket, &key, &meta, 0, length, versioned)
                     .await
                     .ok()?;
                 let mut data = Vec::with_capacity(length as usize);

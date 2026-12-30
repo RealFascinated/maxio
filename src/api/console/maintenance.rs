@@ -9,11 +9,11 @@ use crate::storage::orphans;
 
 fn orphan_to_json(entry: &MetaBlobRef) -> serde_json::Value {
     match &entry.source {
-        MetaBlobSource::Current => serde_json::json!({
+        MetaBlobSource::Current { .. } => serde_json::json!({
             "bucket": entry.bucket,
             "key": entry.key,
         }),
-        MetaBlobSource::Version(version_id) => serde_json::json!({
+        MetaBlobSource::Version { version_id, .. } => serde_json::json!({
             "bucket": entry.bucket,
             "key": entry.key,
             "versionId": version_id,

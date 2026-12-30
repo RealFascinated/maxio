@@ -5,8 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use super::blob::{
-    BlobStorage, TempPathGuard, WrittenPayload, is_canonical_key,
-    retry_after_creating_dir_blocking, temp_payload_path, validate_key, validate_new_key,
+    TempPathGuard, WrittenPayload, is_canonical_key, retry_after_creating_dir_blocking,
+    temp_payload_path, validate_key, validate_new_key,
 };
 use super::compression::Compression;
 use super::object_storage::ObjectStorage;
@@ -75,21 +75,25 @@ impl ObjectStorage {
             || validate_key(source_key).is_err()
             || validate_new_key(destination_key).is_err()
             || !is_file_key(destination_key)
+            // Version `null` is an archived null version, which only the normal path serves.
+            || source_version_id == Some("null")
         {
             return Ok(None);
         }
-        // Version `null` is the current object, as in the normal read path.
-        let version_id = source_version_id.filter(|version_id| *version_id != "null");
 
         let (meta, stored_file, stored_metadata) = {
             let _source_guard = self.key_locks.lock(source_bucket, source_key).await;
-            let row = match version_id {
+            let row = match source_version_id {
                 Some(version_id) => {
                     self.meta
                         .get_object_version_meta(source_bucket, source_key, version_id)
                         .await
                 }
-                None => self.meta.get_object_meta(source_bucket, source_key).await,
+                None => {
+                    self.meta
+                        .get_object_for_read(source_bucket, source_key)
+                        .await
+                }
             };
             let meta = match row {
                 Ok(meta) => meta,
@@ -106,9 +110,16 @@ impl ObjectStorage {
             if !copyable {
                 return Ok(None);
             }
+            let versioned = self.bucket_is_versioned(source_bucket).await?;
             let Some((stored_file, stored_metadata)) = self
                 .blobs
-                .open_stored_for_copy(source_bucket, source_key, version_id, &meta)
+                .open_stored_for_copy(
+                    source_bucket,
+                    source_key,
+                    source_version_id,
+                    versioned,
+                    &meta,
+                )
                 .await?
             else {
                 return Ok(None);
@@ -130,7 +141,6 @@ impl ObjectStorage {
             return Ok(None);
         }
         let compressed_size = stored_compressed.then_some(stored_len);
-        let version_id = prep.versioning.then(BlobStorage::generate_version_id);
         let temp_path = temp_payload_path(self.blobs.write_buckets_dir()?, destination_bucket);
         let final_path = self
             .blobs
@@ -163,11 +173,12 @@ impl ObjectStorage {
             size: meta.size,
             etag: meta.etag,
             content_type: content_type.map_or_else(|| meta.content_type.clone(), str::to_string),
-            last_modified: Self::now_ts(),
+            // Assigned by `finalize_written_object` under the key lock.
+            last_modified: String::new(),
             owner_id: prep.owner_id.clone(),
             owner_display_name: prep.owner_display_name.clone(),
             acl: None,
-            version_id,
+            version_id: None,
             is_delete_marker: false,
             checksum_algorithm: meta.checksum_algorithm,
             checksum_value: meta.checksum_value,
@@ -180,8 +191,7 @@ impl ObjectStorage {
             destination_key,
             object_meta,
             written,
-            prep.versioning,
-            Some(&prep),
+            prep,
         )
         .await
         .map(Some)

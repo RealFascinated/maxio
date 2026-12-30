@@ -167,10 +167,27 @@ pub async fn start_server() -> ServerHandle {
 
 /// Like `start_server`, but also returns the server's storage so a test can seed metadata directly, bypassing the API's write checks.
 pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
+    let (handle, storage, _meta) = start_server_with_metadata().await;
+    (handle, storage)
+}
+
+/// Like `start_server_with_storage`, and also returns the metadata store the server uses, so a
+/// test can seed rows the API cannot write yet. Both handles share one connection pool.
+pub async fn start_server_with_metadata() -> (ServerHandle, Arc<dyn Storage>, Arc<dyn MetadataStore>)
+{
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
     let database_url = start_postgres().await;
-    let storage = create_storage(&data_dir, &database_url).await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let blobs = BlobStorage::new(&data_dir).await.unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, Arc::clone(&meta)));
     let config = test_config(data_dir.clone(), database_url, "");
 
     let state = test_app_state(Arc::clone(&storage), Arc::new(config)).await;
@@ -194,7 +211,7 @@ pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
         data_dir,
         _keep_alive: TestKeepAlive { _dir: tmp },
     };
-    (handle, storage)
+    (handle, storage, meta)
 }
 
 /// Like `start_server`, with the write-back object cache on. Returns the cache directory too,

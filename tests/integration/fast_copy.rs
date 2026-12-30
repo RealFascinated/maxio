@@ -373,6 +373,115 @@ async fn overwriting_or_deleting_source_leaves_copy_intact() {
 }
 
 #[tokio::test]
+async fn copy_right_after_source_overwrite_copies_new_bytes() {
+    let handle = start_server().await;
+    let base_url: &str = &handle;
+    create_bucket(base_url, "overwritten").await;
+
+    put_object(
+        base_url,
+        "overwritten",
+        "src.txt",
+        b"old bytes".to_vec(),
+        "text/plain",
+    )
+    .await;
+    put_object(
+        base_url,
+        "overwritten",
+        "src.txt",
+        b"new bytes, longer".to_vec(),
+        "text/plain",
+    )
+    .await;
+
+    let copy = copy_object(
+        base_url,
+        "/overwritten/src.txt",
+        "overwritten",
+        "dst.txt",
+        vec![],
+    )
+    .await;
+    assert_eq!(copy.status(), 200);
+    assert_eq!(
+        get_bytes(base_url, "overwritten/dst.txt").await,
+        b"new bytes, longer"
+    );
+}
+
+#[tokio::test]
+async fn copy_of_current_object_in_versioned_bucket_copies_latest_version() {
+    let handle = start_server().await;
+    let base_url: &str = &handle;
+    create_bucket(base_url, "cur-src").await;
+    create_bucket(base_url, "cur-dst").await;
+    enable_versioning(base_url, "cur-src").await;
+
+    put_object(
+        base_url,
+        "cur-src",
+        "doc.txt",
+        b"first".to_vec(),
+        "text/plain",
+    )
+    .await;
+    put_object(
+        base_url,
+        "cur-src",
+        "doc.txt",
+        b"second".to_vec(),
+        "text/plain",
+    )
+    .await;
+
+    let copy = copy_object(base_url, "/cur-src/doc.txt", "cur-dst", "copy.txt", vec![]).await;
+    assert_eq!(copy.status(), 200);
+    assert_eq!(get_bytes(base_url, "cur-dst/copy.txt").await, b"second");
+}
+
+#[tokio::test]
+async fn copy_of_archived_null_version_copies_null_bytes() {
+    let handle = start_server().await;
+    let base_url: &str = &handle;
+    create_bucket(base_url, "null-src").await;
+    create_bucket(base_url, "null-dst").await;
+
+    // Written before versioning is enabled, so it becomes the null version once newer writes land.
+    put_object(
+        base_url,
+        "null-src",
+        "doc.txt",
+        b"null bytes".to_vec(),
+        "text/plain",
+    )
+    .await;
+    enable_versioning(base_url, "null-src").await;
+    put_object(
+        base_url,
+        "null-src",
+        "doc.txt",
+        b"newer bytes".to_vec(),
+        "text/plain",
+    )
+    .await;
+
+    let copy = copy_object(
+        base_url,
+        "/null-src/doc.txt?versionId=null",
+        "null-dst",
+        "copy.txt",
+        vec![],
+    )
+    .await;
+    assert_eq!(copy.status(), 200);
+    assert_eq!(
+        get_bytes(base_url, "null-dst/copy.txt").await,
+        b"null bytes"
+    );
+}
+
+#[tokio::test]
 async fn copy_from_and_into_versioned_buckets_uses_version_ids() {
     let handle = start_server().await;
     let base_url: &str = &handle;

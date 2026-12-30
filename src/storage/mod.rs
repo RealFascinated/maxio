@@ -170,7 +170,32 @@ pub struct ObjectMeta {
     pub compressed_size: Option<u64>,
 }
 
+/// Names a version's payload file under `.versions/<name>/`. A null version has no id of its own,
+/// so it is named by `last_modified`, which keeps each null's file distinct from the shared
+/// `null.data` that would otherwise be overwritten. Callers pass the stored string, so every
+/// caller derives the same name from the same row.
+pub fn version_payload_name(version_id: Option<&str>, last_modified: &str) -> String {
+    match version_id {
+        Some(version_id) if version_id != "null" => version_id.to_string(),
+        _ => {
+            // Stored timestamps are always RFC 3339 (see `now_ts`), so a parse failure means
+            // a corrupt row; panicking beats naming two nulls the same.
+            let micros = chrono::DateTime::parse_from_rfc3339(last_modified)
+                .expect("object last_modified is RFC 3339")
+                .timestamp_micros();
+            format!("null-{micros}")
+        }
+    }
+}
+
 impl ObjectMeta {
+    /// Names this version's payload file under `.versions/<name>/`. A null version has no id of
+    /// its own, so it is named by `last_modified`, which keeps each null's file distinct from
+    /// the shared `null.data` that would otherwise be overwritten.
+    pub fn version_file_id(&self) -> String {
+        version_payload_name(self.version_id.as_deref(), &self.last_modified)
+    }
+
     /// Whether a payload file of `len` bytes belongs to this object.
     ///
     /// `compressed_size` is recorded before the file is swapped, so until the swap lands

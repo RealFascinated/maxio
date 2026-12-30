@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use maxio::db::repos::KeyWrite;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
 use maxio::storage::{
-    MetadataStore, ObjectStorage, PgMetadataStore, Storage, StorageError, VersioningState,
+    MetadataStore, ObjectMeta, ObjectStorage, PgMetadataStore, Storage, StorageError,
+    VersioningState,
 };
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -22,6 +24,8 @@ const KEY: &str = "obj.txt";
 /// A storage stack over a fresh database, with the row-write fault plan attached.
 struct Fixture {
     storage: Arc<dyn Storage>,
+    meta: Arc<dyn MetadataStore>,
+    data_dir: PathBuf,
     plan: Arc<FaultPlan>,
     _tmp: TempDir,
 }
@@ -66,7 +70,7 @@ async fn fixture(writeback: bool) -> Fixture {
     );
     cache.clone().spawn_scan_task();
     let blobs = BlobStorage::new(&data_dir).await.unwrap().with_cache(cache);
-    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, Arc::clone(&meta)));
     storage
         .create_bucket(&maxio::storage::BucketMeta {
             name: BUCKET.to_string(),
@@ -85,6 +89,8 @@ async fn fixture(writeback: bool) -> Fixture {
         .unwrap();
     Fixture {
         storage,
+        meta,
+        data_dir: PathBuf::from(data_dir),
         plan,
         _tmp: tmp,
     }
@@ -333,6 +339,106 @@ async fn failed_part_row_write_keeps_previous_part() {
         .unwrap();
 
     assert_eq!(read(storage, KEY).await, b"aaaa");
+}
+
+/// Where the blob layer keeps `KEY`'s version payload named `file_id` in `fixture`'s data dir.
+fn version_file(fixture: &Fixture, file_id: &str) -> PathBuf {
+    fixture
+        .data_dir
+        .join("buckets")
+        .join(BUCKET)
+        .join(".versions")
+        .join(KEY)
+        .join(format!("{file_id}.data"))
+}
+
+#[tokio::test]
+async fn deleting_latest_version_promotes_null_with_its_bytes() {
+    const LATEST_ID: &str = "9999999999999999-00000001";
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Suspended)
+            .await
+            .unwrap();
+        put(storage, KEY, b"null bytes").await.unwrap();
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+
+        let null_meta = fixture
+            .meta
+            .get_object_version_meta(BUCKET, KEY, "null")
+            .await
+            .unwrap();
+        let null_path = version_file(&fixture, &null_meta.version_file_id());
+        std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+        std::fs::write(&null_path, b"null bytes").unwrap();
+
+        // A newer version demotes the null row. A normal PUT does not do that until the write path
+        // keeps null rows, so the commit is written directly.
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        let latest = ObjectMeta {
+            version_id: Some(LATEST_ID.to_string()),
+            size: 13,
+            ..null_meta
+        };
+        fixture
+            .meta
+            .commit_key_write(BUCKET, KeyWrite::Version(&latest))
+            .await
+            .unwrap();
+        std::fs::write(version_file(&fixture, LATEST_ID), b"current bytes").unwrap();
+
+        storage
+            .delete_object_version(BUCKET, KEY, LATEST_ID)
+            .await
+            .unwrap();
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+        assert_eq!(read(storage, KEY).await, b"null bytes");
+        // Promotion restores the payload file, so the flat file holds the null's bytes too.
+        let flat_path = fixture.data_dir.join("buckets").join(BUCKET).join(KEY);
+        assert_eq!(std::fs::read(flat_path).unwrap(), b"null bytes");
+    }
+}
+
+#[tokio::test]
+async fn deleting_null_current_keeps_promoted_bytes_after_background_unlink() {
+    // Several keys per fixture give the write-back unlink task more chances to run late.
+    const ROUNDS: usize = 10;
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let mut keys = Vec::new();
+        for round in 0..ROUNDS {
+            let key = format!("{KEY}-{round}");
+            storage
+                .set_versioning_state(BUCKET, VersioningState::Enabled)
+                .await
+                .unwrap();
+            put(storage, &key, b"one").await.unwrap();
+            storage
+                .set_versioning_state(BUCKET, VersioningState::Suspended)
+                .await
+                .unwrap();
+            put(storage, &key, b"null bytes").await.unwrap();
+            storage.drain_publish_tasks(Duration::from_secs(10)).await;
+
+            storage
+                .delete_object_version(BUCKET, &key, "null")
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+        // The write-back unlink runs in a spawned task, so give it time to finish.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for key in &keys {
+            assert_eq!(read(storage, key).await, b"one", "key {key}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -646,8 +752,11 @@ async fn multipart_repeated_complete_returns_same_result_without_new_version() {
 
         assert_eq!(second.etag, first.etag, "writeback={writeback}");
         assert_eq!(second.version_id, first.version_id, "writeback={writeback}");
-        let versions = storage.list_object_versions(BUCKET, KEY).await.unwrap();
-        assert_eq!(versions.len(), 1, "writeback={writeback}");
+        let versions = storage
+            .list_object_versions_page(BUCKET, KEY, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(versions.items.len(), 1, "writeback={writeback}");
     }
 }
 
@@ -705,6 +814,136 @@ async fn multipart_abort_racing_complete_has_one_winner() {
             "writeback={writeback}: complete={:?} abort={:?}",
             completed.err(),
             aborted
+        );
+    }
+}
+
+/// Names of the payload files kept for `KEY` in `fixture`'s data dir, sorted.
+fn version_file_names(fixture: &Fixture) -> Vec<String> {
+    let versions_dir = fixture
+        .data_dir
+        .join("buckets")
+        .join(BUCKET)
+        .join(".versions")
+        .join(KEY);
+    let mut names: Vec<String> = std::fs::read_dir(versions_dir)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn failed_versioned_commit_keeps_old_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        let files_before = version_file_names(&fixture);
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(put(storage, KEY, b"bbbbbbbb").await.is_err());
+
+        assert_eq!(read(storage, KEY).await, b"aaaa", "writeback={writeback}");
+        assert_eq!(
+            version_file_names(&fixture),
+            files_before,
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_reply_versioned_commit_keeps_version_file() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+
+        put(storage, KEY, b"bbbbbbbb").await.unwrap();
+
+        let current = fixture.meta.get_object_meta(BUCKET, KEY).await.unwrap();
+        let file_id = current.version_id.unwrap();
+        assert_eq!(
+            std::fs::read(version_file(&fixture, &file_id)).unwrap(),
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+        assert_eq!(
+            read(storage, KEY).await,
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_keeps_the_null_version() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        put(storage, KEY, b"aaaa").await.unwrap();
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        let (upload_id, etag) = upload_first_part(storage, b"cccccccc").await;
+
+        storage
+            .complete_multipart_upload(BUCKET, KEY, &upload_id, &[(1, etag)])
+            .await
+            .unwrap();
+
+        let null_meta = fixture
+            .meta
+            .get_object_version_meta(BUCKET, KEY, "null")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(version_file(&fixture, &null_meta.version_file_id())).unwrap(),
+            b"aaaa",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_delete_marker_commit_keeps_the_object() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        let files_before = version_file_names(&fixture);
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(storage.delete_object(BUCKET, KEY).await.is_err());
+
+        assert_eq!(read(storage, KEY).await, b"aaaa", "writeback={writeback}");
+        assert_eq!(
+            version_file_names(&fixture),
+            files_before,
+            "writeback={writeback}"
         );
     }
 }

@@ -1,5 +1,6 @@
 use clap::Args;
 use std::env;
+use std::time::Duration;
 
 fn first_env_value(keys: &[&str]) -> Option<String> {
     keys.iter()
@@ -84,7 +85,7 @@ pub struct Config {
     #[arg(
         long,
         env = "MAXIO_OBJECT_READ_CACHE_MAX_ENTRIES",
-        default_value = "262144"
+        default_value = "524288"
     )]
     pub object_read_cache_max_entries: usize,
 
@@ -129,11 +130,15 @@ pub struct Config {
     pub db_prepared_statement_cache: bool,
 }
 
+/// How long a pool checkout waits for a free connection before failing.
+const DB_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Postgres pool tuning passed to [`crate::db::create_pool`].
 #[derive(Debug, Clone, Copy)]
 pub struct PoolSettings {
     pub max_size: u32,
     pub prepared_statement_cache: bool,
+    pub wait_timeout: Duration,
 }
 
 impl Default for PoolSettings {
@@ -141,6 +146,7 @@ impl Default for PoolSettings {
         Self {
             max_size: 16,
             prepared_statement_cache: true,
+            wait_timeout: DB_POOL_WAIT_TIMEOUT,
         }
     }
 }
@@ -150,6 +156,7 @@ impl From<&Config> for PoolSettings {
         Self {
             max_size: config.db_pool_size,
             prepared_statement_cache: config.db_prepared_statement_cache,
+            wait_timeout: DB_POOL_WAIT_TIMEOUT,
         }
     }
 }
@@ -167,7 +174,7 @@ pub struct MemoryCacheLimits {
 impl Default for MemoryCacheLimits {
     fn default() -> Self {
         Self {
-            object_read_max_entries: 262_144,
+            object_read_max_entries: 524_288,
             bucket_max_entries: 10_000,
             multipart_max_entries: 32_768,
             signing_key_max_entries: 10_000,

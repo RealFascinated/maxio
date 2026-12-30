@@ -1,4 +1,4 @@
-use super::cache::{CacheLayer, PublishPin};
+use super::cache::{CacheLayer, PublishPin, is_copy, stamp_mtime};
 use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
@@ -247,13 +247,30 @@ impl BlobStorage {
         }
     }
 
-    /// Locates the payload file and returns it with its length on disk.
+    /// Locates the payload file and returns it with its length on disk. In a versioned bucket
+    /// the object's version file wins over the cache and the flat file: it is never rewritten,
+    /// while a crash can leave the flat file holding bytes from a write that never committed.
     async fn resolve_read_path(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
+        versioned: bool,
     ) -> Result<(PathBuf, u64), StorageError> {
+        if versioned && !key.ends_with('/') {
+            let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
+            match fs::metadata(&version_path).await {
+                Ok(m) if meta.accepts_stored_len(m.len()) => {
+                    return Ok(self
+                        .resolve_version_read_path(bucket, key, meta, version_path, &m)
+                        .await);
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+
         if let Some(cache) = &self.cache {
             let cache_path = cache.object_path(bucket, key);
             match fs::metadata(&cache_path).await {
@@ -290,6 +307,50 @@ impl BlobStorage {
         }
 
         Ok((data_path, len))
+    }
+
+    /// Serves a versioned object from its cache file when that file is a copy of the version
+    /// file (same length and mtime). Otherwise the version file is served.
+    ///
+    /// The cache holds the key's current object, and `meta` may already have been replaced by a
+    /// newer write. So the cache is only refilled from the object file, and only while that file
+    /// is a copy of this version. Filling from the version file could cache old bytes under a
+    /// newer null object of the same size, whose reads check nothing but the length.
+    async fn resolve_version_read_path(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        version_path: PathBuf,
+        version_meta: &std::fs::Metadata,
+    ) -> (PathBuf, u64) {
+        let version_len = version_meta.len();
+        let Some(cache) = &self.cache else {
+            return (version_path, version_len);
+        };
+        let cache_path = cache.object_path(bucket, key);
+        match fs::metadata(&cache_path).await {
+            Ok(cache_meta)
+                if meta.accepts_stored_len(cache_meta.len())
+                    && is_copy(&cache_meta, version_meta) =>
+            {
+                cache.record_read_hit(bucket, key, cache_meta.len()).await;
+                return (cache_path, cache_meta.len());
+            }
+            // Other stat errors leave the cache alone. A missing or mismatched entry is dropped
+            // unless dirty or publishing, and only a dropped entry is refilled.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => {
+                let object_path = self.object_path(bucket, key);
+                let is_current = fs::metadata(&object_path)
+                    .await
+                    .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
+                if is_current && cache.discard_stale_entry(bucket, key).await {
+                    cache.fill_in_background(bucket, key, object_path);
+                }
+            }
+        }
+        (version_path, version_len)
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
@@ -615,20 +676,24 @@ impl BlobStorage {
         remove_file_if_exists(path).await
     }
 
+    /// Opens the current object's bytes. `versioned` is true when the bucket is not Unversioned,
+    /// which makes the object's version file its authoritative payload.
     pub async fn open_object(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        match self.try_open_object(bucket, key, meta).await {
+        match self.try_open_object(bucket, key, meta, versioned).await {
             Err(error) if self.cache_file_vanished(&error) => {
-                self.try_open_object(bucket, key, meta).await
+                self.try_open_object(bucket, key, meta, versioned).await
             }
             opened => opened,
         }
     }
 
+    /// Range variant of `open_object`; `versioned` has the same meaning.
     pub async fn open_object_range(
         &self,
         bucket: &str,
@@ -636,13 +701,14 @@ impl BlobStorage {
         meta: &ObjectMeta,
         offset: u64,
         length: u64,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
         match self
-            .try_open_object_range(bucket, key, meta, offset, length)
+            .try_open_object_range(bucket, key, meta, offset, length, versioned)
             .await
         {
             Err(error) if self.cache_file_vanished(&error) => {
-                self.try_open_object_range(bucket, key, meta, offset, length)
+                self.try_open_object_range(bucket, key, meta, offset, length, versioned)
                     .await
             }
             opened => opened,
@@ -661,8 +727,9 @@ impl BlobStorage {
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta).await?;
+        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(&obj_path, len, meta.size, 0, meta.size).await;
@@ -682,8 +749,9 @@ impl BlobStorage {
         meta: &ObjectMeta,
         offset: u64,
         length: u64,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta).await?;
+        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(&obj_path, len, meta.size, offset, length).await;
@@ -722,6 +790,16 @@ impl BlobStorage {
             cache.remove_entry(bucket, key).await;
             let cache_path = cache.object_path(bucket, key);
             let _ = remove_file_if_exists(&cache_path).await;
+            if cleanup_parents {
+                let cache_bucket_dir = cache.buckets_dir().join(bucket);
+                if let Some(cache_parent) = cache_path.parent() {
+                    remove_emptied_ancestors(
+                        HashSet::from([cache_parent.to_path_buf()]),
+                        &cache_bucket_dir,
+                    )
+                    .await;
+                }
+            }
         }
 
         if writeback {
@@ -1017,6 +1095,80 @@ impl BlobStorage {
         format!("{:016}-{:08x}", micros, rand_suffix)
     }
 
+    /// Makes `destination` hold the same bytes as `source`, which stays in place. A buckets-dir
+    /// source is hard-linked, so afterwards both names share one inode and neither may be written
+    /// in place. Any other source (the cache dir, which `populate_from_data` rewrites in place) is
+    /// copied. The destination is replaced by a rename, so a failure leaves it as it was. `bucket`
+    /// names the directory the temp file lives in, where the temp sweep looks.
+    pub async fn link_payload(
+        &self,
+        bucket: &str,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        let source_is_linkable = source.starts_with(&self.buckets_dir);
+        if source_is_linkable {
+            let destination_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+            match retry_after_creating_dir(destination_dir, Some(source), || {
+                fs::hard_link(source, destination)
+            })
+            .await
+            {
+                Ok(()) => {
+                    self.record_drive_write();
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StorageError::Io(error));
+                }
+                // The destination exists, or hard links are unsupported: replace it via a temp.
+                Err(_) => {}
+            }
+        }
+
+        // Dropped on any early return, and also after a successful rename: the path is gone then,
+        // or it is the destination's own inode, which rename leaves alone when both names match.
+        let temp = TempPathGuard::new(temp_payload_path(&self.buckets_dir, bucket));
+        let temp_dir = temp.path.parent().unwrap_or_else(|| Path::new("."));
+        let linked = source_is_linkable
+            && retry_after_creating_dir(temp_dir, Some(source), || {
+                fs::hard_link(source, &temp.path)
+            })
+            .await
+            .is_ok();
+        if linked {
+            // The temp shares the source's inode, whose mtime may be old enough for the temp
+            // sweep to remove it mid-publish. Stamp it as in use (a failure here is harmless).
+            if let Err(error) = std::fs::File::open(&temp.path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+            {
+                tracing::warn!(
+                    "failed to stamp {} as recent: {}",
+                    temp.path.display(),
+                    error
+                );
+            }
+        } else {
+            retry_after_creating_dir(temp_dir, Some(source), || fs::copy(source, &temp.path))
+                .await?;
+            // The copy must keep its source's mtime, which the read cache compares to tell a copy.
+            let source_modified = fs::metadata(source)
+                .await
+                .and_then(|source_meta| source_meta.modified())
+                .map_err(StorageError::Io)?;
+            stamp_mtime(&temp.path, source_modified).map_err(StorageError::Io)?;
+        }
+        let destination_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(destination_dir, Some(&temp.path), || {
+            fs::rename(&temp.path, destination)
+        })
+        .await?;
+        self.record_drive_write();
+        Ok(())
+    }
+
+    /// Stores the current payload at `data_path` as the version's file. Folder keys have no
+    /// payload, and their version path is shared with the sibling object, so nothing is written.
     pub async fn archive_version(
         &self,
         bucket: &str,
@@ -1024,20 +1176,82 @@ impl BlobStorage {
         version_id: &str,
         data_path: &Path,
     ) -> Result<(), StorageError> {
-        let ver_dir = self.versions_dir(bucket, key);
+        if key.ends_with('/') {
+            return Ok(());
+        }
         let ver_data = self.version_data_path(bucket, key, version_id);
-        retry_after_creating_dir(&ver_dir, Some(data_path), || fs::copy(data_path, &ver_data))
-            .await?;
-        self.record_drive_write();
-        Ok(())
+        self.link_payload(bucket, data_path, &ver_data).await
     }
 
+    /// Keeps the bytes of `current`, the object's current row, under the file name its version
+    /// uses, so the flat file can be replaced without losing them. An existing file whose length
+    /// fits the row is left alone. A non-canonical key only creates a missing file, since its
+    /// version directory is shared with the canonical key. Folder keys have no payload. When the
+    /// bytes are already gone there is nothing to keep, so the caller may still replace the object.
+    pub async fn preserve_current_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return Ok(());
+        }
+        let ver_data = self.version_data_path(bucket, key, &current.version_file_id());
+        match fs::metadata(&ver_data).await {
+            Ok(existing) => {
+                if current.accepts_stored_len(existing.len()) || !is_canonical_key(key) {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StorageError::Io(error)),
+        }
+        let Some(source) = self.current_payload_source(bucket, key, current).await? else {
+            tracing::warn!(
+                bucket,
+                key,
+                "current payload is missing, no version file kept"
+            );
+            return Ok(());
+        };
+        self.link_payload(bucket, &source, &ver_data).await
+    }
+
+    /// The file holding the current object's bytes: its cache file in writeback mode, else the
+    /// flat file. A write-through cache file can be partial, so it is never a source. `None` when
+    /// no file fits the row.
+    async fn current_payload_source(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<Option<PathBuf>, StorageError> {
+        if let Some(cache) = &self.cache
+            && cache.writeback()
+        {
+            let cache_path = cache.object_path(bucket, key);
+            if stored_len_matches(&cache_path, current).await? {
+                return Ok(Some(cache_path));
+            }
+        }
+        let flat_path = self.object_path(bucket, key);
+        Ok(stored_len_matches(&flat_path, current)
+            .await?
+            .then_some(flat_path))
+    }
+
+    /// Removes a version's payload file. A folder key is a no-op: its version path belongs to
+    /// the sibling object, so removing it would destroy that object's version.
     pub async fn unlink_version_blobs(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
     ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return Ok(());
+        }
         let _ = fs::remove_file(self.version_data_path(bucket, key, version_id)).await;
         let ver_dir = self.versions_dir(bucket, key);
         let _ = fs::remove_dir(&ver_dir).await;
@@ -1060,6 +1274,10 @@ impl BlobStorage {
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let mut handles = Vec::with_capacity(pairs.len());
         for (key, version_id) in pairs {
+            // Folder keys share their version path with the sibling object (see `unlink_version_blobs`).
+            if key.ends_with('/') {
+                continue;
+            }
             let permit = sem
                 .clone()
                 .acquire_owned()
@@ -1102,6 +1320,9 @@ impl BlobStorage {
         offset: u64,
         length: u64,
     ) -> Result<ByteStream, StorageError> {
+        if key.ends_with('/') {
+            return Ok(Box::pin(tokio::io::empty()));
+        }
         let ver_data_path = self.version_data_path(bucket, key, version_id);
         let len = fs::metadata(&ver_data_path)
             .await
@@ -1126,19 +1347,29 @@ impl BlobStorage {
         )))
     }
 
-    /// Opens the stored file a copy of `meta` reads, with its metadata. A versioned source reads
-    /// its version's file. Otherwise, under write-back, the cache file is used when its length
-    /// fits `meta` (it may hold the only copy of a dirty object); else the flat file. `None` when
-    /// no candidate exists.
+    /// Opens the stored file a copy of `meta` reads, with its metadata. An explicit version reads
+    /// only its version file. A current object in a versioned bucket reads its version file when
+    /// the length fits, as `resolve_read_path` does. Otherwise, under write-back, the cache file is
+    /// used when its length fits `meta` (it may hold the only copy of a dirty object); else the
+    /// flat file. `None` when no candidate exists.
     pub async fn open_stored_for_copy(
         &self,
         bucket: &str,
         key: &str,
         version_id: Option<&str>,
+        versioned: bool,
         meta: &ObjectMeta,
     ) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
-        if let Some(version_id) = version_id {
-            return open_file_if_present(&self.version_data_path(bucket, key, version_id)).await;
+        let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
+        if version_id.is_some() {
+            return open_file_if_present(&version_path).await;
+        }
+        if versioned {
+            if let Some((file, file_metadata)) = open_file_if_present(&version_path).await? {
+                if meta.accepts_stored_len(file_metadata.len()) {
+                    return Ok(Some((file, file_metadata)));
+                }
+            }
         }
         if let Some(cache) = self.cache.as_ref().filter(|cache| cache.writeback()) {
             if let Some((file, file_metadata)) =
@@ -1158,11 +1389,17 @@ impl BlobStorage {
         key: &str,
         version_id: &str,
     ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return self.write_folder_marker(bucket, key).await;
+        }
+        // Held until the cached copy is repopulated, so a publish cannot race the relink.
+        let _pin = self.pin_cached_object(bucket, key);
+        if let Some(cache) = &self.cache {
+            cache.discard_entry(bucket, key).await;
+        }
         let ver_data = self.version_data_path(bucket, key, version_id);
         let obj_path = self.object_path(bucket, key);
-        let obj_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
-        retry_after_creating_dir(obj_dir, Some(&ver_data), || fs::copy(&ver_data, &obj_path))
-            .await?;
+        self.link_payload(bucket, &ver_data, &obj_path).await?;
         if let Some(cache) = &self.cache {
             let size = fs::metadata(&obj_path)
                 .await
@@ -1340,6 +1577,15 @@ async fn open_file_if_present(
     Ok(Some((file, metadata)))
 }
 
+/// Whether the file at `path` exists with a length that `meta` accepts. A missing file is `false`.
+async fn stored_len_matches(path: &Path, meta: &ObjectMeta) -> Result<bool, StorageError> {
+    match fs::metadata(path).await {
+        Ok(file) => Ok(meta.accepts_stored_len(file.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StorageError::Io(error)),
+    }
+}
+
 /// Returns a fresh temp path for a payload of `bucket` under `buckets_base`. Temps live in the
 /// bucket's `.uploads` rather than beside their final key so the sweep finds leftovers at any
 /// key depth. Pure path arithmetic: nothing is created until the caller writes the temp.
@@ -1438,7 +1684,7 @@ where
 
 /// Removes its temp file on drop unless disarmed by a publish that moved the file into place.
 pub struct TempPathGuard {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     armed: bool,
 }
 
@@ -1569,12 +1815,19 @@ fn swap_over_previous(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(StorageError::Io(error)),
     };
-    // A directory is not a previous file; moving it aside would silently relocate it.
-    if existing.as_ref().is_some_and(|metadata| metadata.is_dir()) {
-        return Err(StorageError::Io(std::io::Error::from(
-            std::io::ErrorKind::IsADirectory,
-        )));
-    }
+    // A directory is not a previous file; moving it aside would silently relocate it. Only an
+    // emptied folder tree (left by a delete or a crash) is cleared so the file can take its name.
+    let existing = match existing {
+        Some(metadata) if metadata.is_dir() => {
+            if !remove_empty_directory_tree(&final_path) {
+                return Err(StorageError::Io(std::io::Error::from(
+                    std::io::ErrorKind::IsADirectory,
+                )));
+            }
+            None
+        }
+        other => other,
+    };
     if existing.is_none() {
         retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
             std::fs::rename(&temp.path, &final_path)
@@ -1599,6 +1852,27 @@ fn swap_over_previous(
     .map_err(StorageError::Io)?;
     temp.disarm();
     Ok(published)
+}
+
+/// Removes `directory` and its subfolders bottom-up, but only when none of them holds a file.
+/// Returns `false` as soon as anything is left, so the caller keeps the folder and its contents.
+/// Subfolders emptied before a file is found are removed too, which loses nothing.
+fn remove_empty_directory_tree(directory: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() || !remove_empty_directory_tree(&entry.path()) {
+            return false;
+        }
+    }
+    std::fs::remove_dir(directory).is_ok()
 }
 
 /// Keeps a copy of the current file at `backup_path` so an uncommitted publish can restore it. A
