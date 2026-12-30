@@ -7,12 +7,14 @@ use axum::{
 use futures::TryStreamExt;
 
 use crate::server::AppState;
+use crate::storage::batch_delete_keys;
 use crate::storage::checksum::DeclaredDigests;
 
 use super::access::{console_bucket_check, console_object_check};
 use super::error::{ConsoleError, storage_error_response};
 use super::service::{
-    ConsoleService, PresignContext, folder_delete_stats, normalize_folder_prefix,
+    CONSOLE_DELETE_BATCH, PresignContext, delete_object, ensure_bucket, folder_delete_stats,
+    get_object, normalize_folder_prefix, preserve_empty_parent_folder_after_object_delete,
 };
 use super::session::{ConsoleSession, session_signing_credentials};
 use super::types::{
@@ -53,10 +55,7 @@ pub async fn list_objects(
         return resp.into_response();
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
@@ -113,10 +112,7 @@ pub async fn upload_object(
         return resp.into_response();
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
@@ -168,7 +164,6 @@ pub async fn get_object_handler(
         Err(e) => return e.into_response(),
     };
     let action = match &op {
-        ObjectGetOp::Presign { .. } => "s3:GetObject",
         ObjectGetOp::DownloadVersion { .. } => "s3:GetObjectVersion",
         _ => "s3:GetObject",
     };
@@ -176,10 +171,7 @@ pub async fn get_object_handler(
         return resp.into_response();
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
@@ -198,7 +190,7 @@ pub async fn get_object_handler(
         None
     };
 
-    match svc.get_object(&bucket, &key, op, presign).await {
+    match get_object(state.storage.as_ref(), &bucket, &key, op, presign).await {
         Ok(result) => result.into_response(&key),
         Err(e) => map_get_storage_error(e),
     }
@@ -210,10 +202,7 @@ pub async fn delete_object_handler(
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<ObjectDeleteQuery>,
 ) -> impl IntoResponse {
-    let op = match ObjectDeleteOp::from_query(&params) {
-        Ok(op) => op,
-        Err(e) => return e.into_response(),
-    };
+    let op = ObjectDeleteOp::from_query(&params);
     let action = match &op {
         ObjectDeleteOp::Version { .. } => "s3:DeleteObjectVersion",
         ObjectDeleteOp::Current => "s3:DeleteObject",
@@ -222,16 +211,19 @@ pub async fn delete_object_handler(
         return resp.into_response();
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
-    match svc.delete_object(&bucket, &key, op).await {
+    match delete_object(state.storage.as_ref(), &bucket, &key, op).await {
         Ok(()) => {
-            if let Err(e) = svc.preserve_parent_folder(&bucket, &key).await {
+            if let Err(e) = preserve_empty_parent_folder_after_object_delete(
+                state.storage.as_ref(),
+                &bucket,
+                &key,
+            )
+            .await
+            {
                 return storage_error_response(e);
             }
             (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
@@ -273,20 +265,22 @@ pub async fn delete_objects_api(
         }
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
-    let outcome = match svc.batch_delete(&bucket, &keys).await {
-        Ok(outcome) => outcome,
-        Err(e) => return storage_error_response(e),
-    };
+    let outcome =
+        match batch_delete_keys(state.storage.as_ref(), &bucket, &keys, CONSOLE_DELETE_BATCH).await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => return storage_error_response(e),
+        };
 
     for key in &outcome.succeeded {
-        if let Err(e) = svc.preserve_parent_folder(&bucket, key).await {
+        if let Err(e) =
+            preserve_empty_parent_folder_after_object_delete(state.storage.as_ref(), &bucket, key)
+                .await
+        {
             return storage_error_response(e);
         }
     }
@@ -370,10 +364,7 @@ pub async fn preview_folder_delete(
         }
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
@@ -409,10 +400,7 @@ pub async fn delete_folder(
         return resp.into_response();
     }
 
-    let svc = ConsoleService {
-        storage: state.storage.as_ref(),
-    };
-    if let Err(e) = svc.ensure_bucket(&bucket).await {
+    if let Err(e) = ensure_bucket(state.storage.as_ref(), &bucket).await {
         return storage_error_response(e);
     }
 
@@ -422,19 +410,13 @@ pub async fn delete_folder(
             Err(e) => return storage_error_response(e),
         };
 
-    if objects.is_empty() {
-        return (
-            StatusCode::OK,
-            Json(serde_json::json!({"ok": true, "deleted": 0})),
-        )
-            .into_response();
-    }
-
     let keys: Vec<String> = objects.into_iter().map(|obj| obj.key).collect();
-    let outcome = match svc.batch_delete(&bucket, &keys).await {
-        Ok(outcome) => outcome,
-        Err(e) => return storage_error_response(e),
-    };
+    let outcome =
+        match batch_delete_keys(state.storage.as_ref(), &bucket, &keys, CONSOLE_DELETE_BATCH).await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => return storage_error_response(e),
+        };
 
     (
         StatusCode::OK,

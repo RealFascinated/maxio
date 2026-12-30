@@ -1,14 +1,15 @@
 use crate::iam::types::{IamUser, KeyStatus, ManagedPolicy};
 
+/// Response body for an IAM action that returns no result, e.g. `DeleteUserResponse`.
+pub fn empty_response(name: &str) -> String {
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><{name}/>")
+}
+
 pub fn create_user_response(user: &IamUser) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateUserResponse><CreateUserResult><User><UserId>{}</UserId><UserName>{}</UserName></User></CreateUserResult></CreateUserResponse>",
         user.user_id, user.username
     )
-}
-
-pub fn delete_user_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteUserResponse/>".into()
 }
 
 pub fn get_user_response(user: &IamUser) -> String {
@@ -39,14 +40,6 @@ pub fn create_access_key_response(access_key_id: &str, secret_access_key: &str) 
     )
 }
 
-pub fn delete_access_key_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteAccessKeyResponse/>".into()
-}
-
-pub fn update_access_key_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><UpdateAccessKeyResponse/>".into()
-}
-
 pub fn list_access_keys_response(user: &IamUser) -> String {
     let mut members = String::new();
     for k in &user.access_keys {
@@ -65,19 +58,11 @@ pub fn list_access_keys_response(user: &IamUser) -> String {
     )
 }
 
-pub fn put_user_policy_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PutUserPolicyResponse/>".into()
-}
-
 pub fn get_user_policy_response(document: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><GetUserPolicyResponse><GetUserPolicyResult><PolicyDocument>{}</PolicyDocument></GetUserPolicyResult></GetUserPolicyResponse>",
         quick_xml::escape::escape(document)
     )
-}
-
-pub fn delete_user_policy_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteUserPolicyResponse/>".into()
 }
 
 pub fn list_user_policies_response(user: &IamUser) -> String {
@@ -96,10 +81,6 @@ pub fn create_policy_response(policy: &ManagedPolicy) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreatePolicyResponse><CreatePolicyResult><Policy><PolicyId>{}</PolicyId><PolicyName>{}</PolicyName><Arn>{}</Arn></Policy></CreatePolicyResult></CreatePolicyResponse>",
         policy.policy_id, policy.policy_name, policy.arn
     )
-}
-
-pub fn delete_policy_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeletePolicyResponse/>".into()
 }
 
 pub fn get_policy_response(policy: &ManagedPolicy, document: &str) -> String {
@@ -123,14 +104,6 @@ pub fn list_policies_response(policies: &[ManagedPolicy]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListPoliciesResponse><ListPoliciesResult><Policies>{}</Policies></ListPoliciesResult></ListPoliciesResponse>",
         members
     )
-}
-
-pub fn attach_user_policy_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><AttachUserPolicyResponse/>".into()
-}
-
-pub fn detach_user_policy_response() -> String {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DetachUserPolicyResponse/>".into()
 }
 
 pub fn list_attached_user_policies_response(user: &IamUser) -> String {
