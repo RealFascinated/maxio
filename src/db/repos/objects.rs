@@ -54,15 +54,30 @@ pub async fn upsert_object(
     Ok(())
 }
 
-/// Writes the object row and the side rows it supplies, replacing the previous object under the key.
-/// Side rows the new object does not supply are cleared in the same transaction, so an overwrite
-/// never keeps the old tags, ACL or checksum.
+/// Writes the object row and the side rows it supplies in a transaction of its own. Callers that
+/// already hold a transaction use `upsert_object_in_transaction` instead.
 pub(super) async fn do_upsert_object(
     conn: &mut diesel_async::AsyncPgConnection,
     bucket_id: Uuid,
     meta: &ObjectMeta,
     last_modified: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), StorageError> {
+    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+        upsert_object_in_transaction(conn, bucket_id, meta, last_modified).await
+    })
+    .await
+    .map_err(db_err)
+}
+
+/// The body of `do_upsert_object`, run on an open transaction. Side rows the new object does not
+/// supply are cleared in that transaction, so an overwrite never keeps the old tags, ACL or
+/// checksum. Running it inside the caller's transaction avoids a nested savepoint.
+pub(super) async fn upsert_object_in_transaction(
+    conn: &mut diesel_async::AsyncPgConnection,
+    bucket_id: Uuid,
+    meta: &ObjectMeta,
+    last_modified: chrono::DateTime<chrono::Utc>,
+) -> Result<(), diesel::result::Error> {
     let values = (
         objects::id.eq(Uuid::now_v7()),
         objects::bucket_id.eq(bucket_id),
@@ -93,30 +108,26 @@ pub(super) async fn do_upsert_object(
         objects::compressed_size.eq(meta.compressed_size.map(|s| s as i64)),
     );
 
-    conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-        let object_id: Uuid = diesel::insert_into(objects::table)
-            .values(values)
-            .on_conflict((objects::bucket_id, objects::key))
-            .do_update()
-            .set(update)
-            .returning(objects::id)
-            .get_result(conn)
-            .await?;
-        // After the upsert: its row lock keeps a concurrent writer of this key from adding side
-        // rows between the clear and the commit.
-        clear_object_side_rows(conn, &[(bucket_id, meta.key.as_str())]).await?;
-        insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
-        insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
-        insert_object_checksum(
-            conn,
-            object_id,
-            meta.checksum_algorithm,
-            meta.checksum_value.as_deref(),
-        )
-        .await
-    })
+    let object_id: Uuid = diesel::insert_into(objects::table)
+        .values(values)
+        .on_conflict((objects::bucket_id, objects::key))
+        .do_update()
+        .set(update)
+        .returning(objects::id)
+        .get_result(conn)
+        .await?;
+    // After the upsert: its row lock keeps a concurrent writer of this key from adding side
+    // rows between the clear and the commit.
+    clear_object_side_rows(conn, &[(bucket_id, meta.key.as_str())]).await?;
+    insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
+    insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
+    insert_object_checksum(
+        conn,
+        object_id,
+        meta.checksum_algorithm,
+        meta.checksum_value.as_deref(),
+    )
     .await
-    .map_err(db_err)
 }
 
 /// Deletes the tag, ACL and checksum rows of each `(bucket_id, key)` target in one statement.

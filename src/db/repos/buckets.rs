@@ -462,13 +462,7 @@ pub async fn get_versioning_state(
     bucket: &str,
 ) -> Result<crate::storage::VersioningState, StorageError> {
     let entry = cached_entry(ctx, bucket).await?;
-    Ok(if entry.versioning {
-        crate::storage::VersioningState::Enabled
-    } else if entry.versioning_suspended {
-        crate::storage::VersioningState::Suspended
-    } else {
-        crate::storage::VersioningState::Unversioned
-    })
+    Ok(entry.versioning_state())
 }
 
 pub async fn set_versioning_state(

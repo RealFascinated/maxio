@@ -62,13 +62,13 @@ pub struct FaultyMetadataStore {
 }
 
 /// Runs `write` under `fault`. A lost reply still performs the write, so the row is committed.
-async fn apply_write_fault<Write, WriteFuture>(
+async fn apply_write_fault<Output, Write, WriteFuture>(
     fault: Option<WriteFault>,
     write: Write,
-) -> Result<(), StorageError>
+) -> Result<Output, StorageError>
 where
     Write: FnOnce() -> WriteFuture,
-    WriteFuture: Future<Output = Result<(), StorageError>>,
+    WriteFuture: Future<Output = Result<Output, StorageError>>,
 {
     match fault {
         None => write().await,
@@ -486,10 +486,6 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner.delete_object_tags(bucket, key).await
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        self.inner.insert_version(bucket, meta).await
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,
@@ -499,6 +495,14 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner
             .get_object_version_meta(bucket, key, version_id)
             .await
+    }
+
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<maxio::db::repos::ReplacedEntries, StorageError> {
+        self.inner.get_replaced_entries(bucket, key).await
     }
 
     async fn delete_object_version_meta(
@@ -516,16 +520,22 @@ impl MetadataStore for FaultyMetadataStore {
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError> {
+    ) -> Result<Vec<maxio::db::repos::DeletedVersion>, StorageError> {
         self.inner.delete_object_versions_batch(bucket, pairs).await
     }
 
-    async fn list_object_versions(
+    async fn commit_key_write(
         &self,
         bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        self.inner.list_object_versions(bucket, prefix).await
+        write: maxio::db::repos::KeyWrite<'_>,
+    ) -> Result<maxio::db::repos::CommitOutcome, StorageError> {
+        let fault = self.plan.object_upsert.lock().unwrap().take();
+        let target = if matches!(fault, Some(WriteFault::LoseReply)) {
+            &self.writer
+        } else {
+            &self.inner
+        };
+        apply_write_fault(fault, || target.commit_key_write(bucket, write)).await
     }
 
     async fn list_object_versions_page(
@@ -539,14 +549,6 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner
             .list_object_versions_page(bucket, prefix, key_marker, version_id_marker, max_keys)
             .await
-    }
-
-    async fn remove_current_object_meta(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        self.inner.remove_current_object_meta(bucket, key).await
     }
 
     async fn create_multipart_upload(

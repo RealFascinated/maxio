@@ -294,3 +294,45 @@ async fn test_delete_objects_untrimmed_keys_do_not_delete_neighbour() {
     let resp = s3_request("GET", &format!("{}/mybucket/a", base_url), vec![]).await;
     assert_eq!(resp.status(), 200, "key `a` must survive");
 }
+
+#[tokio::test]
+async fn test_delete_objects_batch_reports_a_null_delete_marker() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{base_url}/null-batch"), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/null-batch?versioning"),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/null-batch?versioning"),
+        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{base_url}/null-batch/obj.txt"),
+        b"v1".to_vec(),
+    )
+    .await;
+    // A delete while suspended writes a null delete marker.
+    s3_request("DELETE", &format!("{base_url}/null-batch/obj.txt"), vec![]).await;
+
+    let body =
+        br#"<Delete><Object><Key>obj.txt</Key><VersionId>null</VersionId></Object></Delete>"#;
+    let response = s3_request(
+        "POST",
+        &format!("{base_url}/null-batch?delete"),
+        body.to_vec(),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let xml = response.text().await.unwrap();
+    assert!(xml.contains("<DeleteMarker>true</DeleteMarker>"), "{xml}");
+    assert!(
+        xml.contains("<DeleteMarkerVersionId>null</DeleteMarkerVersionId>"),
+        "{xml}"
+    );
+}

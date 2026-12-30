@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::storage::blob::BlobStorage;
 use crate::storage::orphans;
-use crate::storage::{MetadataStore, PgMetadataStore};
+use crate::storage::{MetadataStore, ObjectStorage, PgMetadataStore};
 
 pub async fn run(
     delete: bool,
@@ -22,10 +22,10 @@ pub async fn run(
 
     for entry in &orphans {
         match &entry.source {
-            crate::db::repos::MetaBlobSource::Current => {
+            crate::db::repos::MetaBlobSource::Current { .. } => {
                 println!("{}/{}", entry.bucket, entry.key);
             }
-            crate::db::repos::MetaBlobSource::Version(version_id) => {
+            crate::db::repos::MetaBlobSource::Version { version_id, .. } => {
                 println!("{}/{}?versionId={}", entry.bucket, entry.key, version_id);
             }
         }
@@ -37,7 +37,8 @@ pub async fn run(
             pool,
             crate::config::MemoryCacheLimits::default(),
         ));
-        let removed = orphans::delete_orphaned_meta(meta.as_ref(), &orphans).await?;
+        let storage = ObjectStorage::new(BlobStorage::new(data_dir).await?, meta);
+        let removed = orphans::delete_orphaned_meta(&storage, cache_dir, &orphans).await?;
         println!("✓ deleted {removed} orphaned metadata row(s)");
     }
 

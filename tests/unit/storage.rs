@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
@@ -309,7 +309,7 @@ async fn new_oversized_test_cache(
 /// Reads `key` through the blob layer; a read miss fills the cache in the background.
 async fn read_blob(blobs: &BlobStorage, key: &str, size: u64) -> Vec<u8> {
     let mut stream = blobs
-        .open_object("bucket-a", key, &blob_meta(size))
+        .open_object("bucket-a", key, &blob_meta(size), false)
         .await
         .unwrap();
     let mut buf = Vec::new();
@@ -568,10 +568,10 @@ async fn blob_read_racing_a_cache_file_removal_serves_data_path() {
         });
         let meta = blob_meta(payload.len() as u64);
         let opened = if i % 2 == 0 {
-            blobs.open_object("bucket-a", &key, &meta).await
+            blobs.open_object("bucket-a", &key, &meta, false).await
         } else {
             blobs
-                .open_object_range("bucket-a", &key, &meta, 0, payload.len() as u64)
+                .open_object_range("bucket-a", &key, &meta, 0, payload.len() as u64, false)
                 .await
         };
         let mut bytes = Vec::new();
@@ -734,7 +734,7 @@ async fn blob_read_miss_populates_cache_and_records_metrics() {
 
     let object_meta = blob_meta(7);
     blobs
-        .open_object("bucket-a", "obj.txt", &object_meta)
+        .open_object("bucket-a", "obj.txt", &object_meta, false)
         .await
         .unwrap();
     wait_for_cache_file(
@@ -752,7 +752,7 @@ async fn blob_read_miss_populates_cache_and_records_metrics() {
     assert_eq!(disk.hits, 0);
 
     blobs
-        .open_object("bucket-a", "obj.txt", &object_meta)
+        .open_object("bucket-a", "obj.txt", &object_meta, false)
         .await
         .unwrap();
     let disk = metrics
@@ -808,7 +808,12 @@ async fn blob_stale_cache_file_is_skipped_for_read() {
         .with_cache(cache);
 
     let mut stream = blobs
-        .open_object("bucket-a", "obj.txt", &blob_meta(payload.len() as u64))
+        .open_object(
+            "bucket-a",
+            "obj.txt",
+            &blob_meta(payload.len() as u64),
+            false,
+        )
         .await
         .unwrap();
     let mut buf = Vec::new();
@@ -1194,7 +1199,7 @@ async fn assert_put_at_parent_name_after_delete(writeback: bool) {
         .with_cache(cache);
     put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
     blobs
-        .open_object("bucket", "p/a", &blob_meta(5))
+        .open_object("bucket", "p/a", &blob_meta(5), false)
         .await
         .unwrap();
     wait_for_cache_file(&cache_root.path().join("buckets/bucket/p/a"), b"first").await;
@@ -2054,6 +2059,101 @@ async fn publish_copies_previous_when_hard_links_fail() {
     assert!(!backup_path.exists(), "committed backup should be removed");
 }
 
+#[tokio::test]
+async fn restore_over_a_hard_linked_current_file_keeps_the_version_bytes() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"version bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "p/a");
+    let version_path = blobs.version_data_path("bucket", "p/a", "v1");
+    tokio::fs::create_dir_all(version_path.parent().unwrap())
+        .await
+        .unwrap();
+    std::fs::hard_link(&object_path, &version_path).unwrap();
+
+    blobs
+        .restore_current_from_version("bucket", "p/a", "v1")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(&object_path).await.unwrap(),
+        b"version bytes"
+    );
+    assert_eq!(
+        tokio::fs::read(&version_path).await.unwrap(),
+        b"version bytes"
+    );
+}
+
+#[tokio::test]
+async fn unlinking_a_folder_key_version_keeps_the_sibling_object_versions() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "a/b", b"object bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "a/b");
+    blobs
+        .archive_version("bucket", "a/b", "v1", &object_path)
+        .await
+        .unwrap();
+    let version_path = blobs.version_data_path("bucket", "a/b", "v1");
+
+    blobs
+        .unlink_version_blobs("bucket", "a/b/", "v1")
+        .await
+        .unwrap();
+    assert!(version_path.exists(), "single unlink removed the sibling");
+
+    blobs
+        .unlink_version_blobs_batch("bucket", &[("a/b/".to_string(), "v1".to_string())], 4)
+        .await
+        .unwrap();
+    assert!(version_path.exists(), "batch unlink removed the sibling");
+}
+
+#[tokio::test]
+async fn restore_keeps_the_version_file() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"version bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "p/a");
+    blobs
+        .archive_version("bucket", "p/a", "v1", &object_path)
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"newer bytes")
+        .await
+        .unwrap();
+
+    blobs
+        .restore_current_from_version("bucket", "p/a", "v1")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(&object_path).await.unwrap(),
+        b"version bytes"
+    );
+    assert_eq!(
+        tokio::fs::read(blobs.version_data_path("bucket", "p/a", "v1"))
+            .await
+            .unwrap(),
+        b"version bytes"
+    );
+}
+
 fn crash_payload(byte: u8) -> Vec<u8> {
     vec![byte; 60]
 }
@@ -2472,4 +2572,236 @@ async fn cache_fresh_scan_index_lists_entries_from_the_dirty_scan() {
     let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
     layer.clone().spawn_scan_task();
     wait_for_dirty_index_entry(&cache_root).await;
+}
+
+/// Blob storage with a read cache over fresh data and cache dirs, writeback on or off. Metrics
+/// count the cache's hits. The startup scan is awaited so fixtures written later are not
+/// reclassified. The temp dirs are returned so they live as long as the test.
+async fn versioned_read_fixture(
+    writeback: bool,
+) -> (
+    BlobStorage,
+    Arc<CacheLayer>,
+    Arc<MetricsRegistry>,
+    TempDir,
+    TempDir,
+) {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let metrics = Arc::new(MetricsRegistry::new().unwrap());
+    let cache = Arc::new(
+        CacheLayer::new(
+            cache_root.path().to_str().unwrap(),
+            data_buckets,
+            1024 * 1024,
+            writeback,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .with_metrics(Arc::clone(&metrics)),
+    );
+    cache.clone().spawn_scan_task();
+    cache.reserve_space(0).await.unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(Arc::clone(&cache));
+    (blobs, cache, metrics, data_root, cache_root)
+}
+
+/// Metadata of a versioned object `obj.txt` whose version file is named `v1`.
+fn versioned_read_meta(size: u64) -> ObjectMeta {
+    let mut meta = blob_meta(size);
+    meta.version_id = Some("v1".to_string());
+    meta
+}
+
+/// A fixed mtime for version files, so a test can give a file the mtime of its copy.
+fn version_file_mtime() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+}
+
+/// Writes `bytes` as the version file and the object file of `meta`, both stamped with `modified`.
+async fn write_version_payload(
+    blobs: &BlobStorage,
+    meta: &ObjectMeta,
+    bytes: &[u8],
+    modified: SystemTime,
+) {
+    for path in [
+        blobs.version_data_path("bucket-a", "obj.txt", &meta.version_file_id()),
+        blobs.object_path("bucket-a", "obj.txt"),
+    ] {
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, bytes).await.unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+}
+
+/// Reads the bytes of a versioned object through `open_object`.
+async fn read_versioned_object(blobs: &BlobStorage, meta: &ObjectMeta) -> Vec<u8> {
+    let mut stream = blobs
+        .open_object("bucket-a", "obj.txt", meta, true)
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+fn object_disk_hits(metrics: &MetricsRegistry) -> u64 {
+    metrics
+        .snapshot()
+        .caches
+        .into_iter()
+        .find(|c| c.id == OBJECT_DISK)
+        .unwrap()
+        .hits
+}
+
+#[tokio::test]
+async fn versioned_read_is_served_from_cache_when_the_copy_matches_version_file() {
+    for writeback in [false, true] {
+        let (blobs, cache, metrics, _data_root, _cache_root) =
+            versioned_read_fixture(writeback).await;
+        let meta = versioned_read_meta(11);
+        write_version_payload(&blobs, &meta, b"version-one", version_file_mtime()).await;
+
+        assert_eq!(read_versioned_object(&blobs, &meta).await, b"version-one");
+        let cache_path = cache.object_path("bucket-a", "obj.txt");
+        wait_for_cache_file(&cache_path, b"version-one").await;
+
+        // Same length and mtime as the cache copy, so the cache file is the one served.
+        write_version_payload(&blobs, &meta, b"version-two", version_file_mtime()).await;
+        assert_eq!(
+            read_versioned_object(&blobs, &meta).await,
+            b"version-one",
+            "writeback {writeback}: second read should be served from the cache"
+        );
+        assert_eq!(object_disk_hits(&metrics), 1, "writeback {writeback}");
+    }
+}
+
+#[tokio::test]
+async fn versioned_read_replaces_same_length_cache_file_with_other_mtime() {
+    for writeback in [false, true] {
+        let (blobs, cache, metrics, _data_root, _cache_root) =
+            versioned_read_fixture(writeback).await;
+        let meta = versioned_read_meta(11);
+        write_version_payload(&blobs, &meta, b"version-one", version_file_mtime()).await;
+        let cache_path = cache.object_path("bucket-a", "obj.txt");
+        write_cache_file(&cache, "bucket-a", "obj.txt", b"cache-file!").await;
+
+        assert_eq!(
+            read_versioned_object(&blobs, &meta).await,
+            b"version-one",
+            "writeback {writeback}"
+        );
+        wait_for_cache_file(&cache_path, b"version-one").await;
+        assert_eq!(object_disk_hits(&metrics), 0, "writeback {writeback}");
+    }
+}
+
+#[tokio::test]
+async fn versioned_read_after_writeback_put_hits_cache() {
+    let (blobs, cache, metrics, _data_root, _cache_root) = versioned_read_fixture(true).await;
+    let meta = versioned_read_meta(11);
+    // A writeback PUT writes its payload to the cache dir, archives it as the new version, then
+    // marks the cache file dirty.
+    write_cache_file(&cache, "bucket-a", "obj.txt", b"version-one").await;
+    let cache_path = cache.object_path("bucket-a", "obj.txt");
+    cache.mark_dirty("bucket-a", "obj.txt", 11).await;
+    blobs
+        .archive_version("bucket-a", "obj.txt", "v1", &cache_path)
+        .await
+        .unwrap();
+
+    assert_eq!(read_versioned_object(&blobs, &meta).await, b"version-one");
+    assert_eq!(object_disk_hits(&metrics), 1);
+}
+
+#[tokio::test]
+async fn versioned_read_after_write_through_put_hits_cache() {
+    let (blobs, cache, metrics, _data_root, _cache_root) = versioned_read_fixture(false).await;
+    let meta = versioned_read_meta(11);
+    // A write-through PUT archives the payload, publishes it, then copies it into the cache.
+    let object_path = blobs.object_path("bucket-a", "obj.txt");
+    tokio::fs::create_dir_all(object_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&object_path, b"version-one")
+        .await
+        .unwrap();
+    blobs
+        .archive_version("bucket-a", "obj.txt", "v1", &object_path)
+        .await
+        .unwrap();
+    // The cache copy is made later than the payload, so only a kept mtime can match.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    blobs
+        .complete_object_write("bucket-a", "obj.txt", &object_path, 11)
+        .await;
+    assert!(cache.object_path("bucket-a", "obj.txt").exists());
+
+    assert_eq!(read_versioned_object(&blobs, &meta).await, b"version-one");
+    assert_eq!(object_disk_hits(&metrics), 1);
+}
+
+#[tokio::test]
+async fn versioned_read_keeps_dirty_cache_file_when_it_mismatches_version_file() {
+    let (blobs, cache, _metrics, _data_root, _cache_root) = versioned_read_fixture(true).await;
+    let meta = versioned_read_meta(11);
+    write_version_payload(&blobs, &meta, b"version-one", version_file_mtime()).await;
+    let cache_path = cache.object_path("bucket-a", "obj.txt");
+    write_cache_file(&cache, "bucket-a", "obj.txt", b"cache-new!").await;
+    cache.mark_dirty("bucket-a", "obj.txt", 11).await;
+
+    assert_eq!(read_versioned_object(&blobs, &meta).await, b"version-one");
+    assert_eq!(tokio::fs::read(&cache_path).await.unwrap(), b"cache-new!");
+}
+
+#[tokio::test]
+async fn versioned_read_of_a_replaced_version_never_enters_the_cache() {
+    for cached in [true, false] {
+        let (blobs, cache, _metrics, _data_root, _cache_root) = versioned_read_fixture(false).await;
+        let replaced = versioned_read_meta(11);
+        write_version_payload(&blobs, &replaced, b"version-one", version_file_mtime()).await;
+
+        // A PUT while versioning is suspended: a null object of the same size, no version file.
+        let object_path = blobs.object_path("bucket-a", "obj.txt");
+        tokio::fs::write(&object_path, b"null-object")
+            .await
+            .unwrap();
+        if cached {
+            blobs
+                .complete_object_write("bucket-a", "obj.txt", &object_path, 11)
+                .await;
+        }
+
+        // A read that looked up its row before that PUT still gets its own bytes.
+        assert_eq!(
+            read_versioned_object(&blobs, &replaced).await,
+            b"version-one"
+        );
+        // Long enough for a background fill to land, had one been started.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            cache.object_path("bucket-a", "obj.txt").exists(),
+            cached,
+            "cached {cached}"
+        );
+        assert_eq!(
+            read_versioned_object(&blobs, &blob_meta(11)).await,
+            b"null-object",
+            "cached {cached}"
+        );
+    }
 }
