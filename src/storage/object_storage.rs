@@ -321,6 +321,53 @@ impl ObjectStorage {
             != crate::storage::VersioningState::Unversioned)
     }
 
+    /// Re-reads the row after its payload failed to open with `NotFound` or `VersionNotFound`. A
+    /// compression swap or a newer write causes that, and a stale row from the object read cache
+    /// can be the cause. The re-read bypasses the cache and feeds the caller's single retry.
+    ///
+    /// Returns `None` when the original `error` should stand: it is not a missing payload, the
+    /// fresh row is a delete marker, or `require_same_write` is set and the fresh row is a different
+    /// write. Callers with `require_same_write` have already sent headers from `stale`. `version_id`
+    /// selects the version row, or the current row when `None`.
+    async fn fresh_row_after_missing_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        stale: &ObjectMeta,
+        error: &StorageError,
+        require_same_write: bool,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        if !matches!(
+            error,
+            StorageError::NotFound(_) | StorageError::VersionNotFound(_)
+        ) {
+            return Ok(None);
+        }
+        self.meta.invalidate_object(bucket, key).await;
+        let fresh = match version_id {
+            Some(version_id) => {
+                self.meta
+                    .get_object_version_meta(bucket, key, version_id)
+                    .await?
+            }
+            None => self.meta.get_object_for_read(bucket, key).await?,
+        };
+        if fresh.is_delete_marker {
+            return Ok(None);
+        }
+        // A current null has version_id None, while a later null row carries Some("null"); the
+        // comparison is exact so those two are never taken for the same write.
+        let same_write = stale.size == fresh.size
+            && stale.etag == fresh.etag
+            && stale.last_modified == fresh.last_modified
+            && stale.version_id == fresh.version_id;
+        if require_same_write && !same_write {
+            return Ok(None);
+        }
+        Ok(Some(fresh))
+    }
+
     pub(super) fn now_ts() -> String {
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -2093,11 +2140,22 @@ impl Storage for ObjectStorage {
                 return Err(StorageError::NotFound(key.to_string()));
             }
             let versioned = self.bucket_is_versioned(bucket).await?;
-            let stream = self
-                .blobs
-                .open_object(bucket, key, &meta, versioned)
-                .await?;
-            Ok((stream, meta))
+            match self.blobs.open_object(bucket, key, &meta, versioned).await {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object(bucket, key, &fresh, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = result.as_ref().map(|(_, meta)| meta.size).unwrap_or(0);
@@ -2123,11 +2181,26 @@ impl Storage for ObjectStorage {
                 return Err(StorageError::NotFound(key.to_string()));
             }
             let versioned = self.bucket_is_versioned(bucket).await?;
-            let stream = self
+            match self
                 .blobs
                 .open_object_range(bucket, key, &meta, offset, length, versioned)
-                .await?;
-            Ok((stream, meta))
+                .await
+            {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = if result.is_ok() { length } else { 0 };
@@ -2160,9 +2233,24 @@ impl Storage for ObjectStorage {
         length: u64,
     ) -> Result<ByteStream, StorageError> {
         let versioned = self.bucket_is_versioned(bucket).await?;
-        self.blobs
+        match self
+            .blobs
             .open_object_range(bucket, key, meta, offset, length, versioned)
             .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(bucket, key, None, meta, &error, true)
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                    .await
+            }
+        }
     }
 
     async fn get_object_tagging(
@@ -2460,11 +2548,33 @@ impl Storage for ObjectStorage {
         if meta.version_id.is_none() {
             return self.get_object(bucket, key).await;
         }
-        let stream = self
+        match self
             .blobs
             .open_version(bucket, key, &meta.version_file_id(), &meta)
-            .await?;
-        Ok((stream, meta))
+            .await
+        {
+            Ok(stream) => Ok((stream, meta)),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        &meta,
+                        &error,
+                        false,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                let stream = self
+                    .blobs
+                    .open_version(bucket, key, &fresh.version_file_id(), &fresh)
+                    .await?;
+                Ok((stream, fresh))
+            }
+        }
     }
 
     async fn open_version_range(
@@ -2478,12 +2588,41 @@ impl Storage for ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         // A current null has no version id, so its bytes are the current object's.
-        if meta.version_id.is_none() {
+        let Some(version_id) = meta.version_id.as_deref() else {
             return self.open_range(bucket, key, meta, offset, length).await;
-        }
-        self.blobs
+        };
+        match self
+            .blobs
             .open_version_range(bucket, key, &meta.version_file_id(), meta, offset, length)
             .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        meta,
+                        &error,
+                        true,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_version_range(
+                        bucket,
+                        key,
+                        &fresh.version_file_id(),
+                        &fresh,
+                        offset,
+                        length,
+                    )
+                    .await
+            }
+        }
     }
 
     async fn head_object_version(
