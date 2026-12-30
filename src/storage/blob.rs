@@ -413,8 +413,8 @@ impl BlobStorage {
         let obj_path = object_path_in(write_base, bucket, key);
         let write_path = temp_payload_path(write_base, bucket);
 
-        if let Some(size) = content_length {
-            if size > SMALL_OBJECT_THRESHOLD {
+        let data = match content_length {
+            Some(size) if size > SMALL_OBJECT_THRESHOLD => {
                 return self
                     .write_flat_object_temp_streaming(
                         bucket,
@@ -428,52 +428,46 @@ impl BlobStorage {
                     )
                     .await;
             }
-            let mut data = Vec::with_capacity(size as usize);
-            body.read_to_end(&mut data)
-                .await
-                .map_err(StorageError::Io)?;
-            return self
-                .write_flat_object_temp_buffered(
-                    bucket,
-                    obj_path,
-                    write_path,
-                    data,
-                    checksum,
-                    compression,
-                    declared,
-                )
-                .await;
-        }
-
-        let mut chunk = [0u8; SMALL_WRITE_READ_CHUNK];
-        let mut prefix = Vec::with_capacity(SMALL_WRITE_READ_CHUNK);
-        loop {
-            let n = body.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+            Some(size) => {
+                let mut data = Vec::with_capacity(size as usize);
+                body.read_to_end(&mut data)
+                    .await
+                    .map_err(StorageError::Io)?;
+                data
             }
-            prefix.extend_from_slice(&chunk[..n]);
-            if prefix.len() as u64 > SMALL_OBJECT_THRESHOLD {
-                return self
-                    .write_flat_object_temp_streaming(
-                        bucket,
-                        obj_path,
-                        write_path,
-                        prefix,
-                        body,
-                        checksum,
-                        compression,
-                        declared,
-                    )
-                    .await;
+            None => {
+                let mut chunk = [0u8; SMALL_WRITE_READ_CHUNK];
+                let mut prefix = Vec::with_capacity(SMALL_WRITE_READ_CHUNK);
+                loop {
+                    let n = body.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    prefix.extend_from_slice(&chunk[..n]);
+                    if prefix.len() as u64 > SMALL_OBJECT_THRESHOLD {
+                        return self
+                            .write_flat_object_temp_streaming(
+                                bucket,
+                                obj_path,
+                                write_path,
+                                prefix,
+                                body,
+                                checksum,
+                                compression,
+                                declared,
+                            )
+                            .await;
+                    }
+                }
+                prefix
             }
-        }
+        };
 
         self.write_flat_object_temp_buffered(
             bucket,
             obj_path,
             write_path,
-            prefix,
+            data,
             checksum,
             compression,
             declared,
@@ -728,15 +722,6 @@ impl BlobStorage {
     }
 
     pub async fn unlink_object(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
-        self.unlink_object_inner(bucket, key, true).await
-    }
-
-    async fn unlink_object_inner(
-        &self,
-        bucket: &str,
-        key: &str,
-        cleanup_parents: bool,
-    ) -> Result<(), StorageError> {
         let obj_path = self.object_path(bucket, key);
         let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
 
@@ -744,15 +729,13 @@ impl BlobStorage {
             cache.remove_entry(bucket, key).await;
             let cache_path = cache.object_path(bucket, key);
             let _ = remove_file_if_exists(&cache_path).await;
-            if cleanup_parents {
-                let cache_bucket_dir = cache.buckets_dir().join(bucket);
-                if let Some(cache_parent) = cache_path.parent() {
-                    remove_emptied_ancestors(
-                        HashSet::from([cache_parent.to_path_buf()]),
-                        &cache_bucket_dir,
-                    )
-                    .await;
-                }
+            let cache_bucket_dir = cache.buckets_dir().join(bucket);
+            if let Some(cache_parent) = cache_path.parent() {
+                remove_emptied_ancestors(
+                    HashSet::from([cache_parent.to_path_buf()]),
+                    &cache_bucket_dir,
+                )
+                .await;
             }
         }
 
@@ -761,28 +744,14 @@ impl BlobStorage {
             let bucket_dir = self.buckets_dir.join(bucket);
             tokio::spawn(async move {
                 let _ = remove_file_if_exists(&obj_path).await;
-                if cleanup_parents {
-                    let mut dir = obj_path.parent().map(|p| p.to_path_buf());
-                    while let Some(d) = dir {
-                        if d == bucket_dir {
-                            break;
-                        }
-                        match fs::remove_dir(&d).await {
-                            Ok(()) => {}
-                            Err(_) => break,
-                        }
-                        dir = d.parent().map(|p| p.to_path_buf());
-                    }
-                }
+                remove_empty_parents(&obj_path, &bucket_dir).await;
             });
             return Ok(());
         }
 
         remove_file_if_exists(&obj_path).await?;
         self.record_drive_write();
-        if cleanup_parents {
-            self.cleanup_empty_parents(bucket, key).await;
-        }
+        remove_empty_parents(&obj_path, &self.buckets_dir.join(bucket)).await;
         Ok(())
     }
 
@@ -798,7 +767,6 @@ impl BlobStorage {
         if keys.is_empty() {
             return Ok(());
         }
-        use std::sync::Arc;
         use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
@@ -874,28 +842,7 @@ impl BlobStorage {
             });
             return Ok(());
         }
-        match fs::remove_dir_all(&path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StorageError::Io(e)),
-        }
-        Ok(())
-    }
-
-    pub async fn cleanup_empty_parents(&self, bucket: &str, key: &str) {
-        let obj_path = self.object_path(bucket, key);
-        let bucket_dir = self.buckets_dir.join(bucket);
-        let mut dir = obj_path.parent().map(|p| p.to_path_buf());
-        while let Some(d) = dir {
-            if d == bucket_dir {
-                break;
-            }
-            match fs::remove_dir(&d).await {
-                Ok(()) => {}
-                Err(_) => break,
-            }
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
+        remove_dir_all_if_exists(&path).await
     }
 
     /// Streams a part body into a temp file and verifies its checksum. The part file itself is
@@ -1266,10 +1213,6 @@ impl BlobStorage {
         pairs: &[(String, String)],
         concurrency: usize,
     ) -> Result<(), StorageError> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        use std::sync::Arc;
         use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
@@ -1964,6 +1907,18 @@ async fn remove_dir_all_if_exists(path: &Path) -> Result<(), StorageError> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+/// Removes the directories between `obj_path` and `bucket_dir` that the unlink emptied, stopping
+/// at the first one that is not empty or at the bucket directory itself.
+async fn remove_empty_parents(obj_path: &Path, bucket_dir: &Path) {
+    let mut dir = obj_path.parent();
+    while let Some(d) = dir {
+        if d == bucket_dir || fs::remove_dir(d).await.is_err() {
+            break;
+        }
+        dir = d.parent();
     }
 }
 
