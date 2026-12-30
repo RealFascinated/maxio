@@ -266,6 +266,407 @@ async fn cache_reserve_space_flushes_dirty_when_no_clean_entries() {
     }
 }
 
+const SMALL_KEYS: [&str; 3] = ["small-1.txt", "small-2.txt", "small-3.txt"];
+const SMALL_PAYLOAD_LEN: usize = 100;
+const OVERSIZED_PAYLOAD_LEN: usize = 600;
+const OVERSIZED_CACHE_MAX_SIZE: u64 = 500;
+
+/// Stores `payload` as the data-drive copy of `key` in `bucket-a`.
+async fn write_data_file(
+    data_buckets: &std::path::Path,
+    key: &str,
+    payload: &[u8],
+) -> std::path::PathBuf {
+    let path = data_buckets.join("bucket-a").join(key);
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&path, payload).await.unwrap();
+    path
+}
+
+async fn new_oversized_test_cache(
+    cache_root: &TempDir,
+    data_buckets: &std::path::Path,
+    writeback: bool,
+) -> Arc<CacheLayer> {
+    let cache = Arc::new(
+        CacheLayer::new(
+            cache_root.path().to_str().unwrap(),
+            data_buckets.to_path_buf(),
+            OVERSIZED_CACHE_MAX_SIZE,
+            writeback,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    );
+    cache.clone().spawn_scan_task();
+    cache
+}
+
+/// Reads `key` through the blob layer; a read miss fills the cache in the background.
+async fn read_blob(blobs: &BlobStorage, key: &str, size: u64) -> Vec<u8> {
+    let mut stream = blobs
+        .open_object("bucket-a", key, &blob_meta(size))
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+/// Fills the cache with clean entries that together use the whole cache budget.
+async fn fill_small_clean_entries(
+    blobs: &BlobStorage,
+    cache_root: &std::path::Path,
+    data_buckets: &std::path::Path,
+) {
+    let payload = vec![b's'; SMALL_PAYLOAD_LEN];
+    for key in SMALL_KEYS {
+        write_data_file(data_buckets, key, &payload).await;
+        assert_eq!(
+            read_blob(blobs, key, SMALL_PAYLOAD_LEN as u64).await,
+            payload
+        );
+        wait_for_cache_file(&cache_root.join("buckets/bucket-a").join(key), &payload).await;
+    }
+}
+
+async fn assert_small_entries_still_cached(cache_root: &std::path::Path) {
+    for key in SMALL_KEYS {
+        let cache_path = cache_root.join("buckets/bucket-a").join(key);
+        assert_eq!(
+            tokio::fs::read(&cache_path).await.unwrap(),
+            vec![b's'; SMALL_PAYLOAD_LEN],
+            "{key} was evicted by an object larger than the cache"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cache_reserve_space_oversized_evicts_nothing() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let payload = vec![b's'; SMALL_PAYLOAD_LEN];
+    for key in SMALL_KEYS {
+        let data_path = write_data_file(&data_buckets, key, &payload).await;
+        cache
+            .populate_from_data("bucket-a", key, &data_path, SMALL_PAYLOAD_LEN as u64)
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        cache
+            .reserve_space(OVERSIZED_PAYLOAD_LEN as u64)
+            .await
+            .is_err()
+    );
+    assert_small_entries_still_cached(cache_root.path()).await;
+}
+
+#[tokio::test]
+async fn blob_oversized_read_miss_keeps_small_entries() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    let big_payload = vec![b'b'; OVERSIZED_PAYLOAD_LEN];
+    write_data_file(&data_buckets, "big.txt", &big_payload).await;
+    assert_eq!(
+        read_blob(&blobs, "big.txt", big_payload.len() as u64).await,
+        big_payload
+    );
+    // Give the background fill time to run before checking what it left behind.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_small_entries_still_cached(cache_root.path()).await;
+    assert!(
+        !tokio::fs::try_exists(cache_root.path().join("buckets/bucket-a/big.txt"))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn blob_oversized_put_keeps_small_entries_writeback_off() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    let big_payload = vec![b'b'; OVERSIZED_PAYLOAD_LEN];
+    let data_path = write_data_file(&data_buckets, "big.txt", &big_payload).await;
+    blobs
+        .complete_object_write("bucket-a", "big.txt", &data_path, big_payload.len() as u64)
+        .await;
+
+    assert_eq!(tokio::fs::read(&data_path).await.unwrap(), big_payload);
+    assert_small_entries_still_cached(cache_root.path()).await;
+}
+
+#[tokio::test]
+async fn blob_oversized_put_keeps_small_entries_writeback_on() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, true).await;
+    cache.clone().spawn_eviction_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(Arc::clone(&cache));
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    // Writeback PUTs stage the bytes in the cache directory before marking them dirty.
+    let big_payload = vec![b'b'; OVERSIZED_PAYLOAD_LEN];
+    let staged_path = cache.object_path("bucket-a", "big.txt");
+    tokio::fs::create_dir_all(staged_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&staged_path, &big_payload).await.unwrap();
+    blobs
+        .complete_object_write(
+            "bucket-a",
+            "big.txt",
+            &staged_path,
+            big_payload.len() as u64,
+        )
+        .await;
+
+    // One eviction tick runs in this window.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_small_entries_still_cached(cache_root.path()).await;
+    wait_for_cache_file(&data_buckets.join("bucket-a/big.txt"), &big_payload).await;
+}
+
+#[tokio::test]
+async fn cache_populate_oversized_removes_stale_cache_file() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let old_data_path = write_data_file(&data_buckets, "obj.txt", &[b'o'; 100]).await;
+    cache
+        .populate_from_data("bucket-a", "obj.txt", &old_data_path, 100)
+        .await
+        .unwrap();
+    let stale_cache_path = cache_root.path().join("buckets/bucket-a/obj.txt");
+    assert!(tokio::fs::try_exists(&stale_cache_path).await.unwrap());
+
+    let new_payload = vec![b'n'; OVERSIZED_PAYLOAD_LEN];
+    let new_data_path = write_data_file(&data_buckets, "obj.txt", &new_payload).await;
+    cache
+        .populate_from_data(
+            "bucket-a",
+            "obj.txt",
+            &new_data_path,
+            new_payload.len() as u64,
+        )
+        .await
+        .unwrap();
+
+    assert!(!tokio::fs::try_exists(&stale_cache_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_oversized_cache_file_read_does_not_record_hit() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    cache.clone().spawn_eviction_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    // A cache file larger than the cache can be left behind when the cache limit is lowered
+    // across a restart; reading it must not count it as a hit that evicts the rest of the cache.
+    let big_payload = vec![b'b'; OVERSIZED_PAYLOAD_LEN];
+    let big_cache_path = cache_root.path().join("buckets/bucket-a/big.txt");
+    tokio::fs::create_dir_all(big_cache_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&big_cache_path, &big_payload)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_blob(&blobs, "big.txt", big_payload.len() as u64).await,
+        big_payload
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert_small_entries_still_cached(cache_root.path()).await;
+}
+
+#[tokio::test]
+async fn blob_read_after_cache_file_vanished_serves_data_path() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(Arc::clone(&cache));
+    let payload = vec![b'p'; SMALL_PAYLOAD_LEN];
+    let data_path = write_data_file(&data_buckets, "vanish.txt", &payload).await;
+    cache
+        .populate_from_data("bucket-a", "vanish.txt", &data_path, payload.len() as u64)
+        .await
+        .unwrap();
+    // The cache entry is still indexed, but its file was removed underneath the read.
+    let cache_path = cache_root.path().join("buckets/bucket-a/vanish.txt");
+    tokio::fs::remove_file(&cache_path).await.unwrap();
+
+    assert_eq!(
+        read_blob(&blobs, "vanish.txt", payload.len() as u64).await,
+        payload
+    );
+}
+
+/// Removes the cache file while a read of it is starting. The data drive holds the same bytes, so
+/// every read must succeed whichever side wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blob_read_racing_a_cache_file_removal_serves_data_path() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(Arc::clone(&cache));
+    let payload = vec![b'p'; 8];
+    for i in 0..2000 {
+        let key = format!("race-{i}.txt");
+        write_data_file(&data_buckets, &key, &payload).await;
+        let cache_path = cache.object_path("bucket-a", &key);
+        tokio::fs::create_dir_all(cache_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&cache_path, &payload).await.unwrap();
+        let removal = tokio::spawn(async move {
+            let _ = tokio::fs::remove_file(&cache_path).await;
+        });
+        let meta = blob_meta(payload.len() as u64);
+        let opened = if i % 2 == 0 {
+            blobs.open_object("bucket-a", &key, &meta).await
+        } else {
+            blobs
+                .open_object_range("bucket-a", &key, &meta, 0, payload.len() as u64)
+                .await
+        };
+        let mut bytes = Vec::new();
+        opened
+            .unwrap_or_else(|error| panic!("read {i} failed: {error}"))
+            .read_to_end(&mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes, payload);
+        removal.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn blob_flush_failure_still_evicts_clean_entries() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, true).await;
+    cache.clone().spawn_eviction_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(Arc::clone(&cache));
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    // Dirty bytes alone exceed the limit, so the flush is attempted first. Making the bucket's
+    // data directory a file makes every flush copy fail.
+    let big_payload = vec![b'b'; OVERSIZED_PAYLOAD_LEN];
+    let staged_path = cache.object_path("bucket-a", "big.txt");
+    tokio::fs::create_dir_all(staged_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&staged_path, &big_payload).await.unwrap();
+    cache
+        .mark_dirty("bucket-a", "big.txt", big_payload.len() as u64)
+        .await;
+    tokio::fs::remove_dir_all(data_buckets.join("bucket-a"))
+        .await
+        .unwrap();
+    tokio::fs::write(data_buckets.join("bucket-a"), b"not a dir")
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for key in SMALL_KEYS {
+        assert!(
+            !tokio::fs::try_exists(cache_root.path().join("buckets/bucket-a").join(key))
+                .await
+                .unwrap(),
+            "{key} should be evicted when the flush cannot free dirty bytes"
+        );
+    }
+    assert!(tokio::fs::try_exists(&staged_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_writeback_off_eviction_keeps_newest_clean_entry() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    cache.clone().spawn_eviction_task();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    fill_small_clean_entries(&blobs, cache_root.path(), &data_buckets).await;
+
+    // Three 100-byte entries plus a 300-byte one exceed the 500-byte limit by 100 bytes, so only
+    // the least recently used small entry goes.
+    let newest_payload = vec![b'x'; 300];
+    write_data_file(&data_buckets, "newest.txt", &newest_payload).await;
+    assert_eq!(
+        read_blob(&blobs, "newest.txt", newest_payload.len() as u64).await,
+        newest_payload
+    );
+    wait_for_cache_file(
+        &cache_root.path().join("buckets/bucket-a/newest.txt"),
+        &newest_payload,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let evicted = SMALL_KEYS.iter().filter(|key| {
+        !std::path::Path::new(&cache_root.path().join("buckets/bucket-a").join(key)).exists()
+    });
+    assert_eq!(evicted.count(), 1);
+    assert!(
+        cache_root
+            .path()
+            .join("buckets/bucket-a/newest.txt")
+            .exists()
+    );
+}
+
 fn blob_meta(size: u64) -> ObjectMeta {
     ObjectMeta {
         key: "obj.txt".to_string(),

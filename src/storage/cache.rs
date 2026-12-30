@@ -533,7 +533,8 @@ impl CacheLayer {
         if let Some(m) = &self.metrics {
             m.record_cache_hit(cache_name::OBJECT_DISK);
         }
-        if self.is_publishing(bucket, key) {
+        // An entry bigger than the cache would make every trim evict the rest of the cache.
+        if self.is_publishing(bucket, key) || self.exceeds_cache(size) {
             return;
         }
         self.state_handle.record_hit(bucket, key, size);
@@ -638,7 +639,17 @@ impl CacheLayer {
         self.state.mark_clean_sync(bucket, key, size);
     }
 
+    /// Whether an object of `size` bytes could ever be held by the cache at once.
+    fn exceeds_cache(&self, size: u64) -> bool {
+        size > self.max_size
+    }
+
+    /// Evicts clean LRU entries to make room for `needed` bytes. Fails without touching the
+    /// cache when `needed` alone exceeds the cache size, since no eviction can make room for it.
     pub async fn reserve_space(&self, needed: u64) -> Result<Vec<PathBuf>, StorageError> {
+        if self.exceeds_cache(needed) {
+            return Err(StorageError::InvalidKey("object larger than cache".into()));
+        }
         self.wait_until_scan_complete().await;
         if self.writeback {
             // A fresh scan marks everything clean until the dirty scan runs; evicting before then
@@ -668,15 +679,22 @@ impl CacheLayer {
         Ok(evicted)
     }
 
+    /// Copies `data_path` into the cache. An object larger than the cache is left on the data
+    /// drive only, so the rest of the cache is untouched.
     pub async fn populate_from_data(
         &self,
         bucket: &str,
         key: &str,
         data_path: &Path,
         size: u64,
-    ) -> Result<PathBuf, StorageError> {
+    ) -> Result<(), StorageError> {
         if let Some(m) = &self.metrics {
             m.record_cache_miss(cache_name::OBJECT_DISK);
+        }
+        if self.exceeds_cache(size) {
+            // The data-drive copy is newer than any cached file, so a stale one must not be served.
+            self.discard_stale_entry(bucket, key).await;
+            return Ok(());
         }
         self.reserve_space(size).await?;
         let cache_path = self.object_path(bucket, key);
@@ -690,7 +708,7 @@ impl CacheLayer {
             m.record_drive_read_op();
         }
         self.state_handle.record_hit(bucket, key, size);
-        Ok(cache_path)
+        Ok(())
     }
 
     /// Fills the cache after a read miss without delaying the response: the caller streams
@@ -740,6 +758,9 @@ impl CacheLayer {
             m.record_cache_miss(cache_name::OBJECT_DISK);
         }
         if self.is_publishing(bucket, key) {
+            return Ok(());
+        }
+        if self.exceeds_cache(size) {
             return Ok(());
         }
         let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
@@ -823,7 +844,14 @@ impl CacheLayer {
             std::fs::rename(temp_path, data_path)
         })?;
         tracker.pin_sequence.remove(&object_key);
-        self.state.mark_clean_sync(bucket, key, size);
+        if self.exceeds_cache(size) {
+            // Kept as a clean entry it would sit over the limit and make every trim evict the
+            // rest of the cache, so it is dropped once its bytes are on the data drive.
+            ignore_deleted(std::fs::remove_file(self.object_path(bucket, key)))?;
+            self.state.remove_sync(bucket, key);
+        } else {
+            self.state.mark_clean_sync(bucket, key, size);
+        }
         Ok(true)
     }
 
@@ -1075,25 +1103,30 @@ impl CacheLayer {
         self.state_handle.drain().await;
         let mut evicted = 0u64;
         let mut flushed = false;
+        // Set when a flush fails: clean entries are then evicted even though dirty bytes stay over
+        // the limit, since the flush that would free them is not going to succeed.
+        let mut flush_failed = false;
         while self.state.total_size() > self.max_size {
-            match self.evict_one_clean().await {
-                Ok(true) => {
-                    evicted += 1;
-                    if evicted.is_multiple_of(64) {
-                        tokio::task::yield_now().await;
-                    }
+            // Evicting every clean entry still leaves the dirty bytes over the limit, so skip
+            // eviction and flush them instead.
+            let can_reach_limit = self.state.dirty_bytes() <= self.max_size;
+            if (can_reach_limit || flush_failed) && self.evict_one_clean().await? {
+                evicted += 1;
+                if evicted.is_multiple_of(64) {
+                    tokio::task::yield_now().await;
                 }
-                Ok(false) => {
-                    if self.writeback && !flushed && self.state.dirty_count() > 0 {
-                        flushed = true;
-                        self.flush_dirty().await?;
-                        self.state_handle.drain().await;
-                        continue;
-                    }
-                    break;
-                }
-                Err(e) => return Err(e),
+                continue;
             }
+            if self.writeback && !flushed && self.state.dirty_count() > 0 {
+                flushed = true;
+                if let Err(error) = self.flush_dirty().await {
+                    tracing::warn!("cache: flush before eviction failed: {error}");
+                    flush_failed = true;
+                }
+                self.state_handle.drain().await;
+                continue;
+            }
+            break;
         }
         Ok(evicted)
     }
