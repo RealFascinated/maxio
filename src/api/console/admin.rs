@@ -66,12 +66,12 @@ pub async fn put_user_policy_api(
     Path((username, policy_name)): Path<(String, String)>,
     Json(body): Json<PutUserPolicyRequest>,
 ) -> impl IntoResponse {
-    let doc: crate::iam::types::PolicyDocumentRaw = match serde_json::from_str(&body.document) {
+    let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
-        Err(_) => {
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Invalid policy document JSON"})),
+                Json(serde_json::json!({"error": e})),
             )
                 .into_response();
         }
@@ -212,12 +212,12 @@ pub async fn create_policy_api(
     State(state): State<AppState>,
     Json(body): Json<CreatePolicyApiRequest>,
 ) -> impl IntoResponse {
-    let doc: crate::iam::types::PolicyDocumentRaw = match serde_json::from_str(&body.document) {
+    let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
-        Err(_) => {
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Invalid policy document JSON"})),
+                Json(serde_json::json!({"error": e})),
             )
                 .into_response();
         }
