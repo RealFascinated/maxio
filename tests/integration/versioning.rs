@@ -1233,3 +1233,81 @@ async fn null_version_range_and_copy_read_the_null_version() {
     let restored = s3_request("GET", &format!("{server}/{bucket}/restored"), vec![]).await;
     assert_eq!(&restored.bytes().await.unwrap()[..], b"old bytes");
 }
+
+/// Creates `key` with a single-part multipart upload in `bucket` and returns the complete response.
+async fn complete_single_part_multipart_upload(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+) -> reqwest::Response {
+    let create = s3_request(
+        "POST",
+        &format!("{base_url}/{bucket}/{key}?uploads="),
+        vec![],
+    )
+    .await;
+    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let put = s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}/{key}?partNumber=1&uploadId={upload_id}"),
+        b"multipart body".to_vec(),
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+    let etag = put.headers()["etag"].to_str().unwrap().to_string();
+    s3_request(
+        "POST",
+        &format!("{base_url}/{bucket}/{key}?uploadId={upload_id}"),
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+        )
+        .into_bytes(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn test_complete_multipart_upload_returns_version_id_when_versioned() {
+    let base_url = start_server().await;
+    let bucket = "complete-version-header";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    let complete = complete_single_part_multipart_upload(&base_url, bucket, "k").await;
+    assert_eq!(complete.status(), 200);
+    let version_header = complete.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let listing = s3_request("GET", &format!("{base_url}/{bucket}?versions"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    let listed = listed_versions(&listing, "k");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version_id, version_header);
+}
+
+#[tokio::test]
+async fn test_complete_multipart_upload_omits_version_id_when_unversioned_or_suspended() {
+    let base_url = start_server().await;
+
+    let unversioned = "complete-unversioned";
+    assert_eq!(
+        s3_request("PUT", &format!("{base_url}/{unversioned}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    let complete = complete_single_part_multipart_upload(&base_url, unversioned, "k").await;
+    assert_eq!(complete.status(), 200);
+    assert!(complete.headers().get("x-amz-version-id").is_none());
+
+    let suspended = "complete-suspended";
+    create_versioned_bucket(&base_url, suspended).await;
+    set_versioning(&base_url, suspended, VERSIONING_SUSPENDED).await;
+    let complete = complete_single_part_multipart_upload(&base_url, suspended, "k").await;
+    assert_eq!(complete.status(), 200);
+    assert!(complete.headers().get("x-amz-version-id").is_none());
+}
