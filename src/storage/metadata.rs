@@ -245,11 +245,6 @@ pub trait MetadataStore: Send + Sync {
         bucket: &str,
         pairs: &[(String, String)],
     ) -> Result<Vec<crate::db::repos::DeletedVersion>, StorageError>;
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError>;
     async fn list_object_versions_page(
         &self,
         bucket: &str,

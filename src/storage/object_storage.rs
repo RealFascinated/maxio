@@ -2127,15 +2127,6 @@ impl Storage for ObjectStorage {
             .await
     }
 
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        validate_bucket_name(bucket)?;
-        self.meta.list_object_versions(bucket, prefix).await
-    }
-
     async fn list_object_versions_page(
         &self,
         bucket: &str,

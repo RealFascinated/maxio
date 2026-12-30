@@ -250,11 +250,6 @@ pub trait Storage: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<DeleteResult, StorageError>;
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError>;
     async fn list_object_versions_page(
         &self,
         bucket: &str,

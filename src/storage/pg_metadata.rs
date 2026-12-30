@@ -693,18 +693,6 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        meta_op!(
-            self,
-            "list_object_versions",
-            repos::list_object_versions(&self.ctx, bucket, prefix).await
-        )
-    }
-
     async fn list_object_versions_page(
         &self,
         bucket: &str,

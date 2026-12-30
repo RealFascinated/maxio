@@ -754,8 +754,11 @@ async fn multipart_repeated_complete_returns_same_result_without_new_version() {
 
         assert_eq!(second.etag, first.etag, "writeback={writeback}");
         assert_eq!(second.version_id, first.version_id, "writeback={writeback}");
-        let versions = storage.list_object_versions(BUCKET, KEY).await.unwrap();
-        assert_eq!(versions.len(), 1, "writeback={writeback}");
+        let versions = storage
+            .list_object_versions_page(BUCKET, KEY, None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(versions.items.len(), 1, "writeback={writeback}");
     }
 }
 

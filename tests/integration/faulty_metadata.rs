@@ -524,14 +524,6 @@ impl MetadataStore for FaultyMetadataStore {
         apply_write_fault(fault, || target.commit_key_write(bucket, write)).await
     }
 
-    async fn list_object_versions(
-        &self,
-        bucket: &str,
-        prefix: &str,
-    ) -> Result<Vec<ObjectMeta>, StorageError> {
-        self.inner.list_object_versions(bucket, prefix).await
-    }
-
     async fn list_object_versions_page(
         &self,
         bucket: &str,

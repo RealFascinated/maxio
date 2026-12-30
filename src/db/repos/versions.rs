@@ -378,16 +378,6 @@ pub async fn get_object_version_meta(
     version_row_into_meta(&mut conn, row).await
 }
 
-pub async fn list_object_versions(
-    ctx: &DbContext,
-    bucket_name: &str,
-    prefix: &str,
-) -> Result<Vec<ObjectMeta>, StorageError> {
-    const MAX_KEYS: usize = 10_000;
-    let page = list_object_versions_page(ctx, bucket_name, prefix, None, None, MAX_KEYS).await?;
-    Ok(page.items.into_iter().map(|listed| listed.meta).collect())
-}
-
 pub async fn list_object_versions_page(
     ctx: &DbContext,
     bucket_name: &str,
