@@ -25,13 +25,18 @@ pub(super) enum KeyStart {
     From(String),
 }
 
-/// True when `key` is a direct file at `prefix` with `delimiter` (not a folder marker or nested path).
+/// True when `key` is a direct entry at `prefix` with `delimiter`: a key equal to `prefix` itself
+/// (S3 lists it in Contents, including a folder marker such as `dir/` under `dir/`), or a file with
+/// no delimiter after `prefix`. Nested folder markers are common prefixes, not entries.
 pub fn delimited_direct_file(key: &str, prefix: &str, delimiter: &str) -> bool {
     if !key.starts_with(prefix) {
         return false;
     }
+    if key == prefix {
+        return true;
+    }
     let suffix = &key[prefix.len()..];
-    if suffix.is_empty() || key.ends_with('/') {
+    if key.ends_with('/') {
         return false;
     }
     !suffix.contains(delimiter)

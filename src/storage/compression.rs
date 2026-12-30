@@ -20,8 +20,6 @@ pub const BLOCK_SIZE: usize = 256 * 1024;
 const RAW_FLAG: u32 = 1 << 31;
 const MAGIC: [u8; 4] = *b"MXL4";
 const FOOTER_SIZE: u64 = 8;
-/// Objects smaller than this are stored raw: the table overhead outweighs any saving.
-const MIN_COMPRESS_SIZE: usize = 1024;
 /// Leading blocks that must all be incompressible before the encoder stops compressing.
 const INCOMPRESSIBLE_PROBE_BLOCKS: usize = 4;
 
@@ -222,7 +220,7 @@ impl PayloadEncoder {
 /// Compresses a fully buffered payload. Returns `None` when the payload is too small or
 /// does not shrink, in which case the caller stores it raw.
 pub fn compress_buffered(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < MIN_COMPRESS_SIZE {
+    if data.len() < super::compression_job::MIN_REWRITE_SIZE as usize {
         return None;
     }
     let mut encoder = BlockEncoder::new();

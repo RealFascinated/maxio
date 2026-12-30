@@ -140,7 +140,7 @@ pub async fn insert_multipart_upload(
         .await
         .map_err(db_err)?;
 
-    ctx.multipart_cache().insert_upload(meta.clone());
+    ctx.multipart_cache().insert_new_upload(meta.clone());
     Ok(())
 }
 
@@ -156,7 +156,7 @@ pub async fn get_multipart_upload(
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
-    ctx.multipart_cache().insert_upload(meta.clone());
+    ctx.multipart_cache().insert_existing_upload(meta.clone());
     Ok(meta)
 }
 
@@ -177,9 +177,13 @@ pub async fn load_multipart_session(
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
+    if ctx.multipart_cache().revision(upload_id).is_none() {
+        ctx.multipart_cache().insert_existing_upload(meta.clone());
+    }
+    let revision = ctx.multipart_cache().revision(upload_id);
     let parts = load_parts_rows(&mut conn, upload_id).await?;
     ctx.multipart_cache()
-        .install_session(meta.clone(), parts.clone());
+        .install_parts(upload_id, revision, &parts);
     Ok((meta, parts))
 }
 
@@ -188,13 +192,13 @@ pub async fn abort_multipart_upload(ctx: &DbContext, upload_id: &str) -> Result<
     let deleted =
         diesel::delete(multipart_uploads::table.filter(multipart_uploads::upload_id.eq(upload_id)))
             .execute(&mut conn)
-            .await
-            .map_err(db_err)?;
-
-    if deleted == 0 {
+            .await;
+    // Dropped whatever the outcome: a failed delete may still have committed, and an upload that
+    // is already gone must not stay cached.
+    ctx.multipart_cache().remove(upload_id);
+    if deleted.map_err(db_err)? == 0 {
         return Err(StorageError::UploadNotFound(upload_id.to_string()));
     }
-    ctx.multipart_cache().remove(upload_id);
     Ok(())
 }
 
@@ -233,6 +237,41 @@ pub async fn upsert_part(
     Ok(())
 }
 
+/// Reads one part row straight from the database, bypassing the session cache, so a caller can
+/// check whether a write it made actually landed. Returns `None` when the part has no row.
+pub async fn get_part(
+    ctx: &DbContext,
+    upload_id: &str,
+    part_number: u32,
+) -> Result<Option<PartMeta>, StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let row: Option<PartRow> = multipart_parts::table
+        .filter(multipart_parts::upload_id.eq(upload_id))
+        .filter(multipart_parts::part_number.eq(part_number as i32))
+        .select((
+            multipart_parts::part_number,
+            multipart_parts::etag,
+            multipart_parts::size,
+            multipart_parts::last_modified,
+            multipart_parts::checksum_algorithm,
+            multipart_parts::checksum_value,
+        ))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(db_err)?;
+    Ok(row.map(
+        |(part_number, etag, size, last_modified, algo, value)| PartMeta {
+            part_number: part_number as u32,
+            etag,
+            size: size as u64,
+            last_modified: format_ts(last_modified),
+            checksum_algorithm: algo.and_then(|s| ChecksumAlgorithm::from_header_str(&s)),
+            checksum_value: value,
+        },
+    ))
+}
+
 pub async fn list_parts(ctx: &DbContext, upload_id: &str) -> Result<Vec<PartMeta>, StorageError> {
     if let Some(parts) = ctx.multipart_cache().list_parts(upload_id) {
         return Ok(parts);
@@ -240,11 +279,10 @@ pub async fn list_parts(ctx: &DbContext, upload_id: &str) -> Result<Vec<PartMeta
 
     ctx.multipart_cache().record_parts_miss();
     let mut conn = get_conn(ctx.pool()).await?;
+    let revision = ctx.multipart_cache().revision(upload_id);
     let parts = load_parts_rows(&mut conn, upload_id).await?;
-    if let Ok(row) = load_multipart_upload_row(&mut conn, upload_id).await {
-        let meta = row_to_multipart_meta(upload_id, row);
-        ctx.multipart_cache().install_session(meta, parts.clone());
-    }
+    ctx.multipart_cache()
+        .install_parts(upload_id, revision, &parts);
     Ok(parts)
 }
 

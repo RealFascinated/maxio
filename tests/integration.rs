@@ -88,3 +88,11 @@ mod tagging;
 mod upload_part_copy;
 #[path = "integration/versioning.rs"]
 mod versioning;
+
+#[path = "integration/faulty_metadata.rs"]
+mod faulty_metadata;
+#[path = "integration/write_faults.rs"]
+mod write_faults;
+
+#[path = "integration/key_canonical.rs"]
+mod key_canonical;

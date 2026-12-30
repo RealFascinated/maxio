@@ -143,7 +143,7 @@ pub async fn set_object_compressed_size(
 ) -> Result<bool, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket).await?;
-    let updated = diesel::update(
+    let updated_row = diesel::update(
         objects::table
             .filter(objects::bucket_id.eq(bucket_id))
             .filter(objects::key.eq(key))
@@ -151,21 +151,19 @@ pub async fn set_object_compressed_size(
             .filter(objects::compressed_size.is_null()),
     )
     .set(objects::compressed_size.eq(compressed_size as i64))
-    .execute(&mut conn)
+    .returning(super::objects::ObjectRow::as_returning())
+    .get_result(&mut conn)
     .await
+    .optional()
     .map_err(db_err)?;
-    if updated > 0 {
-        let row: super::objects::ObjectRow = objects::table
-            .filter(objects::bucket_id.eq(bucket_id))
-            .filter(objects::key.eq(key))
-            .select(super::objects::ObjectRow::as_select())
-            .first(&mut conn)
-            .await
-            .map_err(db_err)?;
-        ctx.object_read_cache()
-            .insert(bucket, key, super::objects::row_into_read_meta(row));
+    match updated_row {
+        Some(row) => {
+            ctx.object_read_cache()
+                .insert(bucket, key, super::objects::row_into_read_meta(row));
+            Ok(true)
+        }
+        None => Ok(false),
     }
-    Ok(updated > 0)
 }
 
 /// Version counterpart of [`set_object_compressed_size`].

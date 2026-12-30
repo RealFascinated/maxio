@@ -1,4 +1,4 @@
-use super::cache::CacheLayer;
+use super::cache::{CacheLayer, PublishPin};
 use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio_util::task::TaskTracker;
 
 pub const IO_BUFFER_SIZE: usize = 256 * 1024;
 pub(crate) const SMALL_OBJECT_THRESHOLD: u64 = 256 * 1024;
@@ -80,6 +81,44 @@ pub fn validate_key(key: &str) -> Result<(), StorageError> {
         }
     }
     Ok(())
+}
+
+/// Like `validate_key`, but also rejects spellings that name a file another key already names:
+/// empty segments (`a//b`, `g//`) and `.` segments (`./a`, `a/./b`, `a/b/.`). Only keys that
+/// create data use this; reads and deletes keep `validate_key` so older rows stay reachable.
+pub fn validate_new_key(key: &str) -> Result<(), StorageError> {
+    validate_key(key)?;
+    if !is_canonical_key(key) {
+        return Err(StorageError::InvalidKey(
+            "Key must not contain empty or '.' path segments".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The path segments of `key` that name its file: empty and `.` segments dropped. A folder
+/// key's trailing `/` is not a segment; callers check it with `ends_with('/')`.
+pub(crate) fn key_segments(key: &str) -> impl Iterator<Item = &str> {
+    key.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+}
+
+/// Whether `key` is already the spelling `canonical_key` would return, so no other key maps to
+/// the same file.
+pub(crate) fn is_canonical_key(key: &str) -> bool {
+    let body = key.strip_suffix('/').unwrap_or(key);
+    body.split('/')
+        .all(|segment| !segment.is_empty() && segment != ".")
+}
+
+/// The spelling of `key` that names its file, as `key_segments` joined by `/` with a folder
+/// key's trailing `/` kept. Allocates, so call it only for keys that fail `is_canonical_key`.
+pub(crate) fn canonical_key(key: &str) -> String {
+    let mut canonical = key_segments(key).collect::<Vec<_>>().join("/");
+    if key.ends_with('/') {
+        canonical.push('/');
+    }
+    canonical
 }
 
 fn is_reserved_segment(name: &str) -> bool {
@@ -161,26 +200,51 @@ impl BlobStorage {
         Ok(&self.buckets_dir)
     }
 
+    /// Pins the key's cache entry for a publish, when a cache is configured. Hold the guard until
+    /// the row is written and any version archive has read the payload.
+    pub fn pin_cached_object(&self, bucket: &str, key: &str) -> Option<PublishPin> {
+        self.cache
+            .as_ref()
+            .map(|cache| cache.pin_publishing(bucket, key))
+    }
+
+    /// Drops the key's cached copy before a write-through publish, so a GET during the write
+    /// cannot serve or refill the previous version. Writeback keeps its cache file as the only
+    /// copy until flush, so it is left alone.
+    pub async fn discard_cached_object(&self, bucket: &str, key: &str) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        if !cache.writeback() {
+            cache.discard_entry(bucket, key).await;
+        }
+    }
+
+    /// Records a committed write in the cache. Writeback marks the file dirty for the next flush;
+    /// write-through replaces the cached copy. A failed populate only costs a future cache miss.
     pub async fn complete_object_write(
         &self,
         bucket: &str,
         key: &str,
         final_path: &Path,
         size: u64,
-    ) -> Result<(), StorageError> {
+    ) {
         let Some(cache) = &self.cache else {
-            return Ok(());
+            return;
         };
         if cache.writeback() {
             cache.mark_dirty(bucket, key, size).await;
-            return Ok(());
+            return;
         }
         if final_path.starts_with(&self.buckets_dir) {
-            cache
+            cache.discard_entry(bucket, key).await;
+            if let Err(error) = cache
                 .populate_from_data(bucket, key, final_path, size)
-                .await?;
+                .await
+            {
+                tracing::warn!(bucket, key, "cache populate after write failed: {error}");
+            }
         }
-        Ok(())
     }
 
     /// Locates the payload file and returns it with its length on disk.
@@ -198,12 +262,14 @@ impl BlobStorage {
                     return Ok((cache_path, m.len()));
                 }
                 Ok(_) => {
-                    // Partial/stale cache file from an interrupted write — drop and fall back.
-                    let _ = fs::remove_file(&cache_path).await;
-                    cache.remove_entry(bucket, key).await;
+                    // Partial/stale cache file from an interrupted write. Dirty and publishing
+                    // files may hold the only copy of their bytes, so they are kept.
+                    cache.discard_stale_entry(bucket, key).await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    cache.remove_entry(bucket, key).await;
+                    // Not `remove_entry`: a write may have published this key since the lookup,
+                    // and its queued removal could drop that write's dirty mark.
+                    cache.discard_stale_entry(bucket, key).await;
                 }
                 Err(_) => {}
             }
@@ -811,6 +877,12 @@ impl BlobStorage {
         temp_payload_path(self.staging_buckets_dir(), bucket)
     }
 
+    /// A fresh path for an object's previous payload. It sits beside the object's write path so
+    /// the swap that keeps it stays on one filesystem.
+    pub fn new_object_backup_path(&self, bucket: &str) -> Result<PathBuf, StorageError> {
+        Ok(temp_payload_path(self.write_buckets_dir()?, bucket))
+    }
+
     pub async fn assemble_multipart_temp(
         &self,
         bucket: &str,
@@ -829,9 +901,17 @@ impl BlobStorage {
             let part = &parts[0];
             let part_path = self.part_path(bucket, upload_id, part.part_number);
             let source_path = part_path.as_path();
-            retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::rename(source_path, path))
-                .await
-                .map_err(StorageError::Io)?;
+            // The part stays in place, linked (or copied where links fail), so a failed row write
+            // can be retried from it. The upload's cleanup removes it once the object is recorded.
+            let linked = retry_after_creating_uploads_dir(&tmp_obj_path, |path| {
+                fs::hard_link(source_path, path)
+            })
+            .await;
+            if linked.is_err() {
+                retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::copy(source_path, path))
+                    .await
+                    .map_err(StorageError::Io)?;
+            }
             let raw_md5 = hex::decode(part.etag.trim_matches('"'))
                 .map_err(|_| StorageError::InvalidKey("invalid part etag".into()))?;
             let mut etag_hasher = EtagMd5::new();
@@ -1207,6 +1287,34 @@ where
     }
 }
 
+/// Blocking twin of `retry_after_creating_dir`, for code that runs under a std lock or inside
+/// `spawn_blocking`.
+pub(crate) fn retry_after_creating_dir_blocking<T>(
+    directory: &Path,
+    source: Option<&Path>,
+    operation: impl Fn() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempts_left = DIR_CREATE_ATTEMPTS;
+    loop {
+        let error = match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let source_present = match source {
+            Some(path) => path.try_exists().unwrap_or(false),
+            None => true,
+        };
+        if error.kind() != std::io::ErrorKind::NotFound || attempts_left == 0 || !source_present {
+            return Err(error);
+        }
+        attempts_left -= 1;
+        match std::fs::create_dir_all(directory) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+}
+
 /// Runs `operation` on `temp_path`. The bucket's `.uploads` is created and the operation retried
 /// once only when the first attempt reports it missing (new bucket, or pruned), so the common
 /// case is a single filesystem call. Callers arm a `TempPathGuard` on `temp_path` beforehand.
@@ -1228,13 +1336,14 @@ where
     }
 }
 
-struct TempPathGuard {
+/// Removes its temp file on drop unless disarmed by a publish that moved the file into place.
+pub struct TempPathGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
@@ -1254,30 +1363,38 @@ impl Drop for TempPathGuard {
 /// A part body fully written to a temp file with its checksum verified. Dropping it unpublished
 /// removes the temp file.
 pub struct StagedPart {
-    temp: TempPathGuard,
+    pub temp: TempPathGuard,
     pub etag: String,
     pub size: u64,
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
     pub checksum_value: Option<String>,
 }
 
-/// A staged part swapped in over its part file, waiting for its row to be recorded.
-pub struct PublishedPart {
-    part_path: PathBuf,
-    /// Hard link to the previous part's bytes; `None` when the part had no file yet.
+/// A temp file swapped in over its final path, waiting for its row to be recorded.
+pub struct PublishedFile {
+    final_path: PathBuf,
+    /// Hard link to the previous file's bytes; `None` when there was no previous file.
     previous: Option<TempPathGuard>,
     committed: bool,
 }
 
-impl PublishedPart {
-    /// Keeps the new part bytes. Call only after the part's row has been recorded.
-    pub fn commit(mut self) {
+impl PublishedFile {
+    /// Keeps the new bytes. Call only after the row describing them has been recorded. The
+    /// previous file's backup is removed on `tasks`; the caller does not wait for that removal.
+    pub fn commit(mut self, tasks: &TaskTracker) {
         self.committed = true;
+        if let Some(mut backup) = self.previous.take() {
+            let backup_path = backup.path.clone();
+            backup.disarm();
+            tasks.spawn_blocking(move || {
+                let _ = std::fs::remove_file(backup_path);
+            });
+        }
     }
 }
 
-impl Drop for PublishedPart {
-    /// Any drop before `commit` puts the previous part back, so the file keeps matching its row.
+impl Drop for PublishedFile {
+    /// Any drop before `commit` puts the previous file back, so the file keeps matching its row.
     /// Runs synchronously because it may happen while a request future is being cancelled.
     fn drop(&mut self) {
         if self.committed {
@@ -1285,22 +1402,22 @@ impl Drop for PublishedPart {
         }
         match self.previous.as_mut() {
             Some(backup) => {
-                if let Err(error) = std::fs::rename(&backup.path, &self.part_path) {
+                if let Err(error) = std::fs::rename(&backup.path, &self.final_path) {
                     // The backup is the only copy of the old bytes, so it must survive.
                     backup.disarm();
                     tracing::warn!(
-                        "failed to restore part {} from {}: {}",
-                        self.part_path.display(),
+                        "failed to restore {} from {}: {}",
+                        self.final_path.display(),
                         backup.path.display(),
                         error
                     );
                 }
             }
-            None => match std::fs::remove_file(&self.part_path) {
+            None => match std::fs::remove_file(&self.final_path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     tracing::warn!(
-                        "failed to remove unrecorded part {}: {}",
-                        self.part_path.display(),
+                        "failed to remove unrecorded file {}: {}",
+                        self.final_path.display(),
                         error
                     );
                 }
@@ -1310,60 +1427,113 @@ impl Drop for PublishedPart {
     }
 }
 
-/// Swaps `staged` in over `part_path`. A new part is hard-linked into place, which leaves the
-/// rename-over path (and its flush cost) to re-uploads. A re-upload first moves the previous part
-/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedPart`
-/// can put it back. Must run under the upload's lock.
-pub async fn publish_part_file(
-    part_path: PathBuf,
+/// Swaps `temp` in over `final_path`, keeping the previous file at `backup_path` until the
+/// returned `PublishedFile` is committed. A new file is hard-linked into place, which leaves the
+/// rename-over path (and its flush cost) to overwrites. An overwrite first moves the previous file
+/// aside (a hard link, or a copy where hard links are unavailable) so an uncommitted `PublishedFile`
+/// can put it back. `backup_path` should be on the same filesystem as `final_path`. Must run under
+/// the key's or upload's lock.
+pub async fn publish_file_over_previous(
+    temp: TempPathGuard,
+    final_path: PathBuf,
     backup_path: PathBuf,
-    mut staged: StagedPart,
-) -> Result<PublishedPart, StorageError> {
-    let temp_path = staged.temp.path.clone();
-    let linked =
-        retry_after_creating_uploads_dir(&part_path, |_| fs::hard_link(&temp_path, &part_path))
-            .await;
+) -> Result<PublishedFile, StorageError> {
+    // The swap is a handful of metadata calls, so it runs as one blocking call instead of one
+    // async hop per step. If the caller is cancelled, the returned `PublishedFile` is dropped with
+    // the join handle and restores the previous file just as it would have.
+    tokio::task::spawn_blocking(move || swap_over_previous(temp, final_path, backup_path))
+        .await
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
+}
+
+/// Blocking body of `publish_file_over_previous`.
+fn swap_over_previous(
+    mut temp: TempPathGuard,
+    final_path: PathBuf,
+    backup_path: PathBuf,
+) -> Result<PublishedFile, StorageError> {
+    let final_dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let linked = retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+        std::fs::hard_link(&temp.path, &final_path)
+    });
     if linked.is_ok() {
-        return Ok(PublishedPart {
-            part_path,
+        return Ok(PublishedFile {
+            final_path,
             previous: None,
             committed: false,
         });
     }
-    if !fs::try_exists(&part_path).await? {
-        fs::rename(&temp_path, &part_path).await?;
-        staged.temp.disarm();
-        return Ok(PublishedPart {
-            part_path,
+    let existing = match std::fs::symlink_metadata(&final_path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(StorageError::Io(error)),
+    };
+    // A directory is not a previous file; moving it aside would silently relocate it.
+    if existing.as_ref().is_some_and(|metadata| metadata.is_dir()) {
+        return Err(StorageError::Io(std::io::Error::from(
+            std::io::ErrorKind::IsADirectory,
+        )));
+    }
+    if existing.is_none() {
+        retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+            std::fs::rename(&temp.path, &final_path)
+        })
+        .map_err(StorageError::Io)?;
+        temp.disarm();
+        return Ok(PublishedFile {
+            final_path,
             previous: None,
             committed: false,
         });
     }
-    let previous = move_previous_aside(&part_path, backup_path).await?;
-    let published = PublishedPart {
-        part_path: part_path.clone(),
+    let previous = move_previous_aside(&final_path, backup_path)?;
+    let published = PublishedFile {
+        final_path: final_path.clone(),
         previous,
         committed: false,
     };
-    fs::rename(&temp_path, &part_path).await?;
-    staged.temp.disarm();
+    retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+        std::fs::rename(&temp.path, &final_path)
+    })
+    .map_err(StorageError::Io)?;
+    temp.disarm();
     Ok(published)
 }
 
-/// Moves the current part to `backup_path` so a rename over `part_path` can be undone. Returns
-/// `None` when the part vanished, since there is nothing to restore.
-async fn move_previous_aside(
-    part_path: &Path,
+/// Keeps a copy of the current file at `backup_path` so an uncommitted publish can restore it. A
+/// hard link is tried first. Where that fails (no hard links, or a different filesystem) the file
+/// is copied instead, never renamed, so `final_path` keeps its bytes until the new file replaces
+/// them. Returns `None` when the file vanished, since there is nothing to restore.
+fn move_previous_aside(
+    final_path: &Path,
     backup_path: PathBuf,
 ) -> Result<Option<TempPathGuard>, StorageError> {
-    match fs::hard_link(part_path, &backup_path).await {
-        Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => {
-            fs::rename(part_path, &backup_path).await?;
-            Ok(Some(TempPathGuard::new(backup_path)))
-        }
+    match std::fs::hard_link(final_path, &backup_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => match std::fs::copy(final_path, &backup_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                let _ = std::fs::remove_file(&backup_path);
+                return Err(StorageError::Io(error));
+            }
+        },
     }
+    let backup = TempPathGuard::new(backup_path);
+    // The temp sweep removes stale temp files by mtime. A hard-linked backup shares the previous
+    // file's inode, whose mtime is old, so stamp it now while the backup is in use. A failure
+    // here must not fail the publish: the previous file is still in place and restorable.
+    if let Err(error) = std::fs::File::open(&backup.path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+    {
+        tracing::warn!(
+            "failed to stamp backup {} as recent: {}",
+            backup.path.display(),
+            error
+        );
+    }
+    Ok(Some(backup))
 }
 
 /// Copy `reader` into `writer` using a fixed-size buffer (never the whole object).
