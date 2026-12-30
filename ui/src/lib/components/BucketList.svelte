@@ -279,7 +279,8 @@
         <EmptyState title="No matching buckets" />
       </div>
     {:else}
-      <Table.Root class="table-fixed" aria-rowcount={filteredBuckets.length + 1}>
+      <!-- Fixed column widths sum to 904px; the name column needs 160px more, so the table scrolls sideways below 1064px. -->
+      <Table.Root class="table-fixed min-w-[1064px]" aria-rowcount={filteredBuckets.length + 1}>
         <DataTableHeader {table} headClass={(columnId) => columnClasses[columnId]} rowClass="hover:bg-transparent" />
         <Table.Body bind:ref={tableBody}>
           {#if bucketsQuery.isPending}
@@ -297,7 +298,7 @@
             {/each}
           {:else}
             {const rows = $derived(table.getRowModel().rows)}
-            {const items = $derived($virtualizer.getVirtualItems())}
+            {const items = $derived($virtualizer.getVirtualItems().filter((item) => item.index < rows.length))}
             {const padding = $derived(virtualPadding(items, $virtualizer.getTotalSize(), $virtualizer.options.scrollMargin))}
             {#if padding.top > 0}
               <tr aria-hidden="true"><td colspan={columns.length} class="p-0" style:height="{padding.top}px"></td></tr>

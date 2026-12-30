@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation'
   import { untrack } from 'svelte'
   import { createInfiniteQuery, createMutation, createQuery, type InfiniteData } from '@tanstack/svelte-query'
-  import { createVirtualizer } from '@tanstack/svelte-virtual'
+  import { createVirtualizer, defaultRangeExtractor } from '@tanstack/svelte-virtual'
   import {
     createColumnHelper,
     createTable,
@@ -14,6 +14,7 @@
   import {
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
+    gapBefore,
     scrollContainerOf,
     virtualPadding,
   } from '$lib/table/virtual-rows'
@@ -187,18 +188,6 @@
     return () => observer.disconnect()
   })
 
-  $effect(() => {
-    const el = sentinelEl
-    objectsQuery.data?.pages.length
-    if (!el) return
-
-    const rect = el.getBoundingClientRect()
-    const inView = rect.top < window.innerHeight && rect.bottom > 0
-    if (inView) {
-      maybeFetchNextPage()
-    }
-  })
-
   const versioningQuery = createQuery(() => ({
     queryKey: settingsKeys.versioning(bucket),
     queryFn: () => getVersioning(bucket),
@@ -247,12 +236,16 @@
 
   /**
    * Drops deleted objects and folders from every cached listing of this folder. Patching the
-   * pages in place avoids refetching all of them after each delete.
+   * pages in place avoids refetching all of them after each delete. Fetches already running would
+   * land with the deleted rows, so they are cancelled first and restarted afterwards.
    */
-  function removeFromObjectCache(removedKeys: string[], removedFolders: string[]) {
+  async function removeFromObjectCache(removedKeys: string[], removedFolders: string[]) {
+    const scopeKey = objectKeys.listScope(bucket, prefix)
+    const wasFetching = queryClient.isFetching({ queryKey: scopeKey }) > 0
+    await queryClient.cancelQueries({ queryKey: scopeKey })
     const removed = new Set(removedKeys)
     queryClient.setQueriesData<ObjectListCache>(
-      { queryKey: objectKeys.listScope(bucket, prefix) },
+      { queryKey: scopeKey },
       (data) =>
         data && {
           ...data,
@@ -266,6 +259,10 @@
           })),
         },
     )
+    // Cancelling reverted the listing to its pages from before the fetch, so load them again.
+    if (wasFetching) {
+      queryClient.invalidateQueries({ queryKey: scopeKey, refetchType: 'active' })
+    }
   }
 
   /** Refetches the loaded pages after a delete whose outcome is unknown. */
@@ -290,11 +287,11 @@
 
   const deleteObjectMutation = createMutation(() => ({
     mutationFn: (key: string) => deleteObjectApi(bucket, key),
-    onSuccess: (_data, key) => {
+    onSuccess: async (_data, key) => {
       toast.success(`"${displayName(key)}" deleted`)
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== key))
       if (detailFile?.key === key) detailFile = null
-      removeFromObjectCache([key], [])
+      await removeFromObjectCache([key], [])
       markParentListingsStale()
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
@@ -309,7 +306,7 @@
       ])
       return { objectResult, folderResult }
     },
-    onSuccess: ({ objectResult, folderResult }, { folders, objects }) => {
+    onSuccess: async ({ objectResult, folderResult }, { folders, objects }) => {
       const foldersOk = folders.length - folderResult.failed.length
       const objectsOk = objects.length - objectResult.failed.length
       const failed = [...objectResult.failed, ...folderResult.failed]
@@ -332,7 +329,7 @@
         )
       }
       const failedKeys = new Set(failed)
-      removeFromObjectCache(
+      await removeFromObjectCache(
         objects.filter((key) => !failedKeys.has(key)),
         folders.filter((folder) => !failedKeys.has(folder)),
       )
@@ -356,7 +353,7 @@
 
   const deleteFolderMutation = createMutation(() => ({
     mutationFn: (folderPrefix: string) => deleteFolderApi(bucket, folderPrefix),
-    onSuccess: (result, folderPrefix) => {
+    onSuccess: async (result, folderPrefix) => {
       const label = prefixLabel(folderPrefix)
       toast.success(
         result.deleted === 0
@@ -365,7 +362,7 @@
       )
       pendingDeletePrefix = null
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== folderPrefix))
-      removeFromObjectCache([], [folderPrefix])
+      await removeFromObjectCache([], [folderPrefix])
       markParentListingsStale()
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
@@ -427,6 +424,13 @@
     ...files.map((file): ListRow => ({ kind: 'file', key: file.key, file })),
   ])
 
+  /**
+   * Index of the row that holds keyboard focus. The virtualizer always renders it, even after it
+   * scrolls out of the window, so focus is not dropped to the body. Plain state: it is read by
+   * the range extractor on each scroll, not used to drive rendering.
+   */
+  let focusedRowIndex: number | null = null
+
   /** Only rows near the viewport are rendered; the rest are spacer rows. */
   const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
     count: 0,
@@ -434,6 +438,13 @@
     estimateSize: () => VIRTUAL_ROW_HEIGHT,
     overscan: 12,
     getItemKey: (index) => listRows[index]?.key ?? index,
+    rangeExtractor: (range) => {
+      const indexes = defaultRangeExtractor(range)
+      if (focusedRowIndex === null || (focusedRowIndex >= range.startIndex && focusedRowIndex <= range.endIndex)) {
+        return indexes
+      }
+      return [...indexes, focusedRowIndex].sort((a, b) => a - b)
+    },
   })
 
   $effect(() => {
@@ -447,6 +458,33 @@
     untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
   })
 
+  // Fetches only once the rendered window reaches the last loaded row. Before the first page
+  // has rows, the window is empty, so this does not fire until the list can actually be scrolled.
+  $effect(() => {
+    const lastRenderedIndex = $virtualizer.getVirtualItems().at(-1)?.index
+    if (lastRenderedIndex !== undefined && lastRenderedIndex >= listRows.length - 1) {
+      maybeFetchNextPage()
+    }
+  })
+
+  $effect(() => {
+    const body = tableBody
+    if (!body) return
+    const trackFocus = (event: FocusEvent) => {
+      const row = (event.target as HTMLElement).closest('tr[aria-rowindex]')
+      focusedRowIndex = row ? Number(row.getAttribute('aria-rowindex')) - 2 : null
+    }
+    const clearFocus = (event: FocusEvent) => {
+      if (!event.relatedTarget) focusedRowIndex = null
+    }
+    body.addEventListener('focusin', trackFocus)
+    body.addEventListener('focusout', clearFocus)
+    return () => {
+      body.removeEventListener('focusin', trackFocus)
+      body.removeEventListener('focusout', clearFocus)
+    }
+  })
+
   // The shared menu is anchored to a fixed point, so it would drift from its row on scroll.
   $effect(() => {
     const scroll = tableBody ? scrollContainerOf(tableBody) : null
@@ -456,11 +494,25 @@
     return () => scroll.removeEventListener('scroll', closeMenu)
   })
 
+  /** Index the open menu's row had when the menu opened; a different index means it moved. */
+  let menuRowIndex = -1
+
+  // A refetch or resize can move the row under the fixed-position menu, or remove it.
+  $effect(() => {
+    const row = menuRow
+    listRows
+    viewportWidth
+    if (!menuOpen || !row) return
+    const currentIndex = listRows.findIndex((candidate) => candidate.key === row.key)
+    if (currentIndex !== menuRowIndex) menuOpen = false
+  })
+
   function openRowMenu(row: ListRow, button: HTMLElement) {
     const rect = button.getBoundingClientRect()
     menuAnchor = { top: rect.top, left: rect.left, width: rect.width, height: rect.height }
     menuReturnFocus = button
     menuRow = row
+    menuRowIndex = listRows.findIndex((candidate) => candidate.key === row.key)
     menuOpen = true
   }
 
@@ -519,10 +571,17 @@
   const upPrefix = $derived(prefix.replace(/[^/]+\/$/, ''))
   const showType = $derived(!(detailFile && wide))
 
+  /**
+   * Header classes per column. With a fixed table layout the column widths come from the header
+   * row, so the name header must claim the remaining width itself or it collapses on narrow
+   * viewports while the other columns keep their fixed widths.
+   */
   function columnClass(id: string): string | undefined {
     switch (id) {
       case 'select':
         return 'w-9 p-0'
+      case 'name':
+        return 'w-full'
       case 'size':
         return 'w-24 text-right'
       case 'modified':
@@ -922,7 +981,8 @@
         </EmptyState>
       </div>
     {:else}
-      <Table.Root class="table-fixed" aria-rowcount={objectsQuery.hasNextPage ? -1 : listRows.length + 1}>
+      <!-- Fixed columns sum to 168px; the name column keeps at least 160px, so the table scrolls sideways below 328px. -->
+      <Table.Root class="table-fixed min-w-[328px]" aria-rowcount={objectsQuery.hasNextPage ? -1 : listRows.length + 1}>
         <Table.Header>
           {#each objectTable.getHeaderGroups() as headerGroup (headerGroup.id)}
             <Table.Row>
@@ -955,12 +1015,13 @@
               </Table.Row>
             {/each}
           {:else}
-            {const items = $derived($virtualizer.getVirtualItems())}
+            {const items = $derived($virtualizer.getVirtualItems().filter((item) => item.index < listRows.length))}
             {const padding = $derived(virtualPadding(items, $virtualizer.getTotalSize(), $virtualizer.options.scrollMargin))}
-            {#if padding.top > 0}
-              <tr aria-hidden="true"><td colspan={showType ? 6 : 5} class="p-0" style:height="{padding.top}px"></td></tr>
-            {/if}
-            {#each items as item (item.key)}
+            {#each items as item, position (item.key)}
+              {const gap = $derived(gapBefore(item, items[position - 1], $virtualizer.options.scrollMargin))}
+              {#if gap > 0}
+                <tr aria-hidden="true"><td colspan={showType ? 6 : 5} class="p-0" style:height="{gap}px"></td></tr>
+              {/if}
               {const row = $derived(listRows[item.index]!)}
               {#if row.kind === 'folder'}
                 {const p = $derived(row.key)}

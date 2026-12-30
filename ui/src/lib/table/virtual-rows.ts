@@ -20,6 +20,16 @@ export function bodyOffsetInScroll(body: HTMLElement, scroll: HTMLElement): numb
 }
 
 /**
+ * Height of the unrendered rows between `previous` and `item`. A focused row kept outside the
+ * window makes the rendered items non-contiguous, so every gap needs its own spacer. The first
+ * item's gap is measured from the top of the table body.
+ */
+export function gapBefore(item: VirtualItem, previous: VirtualItem | undefined, scrollMargin: number): number {
+  const previousEnd = previous ? previous.end : scrollMargin
+  return Math.max(0, item.start - previousEnd)
+}
+
+/**
  * Height of the spacer rows above and below the rendered window, so the scrollbar covers the
  * full list. `totalSize` is the virtualizer's size without the scroll margin.
  */
