@@ -656,6 +656,18 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<repos::ReplacedEntries, StorageError> {
+        meta_op!(
+            self,
+            "get_replaced_entries",
+            repos::get_replaced_entries(&self.ctx, bucket, key).await
+        )
+    }
+
     async fn delete_object_version_meta(
         &self,
         bucket: &str,

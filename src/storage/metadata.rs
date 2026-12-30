@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 pub use crate::db::repos::PutBucketContext;
+use crate::db::repos::ReplacedEntries;
 
 use super::compression::Compression;
 use super::compression_job::{CompressionCandidate, CompressionState};
@@ -226,6 +227,13 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<ObjectMeta, StorageError>;
+    /// The current object and the `null` version of `key`, read in one call for a write or delete
+    /// that replaces them. Each entry is loaded without tags, ACL or checksum.
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ReplacedEntries, StorageError>;
     /// Deletes one version and repoints the current object in the same transaction. Returns
     /// whether the current object changed, so callers only resync blobs when it did.
     async fn delete_object_version_meta(

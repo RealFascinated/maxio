@@ -663,6 +663,14 @@ impl MetadataStore for RacingMetadataStore {
             .await
     }
 
+    async fn get_replaced_entries(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<maxio::db::repos::ReplacedEntries, StorageError> {
+        self.inner.get_replaced_entries(bucket, key).await
+    }
+
     async fn commit_key_write(
         &self,
         bucket: &str,

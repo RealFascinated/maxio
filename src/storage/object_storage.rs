@@ -155,33 +155,6 @@ fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
     }
 }
 
-/// The current row of `key`, or `None` when the key has no object.
-async fn find_current_row(
-    meta: &dyn MetadataStore,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<ObjectMeta>, StorageError> {
-    match meta.get_object_meta(bucket, key).await {
-        Ok(current) => Ok(Some(current)),
-        Err(StorageError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-/// The `null` version of `key`: the current null object, or the noncurrent null version. `None`
-/// when the key has no null version.
-async fn find_null_version(
-    meta: &dyn MetadataStore,
-    bucket: &str,
-    key: &str,
-) -> Result<Option<ObjectMeta>, StorageError> {
-    match meta.get_object_version_meta(bucket, key, "null").await {
-        Ok(null) => Ok(Some(null)),
-        Err(StorageError::VersionNotFound(_) | StorageError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 /// Removes the version file a write created for `object_meta`, when it has one. Called only for
 /// a write that did not commit, so the file is unreferenced; a failed removal only leaks it.
 async fn discard_uncommitted_version(
@@ -383,11 +356,8 @@ impl ObjectStorage {
                 let (existing_null, current) = if versioning == VersioningState::Unversioned {
                     (None, None)
                 } else {
-                    let existing_null =
-                        find_null_version(meta.as_ref(), &bucket_owned, &key_owned).await?;
-                    let current =
-                        find_current_row(meta.as_ref(), &bucket_owned, &key_owned).await?;
-                    (existing_null, current)
+                    let replaced = meta.get_replaced_entries(&bucket_owned, &key_owned).await?;
+                    (replaced.null, replaced.current)
                 };
                 object_meta.last_modified = versioned_last_modified(existing_null.as_ref());
                 object_meta.version_id =
@@ -729,12 +699,14 @@ impl ObjectStorage {
         key: &str,
         versioning: VersioningState,
     ) -> Result<DeleteResult, StorageError> {
-        let current = find_current_row(self.meta.as_ref(), bucket, key).await?;
+        let replaced = self.meta.get_replaced_entries(bucket, key).await?;
+        // An enabled delete leaves the null version alone, so its marker keeps its own timestamp.
         let existing_null = if versioning == VersioningState::Suspended {
-            find_null_version(self.meta.as_ref(), bucket, key).await?
+            replaced.null
         } else {
             None
         };
+        let current = replaced.current;
         if let Some(current) = current.as_ref()
             && (versioning == VersioningState::Enabled || current.version_id.is_some())
         {

@@ -8,13 +8,18 @@ use crate::db::schema::{
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
+use diesel::pg::Pg;
 use diesel::prelude::*;
-use diesel::sql_types::{Array, Text};
+use diesel::query_builder::{AstPass, QueryFragment};
+use diesel::result::QueryResult;
+use diesel::sql_types::{Array, Text, Timestamptz, Uuid as SqlUuid};
+use diesel_async::methods::ExecuteDsl;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::objects::{
-    ObjectRow, do_upsert_object, row_into_meta, row_into_read_meta, write_through_read_cache,
+    ObjectRow, row_into_meta, row_into_read_meta, upsert_object_in_transaction,
+    write_through_read_cache,
 };
 use super::{
     AclGrantRow, db_err, encode_grantee, format_ts, get_conn, grants_to_acl, parse_ts,
@@ -186,20 +191,41 @@ async fn demote_current_entries(
     bucket_id: Uuid,
     key: &str,
 ) -> Result<(), StorageError> {
-    diesel::update(
-        object_versions::table
-            .filter(object_versions::bucket_id.eq(bucket_id))
-            .filter(object_versions::key.eq(key))
-            .filter(object_versions::is_current.eq(true)),
+    ExecuteDsl::execute(
+        DemoteCurrentEntries {
+            bucket_id,
+            key,
+            noncurrent_since: Utc::now(),
+        },
+        conn,
     )
-    .set((
-        object_versions::is_current.eq(false),
-        object_versions::noncurrent_since.eq(Some(Utc::now())),
-    ))
-    .execute(conn)
     .await
     .map_err(db_err)?;
     Ok(())
+}
+
+/// The demotion as a typed fragment rather than a diesel `update`: diesel never caches an update
+/// as a prepared statement, so every write would re-plan it. The static query id lets diesel-async
+/// cache it.
+#[derive(diesel::QueryId)]
+struct DemoteCurrentEntries<'a> {
+    bucket_id: Uuid,
+    key: &'a str,
+    noncurrent_since: DateTime<Utc>,
+}
+
+/// The SQL is split around its bind parameters: every value is bound, never spliced into the text.
+impl QueryFragment<Pg> for DemoteCurrentEntries<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql("UPDATE object_versions SET is_current = FALSE, noncurrent_since = ");
+        pass.push_bind_param::<Timestamptz, _>(&self.noncurrent_since)?;
+        pass.push_sql(" WHERE bucket_id = ");
+        pass.push_bind_param::<SqlUuid, _>(&self.bucket_id)?;
+        pass.push_sql(" AND key = ");
+        pass.push_bind_param::<Text, _>(&self.key)?;
+        pass.push_sql(" AND is_current = TRUE");
+        Ok(())
+    }
 }
 
 /// Keeps the current null object as the key's `null` row before a versioned write replaces it.
@@ -223,18 +249,39 @@ async fn demote_null_object(
 async fn lock_keys(
     conn: &mut AsyncPgConnection,
     bucket_id: Uuid,
-    keys: &[&str],
+    keys: Vec<&str>,
 ) -> Result<(), StorageError> {
-    diesel::sql_query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1 || '/' || key, 0)) \
-         FROM unnest($2) AS locked(key)",
+    ExecuteDsl::execute(
+        LockKeys {
+            bucket_id: bucket_id.to_string(),
+            keys,
+        },
+        conn,
     )
-    .bind::<Text, _>(bucket_id.to_string())
-    .bind::<Array<Text>, _>(keys)
-    .execute(conn)
     .await
     .map_err(db_err)?;
     Ok(())
+}
+
+/// The advisory locks as a typed fragment, for the same reason as `DemoteCurrentEntries`: a raw
+/// `sql_query` is never cached as a prepared statement.
+#[derive(diesel::QueryId)]
+struct LockKeys<'a> {
+    bucket_id: String,
+    keys: Vec<&'a str>,
+}
+
+/// The SQL is split around its bind parameters: the bucket and the key array are bound, never
+/// spliced into the text.
+impl QueryFragment<Pg> for LockKeys<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql("SELECT pg_advisory_xact_lock(hashtextextended(");
+        pass.push_bind_param::<Text, _>(&self.bucket_id)?;
+        pass.push_sql(" || '/' || key, 0)) FROM unnest(");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(") AS locked(key)");
+        Ok(())
+    }
 }
 
 /// Removes the key's `null` row, if any, and reports whether one existed.
@@ -269,7 +316,7 @@ pub async fn commit_key_write(
     let (outcome, updates) = conn
         .transaction::<_, StorageError, _>(async |conn| {
             let mut updates = Vec::new();
-            lock_keys(conn, bucket_id, &[key]).await?;
+            lock_keys(conn, bucket_id, vec![key]).await?;
             let current: Option<ObjectRow> = objects::table
                 .filter(objects::bucket_id.eq(bucket_id))
                 .filter(objects::key.eq(key))
@@ -296,7 +343,9 @@ pub async fn commit_key_write(
                         updates.push(ReadCacheUpdate::Absent(key.to_string()));
                     } else {
                         let last_modified = parse_ts(&meta.last_modified)?;
-                        do_upsert_object(conn, bucket_id, meta, last_modified).await?;
+                        upsert_object_in_transaction(conn, bucket_id, meta, last_modified)
+                            .await
+                            .map_err(db_err)?;
                         updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
                     }
                     CommitOutcome {
@@ -308,7 +357,9 @@ pub async fn commit_key_write(
                         delete_null_version_row(conn, bucket_id, key).await?;
                     demote_current_entries(conn, bucket_id, key).await?;
                     let last_modified = parse_ts(&meta.last_modified)?;
-                    do_upsert_object(conn, bucket_id, meta, last_modified).await?;
+                    upsert_object_in_transaction(conn, bucket_id, meta, last_modified)
+                        .await
+                        .map_err(db_err)?;
                     updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
                     CommitOutcome {
                         removed_null_version,
@@ -376,6 +427,53 @@ pub async fn get_object_version_meta(
         })?;
 
     version_row_into_meta(&mut conn, row).await
+}
+
+/// The entries a versioned write or delete of one key replaces. They carry no tags, ACL or
+/// checksum, because callers only read their version id, timestamp and payload size.
+#[derive(Debug)]
+pub struct ReplacedEntries {
+    pub current: Option<ObjectMeta>,
+    pub null: Option<ObjectMeta>,
+}
+
+/// Reads the key's current object and its `null` version in one call, so a versioned write or
+/// delete does not need separate lookups. The `null` version is the current object when that
+/// object is the null one; otherwise it is the key's `null` row, and that second query only runs
+/// when the current object is not itself null.
+pub async fn get_replaced_entries(
+    ctx: &DbContext,
+    bucket_name: &str,
+    key: &str,
+) -> Result<ReplacedEntries, StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    let current_row: Option<ObjectRow> = objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq(key))
+        .select(ObjectRow::as_select())
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(db_err)?;
+    let current = current_row.map(row_into_read_meta);
+    let null = match current.as_ref() {
+        Some(current) if current.version_id.is_none() => Some(current.clone()),
+        _ => {
+            let null_row: Option<VersionRow> = object_versions::table
+                .filter(object_versions::bucket_id.eq(bucket_id))
+                .filter(object_versions::key.eq(key))
+                .filter(object_versions::version_id.eq("null"))
+                .select(VersionRow::as_select())
+                .first(&mut conn)
+                .await
+                .optional()
+                .map_err(db_err)?;
+            null_row.map(version_row_into_read_meta)
+        }
+    };
+    Ok(ReplacedEntries { current, null })
 }
 
 pub async fn list_object_versions_page(
@@ -665,7 +763,7 @@ pub async fn delete_object_versions_batch(
         .transaction::<_, StorageError, _>(async |conn| {
             let mut updates = Vec::new();
             let sorted_keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            lock_keys(conn, bucket_id, &sorted_keys).await?;
+            lock_keys(conn, bucket_id, sorted_keys).await?;
 
             // Pre-delete state of the affected keys decides which removed rows were current.
             let rows: Vec<(Uuid, String, String, bool)> = object_versions::table
@@ -795,7 +893,9 @@ async fn repoint_current(
             let last_modified = parse_ts(&meta.last_modified)?;
             if is_null_row {
                 meta.version_id = None;
-                do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
+                upsert_object_in_transaction(conn, bucket_id, &meta, last_modified)
+                    .await
+                    .map_err(db_err)?;
                 diesel::delete(
                     object_versions::table.filter(object_versions::id.eq(newest_row_id)),
                 )
@@ -803,7 +903,9 @@ async fn repoint_current(
                 .await
                 .map_err(db_err)?;
             } else {
-                do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
+                upsert_object_in_transaction(conn, bucket_id, &meta, last_modified)
+                    .await
+                    .map_err(db_err)?;
                 set_current_entry(conn, bucket_id, key, newest_row_id).await?;
             }
             updates.push(ReadCacheUpdate::Current(Box::new(meta)));
