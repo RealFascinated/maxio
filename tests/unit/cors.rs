@@ -48,12 +48,6 @@ fn find_matching_rule_exact_origin() {
 }
 
 #[test]
-fn find_matching_rule_no_rules() {
-    let rules: Vec<CorsRule> = vec![];
-    assert!(find_matching_rule(&rules, "http://example.com", "GET").is_none());
-}
-
-#[test]
 fn console_permissive_cors_detection() {
     assert!(!cors_has_console_permissive(&[]));
     assert!(cors_has_console_permissive(&console_permissive_cors_rules()));

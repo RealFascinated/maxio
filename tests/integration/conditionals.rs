@@ -67,54 +67,22 @@ async fn test_get_object_conditional_headers() {
     )
     .await;
     assert_eq!(ok_none.status(), 200);
-}
 
-#[tokio::test]
-async fn test_head_object_conditional_if_match() {
-    let base_url = start_server().await;
-    let bucket = "cond-head-bucket";
-
-    assert_eq!(
-        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
-            .await
-            .status(),
-        200
-    );
-    assert_eq!(
-        s3_request(
-            "PUT",
-            &format!("{}/{bucket}/file.txt", base_url),
-            b"data".to_vec(),
-        )
-        .await
-        .status(),
-        200
-    );
-
-    let head = s3_request("HEAD", &format!("{}/{bucket}/file.txt", base_url), vec![]).await;
-    let etag = head
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-
-    let ok = s3_request_with_headers(
+    let head_ok = s3_request_with_headers(
         "HEAD",
-        &format!("{}/{bucket}/file.txt", base_url),
+        &format!("{}/{bucket}/cond.txt", base_url),
         vec![],
         vec![("if-match", &etag)],
     )
     .await;
-    assert_eq!(ok.status(), 200);
+    assert_eq!(head_ok.status(), 200);
 
-    let fail = s3_request_with_headers(
+    let head_fail = s3_request_with_headers(
         "HEAD",
-        &format!("{}/{bucket}/file.txt", base_url),
+        &format!("{}/{bucket}/cond.txt", base_url),
         vec![],
         vec![("if-match", "\"bad\"")],
     )
     .await;
-    assert_eq!(fail.status(), 412);
+    assert_eq!(head_fail.status(), 412);
 }

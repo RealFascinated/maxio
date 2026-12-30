@@ -334,6 +334,24 @@ pub async fn start_server_with_default_buckets(default_buckets: &str) -> ServerH
     }
 }
 
+/// Serves `state`'s router on a random local port in the background and returns its base URL.
+pub async fn serve(state: AppState) -> String {
+    let app = server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    format!("http://{}", addr)
+}
+
 /// Sign a request with AWS Signature V4.
 pub fn sign_request(method: &str, url: &str, headers: &mut Vec<(String, String)>, body: &[u8]) {
     sign_request_with_creds(method, url, headers, body, ACCESS_KEY, SECRET_KEY);
@@ -344,6 +362,27 @@ pub fn sign_request_with_creds(
     url: &str,
     headers: &mut Vec<(String, String)>,
     body: &[u8],
+    access_key: &str,
+    secret_key: &str,
+) {
+    add_sigv4_headers(
+        method,
+        url,
+        &hex::encode(Sha256::digest(body)),
+        headers,
+        access_key,
+        secret_key,
+    );
+}
+
+/// Appends the `host`, `x-amz-date`, `x-amz-content-sha256` and `authorization` headers for a SigV4
+/// request. Every header already in `headers` is signed, so callers add the headers they want covered first.
+/// `payload_hash` is the hex SHA-256 of the body, or a `STREAMING-*` literal for chunked uploads.
+fn add_sigv4_headers(
+    method: &str,
+    url: &str,
+    payload_hash: &str,
+    headers: &mut Vec<(String, String)>,
     access_key: &str,
     secret_key: &str,
 ) {
@@ -358,11 +397,9 @@ pub fn sign_request_with_creds(
     let date_stamp = now.format("%Y%m%d").to_string();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
 
-    let payload_hash = hex::encode(Sha256::digest(body));
-
-    headers.push(("host".to_string(), host_header.clone()));
+    headers.push(("host".to_string(), host_header));
     headers.push(("x-amz-date".to_string(), amz_date.clone()));
-    headers.push(("x-amz-content-sha256".to_string(), payload_hash.clone()));
+    headers.push(("x-amz-content-sha256".to_string(), payload_hash.to_string()));
 
     headers.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -388,7 +425,18 @@ pub fn sign_request_with_creds(
         scope,
         hex::encode(Sha256::digest(canonical_request.as_bytes()))
     );
+    let signature = sigv4_signature(secret_key, &date_stamp, &string_to_sign);
 
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        access_key, scope, signed_headers_str, signature
+    );
+    headers.push(("authorization".to_string(), auth));
+}
+
+/// Derives the SigV4 signing key and signs `string_to_sign` (region `REGION`, service `s3`).
+/// Kept independent of `maxio::auth` so the tests never sign with the code under test.
+pub fn sigv4_signature(secret_key: &str, date_stamp: &str, string_to_sign: &str) -> String {
     let key = format!("AWS4{}", secret_key);
     let mut mac = HmacSha256::new_from_slice(key.as_bytes()).unwrap();
     mac.update(date_stamp.as_bytes());
@@ -408,13 +456,7 @@ pub fn sign_request_with_creds(
 
     let mut mac = HmacSha256::new_from_slice(&signing_key).unwrap();
     mac.update(string_to_sign.as_bytes());
-    let signature = hex::encode(mac.finalize().into_bytes());
-
-    let auth = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-        access_key, scope, signed_headers_str, signature
-    );
-    headers.push(("authorization".to_string(), auth));
+    hex::encode(mac.finalize().into_bytes())
 }
 
 pub fn client() -> reqwest::Client {
@@ -581,6 +623,28 @@ pub async fn s3_request_compact(method: &str, url: &str, body: Vec<u8>) -> reqwe
     }
 
     builder.send().await.unwrap()
+}
+
+/// Signed headers for a PUT whose body is AWS chunked with STREAMING-AWS4-HMAC-SHA256-PAYLOAD.
+/// Includes the unsigned content-type; callers attach their own chunked body.
+pub fn streaming_auth_headers(url: &str, decoded_length: usize) -> Vec<(String, String)> {
+    let mut headers = vec![(
+        "x-amz-decoded-content-length".to_string(),
+        decoded_length.to_string(),
+    )];
+    add_sigv4_headers(
+        "PUT",
+        url,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        &mut headers,
+        ACCESS_KEY,
+        SECRET_KEY,
+    );
+    headers.push((
+        "content-type".to_string(),
+        "application/octet-stream".to_string(),
+    ));
+    headers
 }
 
 /// Build a PUT request with STREAMING-AWS4-HMAC-SHA256-PAYLOAD (AWS chunked encoding).
@@ -947,6 +1011,168 @@ pub async fn console_login_with_creds(
         .next()
         .unwrap()
         .to_string()
+}
+
+/// Creates IAM user `name` with one access key and returns `(access_key_id, secret)`.
+pub async fn create_user_with_key(base_url: &str, name: &str) -> (String, String) {
+    let resp = iam_action(base_url, &[("Action", "CreateUser"), ("UserName", name)]).await;
+    assert_eq!(resp.status(), 200);
+
+    let resp = iam_action(
+        base_url,
+        &[("Action", "CreateAccessKey"), ("UserName", name)],
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    (
+        extract_xml_tag(&body, "AccessKeyId").unwrap(),
+        extract_xml_tag(&body, "SecretAccessKey").unwrap(),
+    )
+}
+
+/// Sends a console API request, logging in first. The body is `null` when the response isn't JSON.
+pub async fn console_request(
+    base_url: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let session = console_login(base_url).await;
+    console_request_with_session(base_url, &session, method, path, body).await
+}
+
+pub async fn console_request_with_session(
+    base_url: &str,
+    session: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (reqwest::StatusCode, serde_json::Value) {
+    let mut request = client()
+        .request(method, format!("{base_url}{path}"))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", base_url);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let resp = request.send().await.unwrap();
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or_default())
+}
+
+/// Polls `/api/jobs/{id}` until the job leaves `running` and returns it. Panics if it takes over ~20s.
+pub async fn wait_for_job(base_url: &str, id: &str) -> serde_json::Value {
+    // Log in once: logging in on every poll hits the login rate limit when the job is slow.
+    let session = console_login(base_url).await;
+    for _ in 0..200 {
+        let (_, body) = console_request_with_session(
+            base_url,
+            &session,
+            reqwest::Method::GET,
+            &format!("/api/jobs/{id}"),
+            None,
+        )
+        .await;
+        if body["job"]["status"] != "running" {
+            return body["job"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("job did not finish");
+}
+
+/// Creates a console user through the API, asserting success, and returns the response body.
+pub async fn create_console_user(
+    base_url: &str,
+    session: &str,
+    username: &str,
+) -> serde_json::Value {
+    let response = client()
+        .post(format!("{base_url}/api/users"))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", base_url)
+        .json(&serde_json::json!({ "username": username }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+/// Returns the `(access key id, secret access key)` pair from a created user's response body.
+pub fn console_access_key(user: &serde_json::Value) -> (String, String) {
+    let access_key = user["accessKey"]["accessKeyId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let secret = user["accessKey"]["secretAccessKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (access_key, secret)
+}
+
+/// Creates a console user with `policy` attached as `read-access`, returning its access key and secret.
+pub async fn create_console_user_with_policy(
+    base_url: &str,
+    session: &str,
+    username: &str,
+    policy: &str,
+) -> (String, String) {
+    let user = create_console_user(base_url, session, username).await;
+    let put_policy = client()
+        .put(format!(
+            "{base_url}/api/users/{username}/policies/read-access"
+        ))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", base_url)
+        .json(&serde_json::json!({ "document": policy }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_policy.status(), 200);
+    console_access_key(&user)
+}
+
+/// Collects the items of a JSON array of strings. Panics on any item that isn't a string.
+pub fn strings(list: &serde_json::Value) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Collects `field` from each object in a JSON array. Panics if an item lacks the field or it isn't a string.
+pub fn field_strings(list: &serde_json::Value, field: &str) -> Vec<String> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Enables versioning on `bucket` via the S3 API and asserts success.
+pub async fn enable_versioning(base_url: &str, bucket: &str) {
+    let body =
+        br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#.to_vec();
+    let response = s3_request("PUT", &format!("{}/{bucket}?versioning", base_url), body).await;
+    assert_eq!(response.status(), 200);
+}
+
+/// Enables compression on `bucket` through the console API and asserts success.
+pub async fn enable_compression(base_url: &str, bucket: &str) {
+    let session = console_login(base_url).await;
+    let set = client()
+        .put(format!("{base_url}/api/buckets/{bucket}/compression"))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", base_url)
+        .json(&serde_json::json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set.status(), 200);
 }
 
 pub fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
