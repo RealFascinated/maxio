@@ -24,6 +24,8 @@ mod config;
 mod db;
 mod embedded;
 mod error;
+#[cfg(unix)]
+mod fd_limit;
 mod iam;
 mod jobs;
 mod metrics;
@@ -51,6 +53,9 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    #[cfg(unix)]
+    fd_limit::raise_open_file_limit();
 
     if config.access_key == "maxioadmin"
         && config.secret_key == "maxioadmin"
