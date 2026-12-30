@@ -1,5 +1,6 @@
 use clap::Args;
 use std::env;
+use std::time::Duration;
 
 fn first_env_value(keys: &[&str]) -> Option<String> {
     keys.iter()
@@ -129,11 +130,15 @@ pub struct Config {
     pub db_prepared_statement_cache: bool,
 }
 
+/// How long a pool checkout waits for a free connection before failing.
+const DB_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Postgres pool tuning passed to [`crate::db::create_pool`].
 #[derive(Debug, Clone, Copy)]
 pub struct PoolSettings {
     pub max_size: u32,
     pub prepared_statement_cache: bool,
+    pub wait_timeout: Duration,
 }
 
 impl Default for PoolSettings {
@@ -141,6 +146,7 @@ impl Default for PoolSettings {
         Self {
             max_size: 16,
             prepared_statement_cache: true,
+            wait_timeout: DB_POOL_WAIT_TIMEOUT,
         }
     }
 }
@@ -150,6 +156,7 @@ impl From<&Config> for PoolSettings {
         Self {
             max_size: config.db_pool_size,
             prepared_statement_cache: config.db_prepared_statement_cache,
+            wait_timeout: DB_POOL_WAIT_TIMEOUT,
         }
     }
 }

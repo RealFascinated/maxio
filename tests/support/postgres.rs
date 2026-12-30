@@ -25,6 +25,7 @@ const TEMPLATE_DATABASE: &str = "maxio_template";
 pub const TEST_POOL_SETTINGS: PoolSettings = PoolSettings {
     max_size: 4,
     prepared_statement_cache: true,
+    wait_timeout: std::time::Duration::from_secs(30),
 };
 
 struct SharedPostgres {
