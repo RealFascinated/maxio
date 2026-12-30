@@ -102,9 +102,13 @@ pub async fn list_compression_candidates(
                 .into_boxed();
             if let (Some(key), Some(version)) = (&state.cursor_key, &state.cursor_version) {
                 query = query.filter(
-                    object_versions::key.gt(key).or(object_versions::key
-                        .eq(key)
-                        .and(object_versions::version_id.gt(version))),
+                    diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "(object_versions.key, object_versions.version_id) > (",
+                    )
+                    .bind::<Text, _>(key)
+                    .sql(", ")
+                    .bind::<Text, _>(version)
+                    .sql(")"),
                 );
             }
             let rows: Vec<(String, String)> = query
