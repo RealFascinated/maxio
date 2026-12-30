@@ -15,9 +15,7 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
-use crate::storage::checksum::{
-    decode_request_body, extract_upload_checksum, stored_checksum_matches_trailer,
-};
+use crate::storage::checksum::{DeclaredDigests, decode_request_body, extract_upload_checksum};
 
 pub async fn put_object(
     State(state): State<AppState>,
@@ -84,10 +82,13 @@ pub async fn put_object(
 
     let decoded = decode_request_body(&headers, body).await?;
 
-    let content_md5 = headers
-        .get("content-md5")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let declared = DeclaredDigests {
+        content_md5: headers
+            .get("content-md5")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string()),
+        trailer_lines: decoded.trailer_lines_handle(),
+    };
 
     let checksum = extract_upload_checksum(&headers);
     let inline_tags = parse_amz_tagging_header(&headers)?;
@@ -97,7 +98,6 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok());
 
-    let trailer_handle = decoded.trailer_lines_handle();
     let result = state
         .storage
         .put_object(
@@ -107,36 +107,16 @@ pub async fn put_object(
             decoded.reader,
             checksum,
             content_length,
+            declared,
         )
         .await
         .map_err(|e| match e {
             StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),
             StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
             StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
+            StorageError::DigestMismatch(_) => S3Error::bad_digest(),
             _ => S3Error::internal(e),
         })?;
-
-    if let Some(handle) = trailer_handle {
-        let mismatch = {
-            let lines = handle.lock().unwrap();
-            !stored_checksum_matches_trailer(&lines, result.checksum_value.as_deref())
-        };
-        if mismatch {
-            let _ = state.storage.delete_object(&bucket, &key).await;
-            return Err(S3Error::bad_checksum("x-amz-checksum"));
-        }
-    }
-
-    if let Some(ref expected_md5) = content_md5 {
-        use base64::Engine;
-        let etag_hex = result.etag.trim_matches('"');
-        let md5_bytes = hex::decode(etag_hex).map_err(S3Error::internal)?;
-        let computed_md5 = base64::engine::general_purpose::STANDARD.encode(md5_bytes);
-        if computed_md5 != *expected_md5 {
-            let _ = state.storage.delete_object(&bucket, &key).await;
-            return Err(S3Error::bad_digest());
-        }
-    }
 
     if let Some(tags) = inline_tags {
         put_object_tags(&state, &bucket, &key, tags).await?;

@@ -646,6 +646,7 @@ async fn blob_small_flat_write_uses_buffered_path() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -678,6 +679,7 @@ async fn assemble_multipart_single_part_renames_without_copy() {
             1,
             Box::pin(std::io::Cursor::new(payload.clone())),
             None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -781,6 +783,7 @@ async fn blob_nested_key_crash_leftover_is_swept_once_old() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -817,6 +820,7 @@ async fn blob_fresh_multipart_temp_survives_sweep_and_publishes() {
                 part_number,
                 Box::pin(std::io::Cursor::new(payload.clone())),
                 None,
+                &Default::default(),
             )
             .await
             .unwrap();
@@ -867,6 +871,7 @@ async fn blob_write_recreates_missing_uploads_dir() {
             None,
             Some(4096),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -886,6 +891,7 @@ async fn blob_write_recreates_missing_uploads_dir() {
             None,
             Some(300 * 1024),
             Compression::None,
+            &Default::default(),
         )
         .await
         .unwrap();

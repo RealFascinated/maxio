@@ -40,6 +40,7 @@ async fn test_list_objects_page_db_pagination() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -115,6 +116,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -129,6 +131,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(std::io::Cursor::new(b"x")),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -143,6 +146,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
                 Box::pin(tokio::io::empty()),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap();
@@ -222,6 +226,7 @@ async fn test_put_rollback_when_publish_fails() {
             Box::pin(std::io::Cursor::new(b"data")),
             None,
             None,
+            Default::default(),
         )
         .await;
     assert!(matches!(put_err, Err(maxio::storage::StorageError::Io(_))));
@@ -315,6 +320,7 @@ async fn test_orphan_meta_scan_and_delete() {
             body,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -399,7 +405,15 @@ async fn test_lifecycle_sweep_expires_current_objects() {
 
     let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"stale object".to_vec()));
     storage
-        .put_object("lc-sweep-bucket", "old.txt", "text/plain", body, None, None)
+        .put_object(
+            "lc-sweep-bucket",
+            "old.txt",
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -469,14 +483,30 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
 
     let put_v1: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v1".to_vec()));
     let r1 = storage
-        .put_object("lc-nc-bucket", "obj.txt", "text/plain", put_v1, None, None)
+        .put_object(
+            "lc-nc-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v1,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     let vid1 = r1.version_id.unwrap();
 
     let put_v2: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"v2".to_vec()));
     storage
-        .put_object("lc-nc-bucket", "obj.txt", "text/plain", put_v2, None, None)
+        .put_object(
+            "lc-nc-bucket",
+            "obj.txt",
+            "text/plain",
+            put_v2,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 
@@ -557,6 +587,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             put_v1,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -571,6 +602,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             put_v2,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -598,6 +630,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             put_v3,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();

@@ -7,6 +7,7 @@ use axum::{
 use futures::TryStreamExt;
 
 use crate::server::AppState;
+use crate::storage::checksum::DeclaredDigests;
 
 use super::access::{console_bucket_check, console_object_check};
 use super::error::{ConsoleError, storage_error_response};
@@ -131,7 +132,15 @@ pub async fn upload_object(
 
     match state
         .storage
-        .put_object(&bucket, &key, content_type, Box::pin(reader), None, None)
+        .put_object(
+            &bucket,
+            &key,
+            content_type,
+            Box::pin(reader),
+            None,
+            None,
+            DeclaredDigests::default(),
+        )
         .await
     {
         Ok(result) => (
@@ -325,6 +334,7 @@ pub async fn create_folder(
             Box::pin(tokio::io::empty()),
             None,
             None,
+            DeclaredDigests::default(),
         )
         .await
     {

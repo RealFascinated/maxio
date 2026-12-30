@@ -106,6 +106,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             Box::pin(tokio::io::empty()),
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -117,6 +118,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             bytes(b"photo-data"),
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -128,6 +130,7 @@ async fn folder_delete_stats_counts_nested_objects() {
             bytes(b"note"),
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -158,7 +161,15 @@ async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
         ("cafe/menu.txt", &b"nope"[..], "text/plain"),
     ] {
         storage
-            .put_object("bucket", key, content_type, bytes(body), None, None)
+            .put_object(
+                "bucket",
+                key,
+                content_type,
+                bytes(body),
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
     }
@@ -193,6 +204,7 @@ async fn deleting_last_console_file_preserves_parent_folder_marker() {
             bytes(b"hello"),
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -227,6 +239,7 @@ async fn deleting_folder_marker_does_not_recreate_it() {
             Box::pin(tokio::io::empty()),
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -279,11 +292,27 @@ async fn batch_delete_keys_removes_objects() {
     create_test_bucket(storage.as_ref(), "bucket").await;
 
     storage
-        .put_object("bucket", "a.txt", "text/plain", bytes(b"a"), None, None)
+        .put_object(
+            "bucket",
+            "a.txt",
+            "text/plain",
+            bytes(b"a"),
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
     storage
-        .put_object("bucket", "b.txt", "text/plain", bytes(b"b"), None, None)
+        .put_object(
+            "bucket",
+            "b.txt",
+            "text/plain",
+            bytes(b"b"),
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 

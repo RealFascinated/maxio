@@ -18,7 +18,7 @@ use crate::xml::{
     types::{CopyObjectResult, CopyPartResult},
 };
 
-use crate::storage::checksum::extract_upload_checksum;
+use crate::storage::checksum::{DeclaredDigests, extract_upload_checksum};
 
 /// Parse the `x-amz-copy-source` header into (src_bucket, src_key).
 fn parse_copy_source(headers: &HeaderMap) -> Result<(String, String), S3Error> {
@@ -141,7 +141,14 @@ pub(super) async fn upload_part_copy(
     let checksum = extract_upload_checksum(&headers);
     let part = state
         .storage
-        .upload_part(&bucket, upload_id, part_number, reader, checksum)
+        .upload_part(
+            &bucket,
+            upload_id,
+            part_number,
+            reader,
+            checksum,
+            DeclaredDigests::default(),
+        )
         .await
         .map_err(multipart::map_storage_err)?;
 
@@ -206,7 +213,15 @@ pub(super) async fn copy_object(
     // Write destination
     let result = state
         .storage
-        .put_object(&bucket, &key, &content_type, reader, checksum, None)
+        .put_object(
+            &bucket,
+            &key,
+            &content_type,
+            reader,
+            checksum,
+            None,
+            DeclaredDigests::default(),
+        )
         .await
         .map_err(|e| match e {
             StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),

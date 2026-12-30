@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::signature_v4;
 use crate::config::Config;
+use crate::storage::checksum::DeclaredDigests;
 use crate::storage::{
     BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys, list_objects_all,
 };
@@ -163,6 +164,7 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
             Box::pin(tokio::io::empty()),
             None,
             None,
+            DeclaredDigests::default(),
         )
         .await?;
     Ok(())

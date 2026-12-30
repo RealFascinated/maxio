@@ -1,6 +1,18 @@
+use std::sync::{Arc, Mutex};
+
 use axum::http::HeaderMap;
 
 use super::algorithm::ChecksumAlgorithm;
+
+/// Digests a client declared for an upload body. The payload is verified against them before
+/// it is published, so a mismatched upload never replaces the object it targets.
+#[derive(Debug, Default, Clone)]
+pub struct DeclaredDigests {
+    /// Base64 `Content-MD5` header value.
+    pub content_md5: Option<String>,
+    /// Trailer lines of an aws-chunked body; filled only once the body has been fully read.
+    pub trailer_lines: Option<Arc<Mutex<Vec<String>>>>,
+}
 
 #[derive(Debug, Default, Clone)]
 struct ChecksumTrailers {

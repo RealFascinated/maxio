@@ -4,6 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::blob::{BlobStorage, validate_key, validate_upload_id};
+use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
 use super::metadata::{MetadataStore, PutBucketContext};
 use super::traits::{ListPage, Storage};
@@ -202,6 +203,7 @@ impl ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: &DeclaredDigests,
     ) -> Result<PutResult, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
@@ -255,6 +257,7 @@ impl ObjectStorage {
                 checksum,
                 content_length,
                 prep.compression.for_key(key),
+                declared,
             )
             .await?;
 
@@ -483,6 +486,7 @@ impl ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: &DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
@@ -497,20 +501,10 @@ impl ObjectStorage {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
         }
 
-        let (etag, size, checksum_algorithm, checksum_value) = match self
+        let (etag, size, checksum_algorithm, checksum_value) = self
             .blobs
-            .write_part(bucket, upload_id, part_number, body, checksum)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self
-                    .blobs
-                    .remove_part_file(bucket, upload_id, part_number)
-                    .await;
-                return Err(e);
-            }
-        };
+            .write_part(bucket, upload_id, part_number, body, checksum, declared)
+            .await?;
 
         let part = PartMeta {
             part_number,
@@ -804,10 +798,19 @@ impl Storage for ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .put_object_inner(bucket, key, content_type, body, checksum, content_length)
+            .put_object_inner(
+                bucket,
+                key,
+                content_type,
+                body,
+                checksum,
+                content_length,
+                &declared,
+            )
             .await;
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);
         self.record("put_object", t.elapsed(), bytes);
@@ -1044,10 +1047,11 @@ impl Storage for ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .upload_part_inner(bucket, upload_id, part_number, body, checksum)
+            .upload_part_inner(bucket, upload_id, part_number, body, checksum, &declared)
             .await;
         let bytes = result.as_ref().map(|part| part.size).unwrap_or(0);
         self.record("upload_part", t.elapsed(), bytes);
