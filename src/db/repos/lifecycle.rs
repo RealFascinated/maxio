@@ -77,13 +77,7 @@ pub async fn delete_bucket_lifecycle(ctx: &DbContext, bucket: &str) -> Result<()
     validate_bucket_name(bucket)?;
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket).await?;
-    diesel::delete(
-        bucket_lifecycle_rules::table.filter(bucket_lifecycle_rules::bucket_id.eq(bucket_id)),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(db_err)?;
-    Ok(())
+    replace_lifecycle_rules(&mut conn, bucket_id, &[]).await
 }
 
 /// Loads every bucket's rules and versioning state in one query, keeping only buckets with
@@ -285,7 +279,6 @@ pub async fn list_expired_noncurrent_versions(
         .filter(object_versions::is_current.eq(false))
         .filter(object_versions::is_delete_marker.eq(false))
         .filter(object_versions::is_folder_marker.eq(false))
-        .filter(object_versions::noncurrent_since.is_not_null())
         .filter(object_versions::noncurrent_since.lt(cutoff))
         .into_boxed();
 
@@ -406,7 +399,7 @@ async fn load_lifecycle_rules(
     conn: &mut diesel_async::AsyncPgConnection,
     bucket_id: Uuid,
 ) -> Result<Vec<LifecycleRule>, StorageError> {
-    let rows: Vec<(String, bool, String, JsonValue, i32)> = bucket_lifecycle_rules::table
+    let rows: Vec<(String, bool, String, JsonValue)> = bucket_lifecycle_rules::table
         .filter(bucket_lifecycle_rules::bucket_id.eq(bucket_id))
         .order(bucket_lifecycle_rules::sort_order.asc())
         .select((
@@ -414,16 +407,13 @@ async fn load_lifecycle_rules(
             bucket_lifecycle_rules::enabled,
             bucket_lifecycle_rules::prefix,
             bucket_lifecycle_rules::actions,
-            bucket_lifecycle_rules::sort_order,
         ))
         .load(conn)
         .await
         .map_err(db_err)?;
 
     rows.into_iter()
-        .map(|(id, enabled, prefix, actions_json, _)| {
-            rule_from_row(id, enabled, prefix, actions_json)
-        })
+        .map(|(id, enabled, prefix, actions_json)| rule_from_row(id, enabled, prefix, actions_json))
         .collect()
 }
 
