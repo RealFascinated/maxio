@@ -1,3 +1,4 @@
+use crate::storage::ObjectSideRows;
 use axum::http::HeaderMap;
 
 use crate::auth::signature_v4;
@@ -128,6 +129,7 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
             None,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await?;
     Ok(())

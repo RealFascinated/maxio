@@ -15,10 +15,11 @@ use diesel_async::{AsyncConnection, RunQueryDsl};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{clear_object_side_rows, db_err, do_upsert_object, get_conn, part_sizes_to_db};
+use super::{db_err, do_upsert_object, get_conn, part_sizes_to_db};
 
 /// Inserts one checksum row per `(bucket_id, key, algorithm, value)` entry. Callers run it after
-/// the upsert and clear in the same transaction, so the previous checksum rows are already gone.
+/// the upsert in the same transaction; the `objects` etag trigger has already dropped the
+/// previous checksum rows.
 async fn insert_object_checksums(
     conn: &mut diesel_async::AsyncPgConnection,
     checksums: &[(Uuid, &str, &str, &str)],
@@ -97,10 +98,9 @@ struct PendingUpsert {
 /// Every PUT used to be its own transaction, so concurrent writers serialized on one WAL flush
 /// each. Concurrent upserts are now coalesced into a single multi-row `INSERT .. ON CONFLICT`
 /// (one round trip, one commit). Callers still wait for the commit, so durability is unchanged.
-/// Each flush clears the tag, ACL and checksum rows of its keys in the same transaction as the
-/// upsert, so an overwrite never keeps the previous object's side rows. Batched objects carry no
-/// tags or ACL, so the clear is one statement for the whole batch, and the checksums they do carry
-/// are inserted by one more statement in that transaction.
+/// The `objects` etag trigger drops the previous side rows of each overwritten key. Batched objects
+/// carry no tags or ACL, so the only side rows a flush inserts are checksums, one statement in the
+/// flush's transaction. A flush without checksums is the upsert alone and needs no transaction.
 pub struct UpsertBatcher {
     queue: mpsc::UnboundedSender<PendingUpsert>,
 }
@@ -196,10 +196,6 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
         })
         .collect();
 
-    let targets: Vec<(Uuid, &str)> = batch
-        .iter()
-        .map(|p| (p.bucket_id, p.meta.key.as_str()))
-        .collect();
     let checksums: Vec<(Uuid, &str, &str, &str)> = winners
         .iter()
         .filter_map(
@@ -211,33 +207,33 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
             },
         )
         .collect();
-    let result = conn
-        .transaction::<_, diesel::result::Error, _>(async |conn| {
-            diesel::insert_into(objects::table)
-                .values(&rows)
-                .on_conflict((objects::bucket_id, objects::key))
-                .do_update()
-                .set((
-                    objects::size.eq(excluded(objects::size)),
-                    objects::etag.eq(excluded(objects::etag)),
-                    objects::content_type.eq(excluded(objects::content_type)),
-                    objects::last_modified.eq(excluded(objects::last_modified)),
-                    objects::owner_id.eq(excluded(objects::owner_id)),
-                    objects::owner_display_name.eq(excluded(objects::owner_display_name)),
-                    objects::version_id.eq(excluded(objects::version_id)),
-                    objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
-                    objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
-                    objects::part_sizes.eq(excluded(objects::part_sizes)),
-                    objects::compressed_size.eq(excluded(objects::compressed_size)),
-                ))
-                .execute(conn)
-                .await?;
-            // After the upsert, so its row locks order concurrent writers of the same keys.
-            clear_object_side_rows(conn, &targets).await?;
-            insert_object_checksums(conn, &checksums).await?;
-            Ok(())
+    let upsert = diesel::insert_into(objects::table)
+        .values(&rows)
+        .on_conflict((objects::bucket_id, objects::key))
+        .do_update()
+        .set((
+            objects::size.eq(excluded(objects::size)),
+            objects::etag.eq(excluded(objects::etag)),
+            objects::content_type.eq(excluded(objects::content_type)),
+            objects::last_modified.eq(excluded(objects::last_modified)),
+            objects::owner_id.eq(excluded(objects::owner_id)),
+            objects::owner_display_name.eq(excluded(objects::owner_display_name)),
+            objects::version_id.eq(excluded(objects::version_id)),
+            objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
+            objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
+            objects::part_sizes.eq(excluded(objects::part_sizes)),
+            objects::compressed_size.eq(excluded(objects::compressed_size)),
+        ));
+    // Without checksums the upsert is the whole flush, which one statement already makes atomic.
+    let result = if checksums.is_empty() {
+        upsert.execute(&mut *conn).await.map(|_| ())
+    } else {
+        conn.transaction::<_, diesel::result::Error, _>(async |conn| {
+            upsert.execute(conn).await?;
+            insert_object_checksums(conn, &checksums).await
         })
-        .await;
+        .await
+    };
     drop(rows);
 
     match result {

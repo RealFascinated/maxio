@@ -1,6 +1,7 @@
 //! End-to-end overwrite tests with scripted row-write faults. Each test runs against a writeback
 //! cache and a write-through cache where the scenario applies to both.
 
+use maxio::storage::ObjectSideRows;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -114,6 +115,7 @@ async fn put(storage: &Arc<dyn Storage>, key: &str, bytes: &[u8]) -> Result<(), 
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .map(|_| ())
@@ -848,6 +850,7 @@ async fn write_key(storage: Arc<dyn Storage>, bytes: Vec<u8>) -> Result<PutResul
             None,
             None,
             Default::default(),
+            Default::default(),
         )
         .await
 }
@@ -1214,6 +1217,7 @@ async fn compression_job_skips_rows_with_a_non_canonical_key() {
             Box::pin(std::io::Cursor::new(payload(1))),
             None,
             None,
+            Default::default(),
             Default::default(),
         )
         .await
