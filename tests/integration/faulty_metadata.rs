@@ -183,15 +183,45 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner.list_buckets_with_lifecycle().await
     }
 
+    async fn list_due_lifecycle_probes(
+        &self,
+        probes: &[maxio::db::repos::LifecycleProbe],
+    ) -> Result<Vec<usize>, StorageError> {
+        self.inner.list_due_lifecycle_probes(probes).await
+    }
+
+    async fn filter_still_due_current_objects(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keys: Vec<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner
+            .filter_still_due_current_objects(bucket_id, cutoff, keys)
+            .await
+    }
+
+    async fn filter_still_due_noncurrent_versions(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        versions: Vec<maxio::db::repos::ExpiredVersionRef>,
+    ) -> Result<Vec<maxio::db::repos::ExpiredVersionRef>, StorageError> {
+        self.inner
+            .filter_still_due_noncurrent_versions(bucket_id, cutoff, versions)
+            .await
+    }
+
     async fn list_expired_current_objects(
         &self,
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
         self.inner
-            .list_expired_current_objects(bucket_id, prefix, cutoff, limit)
+            .list_expired_current_objects(bucket_id, prefix, cutoff, start_after, limit)
             .await
     }
 
@@ -200,10 +230,11 @@ impl MetadataStore for FaultyMetadataStore {
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&maxio::db::repos::ExpiredVersionRef>,
         limit: i64,
     ) -> Result<Vec<maxio::db::repos::ExpiredVersionRef>, StorageError> {
         self.inner
-            .list_expired_noncurrent_versions(bucket_id, prefix, cutoff, limit)
+            .list_expired_noncurrent_versions(bucket_id, prefix, cutoff, start_after, limit)
             .await
     }
 

@@ -36,13 +36,10 @@ impl ChecksumAlgorithm {
     }
 
     pub fn from_request_header(header: &str) -> Option<Self> {
-        let lower = header.to_ascii_lowercase();
-        for algo in Self::all() {
-            if algo.header_name() == lower {
-                return Some(*algo);
-            }
-        }
-        None
+        Self::all()
+            .iter()
+            .copied()
+            .find(|algorithm| algorithm.header_name().eq_ignore_ascii_case(header))
     }
 
     pub fn db_name(self) -> &'static str {
@@ -55,11 +52,11 @@ impl ChecksumAlgorithm {
 
     pub fn codec(self) -> &'static dyn super::codec::ChecksumCodec {
         match self {
-            Self::CRC32 => &super::codec::CRC32,
-            Self::CRC32C => &super::codec::CRC32C,
-            Self::CRC64NVME => &super::codec::CRC64_NVME,
-            Self::SHA1 => &super::codec::SHA1,
-            Self::SHA256 => &super::codec::SHA256,
+            Self::CRC32 => &super::codec::Crc32,
+            Self::CRC32C => &super::codec::Crc32c,
+            Self::CRC64NVME => &super::codec::Crc64Nvme,
+            Self::SHA1 => &super::codec::Sha1,
+            Self::SHA256 => &super::codec::Sha256,
         }
     }
 }
