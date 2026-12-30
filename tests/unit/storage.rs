@@ -1095,7 +1095,7 @@ async fn blob_writeback_batch_delete_then_put_in_same_folder_succeeds() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn blob_puts_racing_deletes_in_one_folder_never_fail() {
     const WRITERS: usize = 8;
     const ROUNDS: usize = 200;
@@ -1112,11 +1112,12 @@ async fn blob_puts_racing_deletes_in_one_folder_never_fail() {
         tasks.push(tokio::spawn(async move {
             let mut kept = Vec::new();
             for round in 0..ROUNDS {
-                let key = format!("p/w{writer}-{round}");
+                let key = format!("p/q/w{writer}-{round}");
                 put_blob(&blobs, "bucket", &key, key.as_bytes())
                     .await
                     .expect("PUT must not fail while other writers delete in the same folder");
-                if round % 2 == 0 {
+                // Nothing is kept in the first half, so the folders keep emptying and being pruned.
+                if round < ROUNDS / 2 || round % 2 == 0 {
                     blobs.unlink_object("bucket", &key).await.unwrap();
                 } else {
                     kept.push(key);
