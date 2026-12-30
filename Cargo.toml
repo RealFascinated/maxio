@@ -58,6 +58,9 @@ prometheus = { version = "0.14", features = ["process"] }
 diesel = { version = "2.4", features = ["postgres", "chrono", "uuid", "serde_json"] }
 diesel-async = { version = "0.10", features = ["postgres", "deadpool", "async-connection-wrapper", "tokio"] }
 diesel_migrations = "2.4"
+# Already in the lock as diesel-async's transitive deps; named here for connection options and the pool runtime.
+tokio-postgres = "0.7.19"
+deadpool = { version = "0.13.1", features = ["rt_tokio_1"] }
 async-trait = "0.1"
 lru = "0.19"
 crc-fast = "1.10.0"
