@@ -5,8 +5,10 @@ use diesel::sql_query;
 use diesel_async::RunQueryDsl;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::compression_job::{CompressionPhase, CompressionState};
-use maxio::storage::{MetadataStore, PgMetadataStore};
+use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
 use tempfile::TempDir;
+
+use crate::faulty_metadata::{FaultPlan, FaultyMetadataStore, WriteFault};
 
 #[tokio::test]
 async fn test_list_objects_page_db_pagination() {
@@ -285,6 +287,187 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
             .iter()
             .all(|u| u.upload_id != upload_id)
     );
+    let _postgres = postgres;
+}
+
+async fn create_multipart_bucket(storage: &Arc<dyn Storage>, name: &str) {
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: name.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+}
+
+/// Creates an upload with one part on disk and returns its id.
+async fn create_upload_with_part(storage: &Arc<dyn Storage>, bucket: &str) -> String {
+    let upload = storage
+        .create_multipart_upload(bucket, "file.txt", "text/plain", None)
+        .await
+        .unwrap();
+    storage
+        .upload_part(
+            bucket,
+            &upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"part bytes".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    upload.upload_id
+}
+
+#[tokio::test]
+async fn test_housekeeping_removes_stale_upload_rows_and_part_files() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    let upload_dir = tmp
+        .path()
+        .join("buckets/mp-bucket/.uploads")
+        .join(&upload_id);
+    assert!(upload_dir.exists());
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::milliseconds(10))
+        .await;
+
+    assert_eq!(removed, 1);
+    assert!(
+        storage
+            .list_multipart_uploads("mp-bucket", None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!upload_dir.exists());
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_housekeeping_keeps_fresh_upload_and_completes_it() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let stale_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    let fresh_upload = storage
+        .create_multipart_upload("mp-bucket", "fresh.txt", "text/plain", None)
+        .await
+        .unwrap();
+    let fresh_part = storage
+        .upload_part(
+            "mp-bucket",
+            &fresh_upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"fresh bytes".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::seconds(3))
+        .await;
+
+    assert_eq!(removed, 1);
+    let remaining = storage
+        .list_multipart_uploads("mp-bucket", None)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].upload_id, fresh_upload.upload_id);
+    assert!(
+        !tmp.path()
+            .join("buckets/mp-bucket/.uploads")
+            .join(&stale_upload_id)
+            .exists()
+    );
+    assert!(
+        tmp.path()
+            .join("buckets/mp-bucket/.uploads")
+            .join(&fresh_upload.upload_id)
+            .exists()
+    );
+    storage
+        .complete_multipart_upload(
+            "mp-bucket",
+            "fresh.txt",
+            &fresh_upload.upload_id,
+            &[(1, fresh_part.etag)],
+        )
+        .await
+        .unwrap();
+    let _postgres = postgres;
+}
+
+#[tokio::test]
+async fn test_housekeeping_continues_past_failed_upload_abort() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let real: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let plan = Arc::new(FaultPlan::default());
+    let meta: Arc<dyn MetadataStore> = Arc::new(FaultyMetadataStore {
+        inner: Arc::clone(&real),
+        plan: Arc::clone(&plan),
+        writer: real,
+    });
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(
+        BlobStorage::new(data_dir).await.unwrap(),
+        meta,
+    ));
+    create_multipart_bucket(&storage, "mp-bucket").await;
+
+    let failing_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let other_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // The oldest stale upload is aborted first, so it takes the failure.
+    plan.fail_next_abort(WriteFault::FailBeforeWrite);
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::milliseconds(50))
+        .await;
+
+    assert_eq!(removed, 1);
+    let remaining = storage
+        .list_multipart_uploads("mp-bucket", None)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].upload_id, failing_upload_id);
+    let uploads_dir = tmp.path().join("buckets/mp-bucket/.uploads");
+    assert!(uploads_dir.join(&failing_upload_id).exists());
+    assert!(!uploads_dir.join(&other_upload_id).exists());
     let _postgres = postgres;
 }
 

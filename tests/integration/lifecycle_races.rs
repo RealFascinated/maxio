@@ -737,11 +737,11 @@ impl MetadataStore for RacingMetadataStore {
         self.inner.list_multipart_uploads(bucket, prefix).await
     }
 
-    async fn cleanup_stale_uploads(
+    async fn list_stale_uploads(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, StorageError> {
-        self.inner.cleanup_stale_uploads(stale_before).await
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        self.inner.list_stale_uploads(stale_before).await
     }
 
     async fn list_expired_current_objects(

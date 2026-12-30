@@ -1,5 +1,5 @@
 use crate::db::DbContext;
-use crate::db::schema::{multipart_parts, multipart_uploads};
+use crate::db::schema::{buckets, multipart_parts, multipart_uploads};
 use crate::storage::{ChecksumAlgorithm, MultipartUploadMeta, PartMeta, StorageError};
 use chrono::Utc;
 use diesel::prelude::*;
@@ -300,34 +300,18 @@ pub async fn list_multipart_uploads(
         .collect())
 }
 
-/// Remove multipart uploads older than `stale_after`. Returns count removed.
-pub async fn cleanup_stale_uploads(
+/// Lists `(bucket, upload_id)` for uploads initiated before `stale_before`, oldest first.
+pub async fn list_stale_uploads(
     ctx: &DbContext,
-    stale_after: chrono::Duration,
-) -> Result<u64, StorageError> {
-    let cutoff = Utc::now() - stale_after;
+    stale_before: chrono::DateTime<Utc>,
+) -> Result<Vec<(String, String)>, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
-
-    let stale_ids: Vec<String> = multipart_uploads::table
-        .filter(multipart_uploads::initiated.lt(cutoff))
-        .select(multipart_uploads::upload_id)
+    multipart_uploads::table
+        .inner_join(buckets::table)
+        .filter(multipart_uploads::initiated.lt(stale_before))
+        .order(multipart_uploads::initiated.asc())
+        .select((buckets::name, multipart_uploads::upload_id))
         .load(&mut conn)
         .await
-        .map_err(db_err)?;
-
-    if stale_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let removed = diesel::delete(
-        multipart_uploads::table.filter(multipart_uploads::upload_id.eq_any(&stale_ids)),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(db_err)?;
-
-    for upload_id in &stale_ids {
-        ctx.multipart_cache().remove(upload_id);
-    }
-    Ok(removed as u64)
+        .map_err(db_err)
 }
