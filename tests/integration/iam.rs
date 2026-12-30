@@ -247,9 +247,7 @@ async fn test_list_users_matches_get_user_for_each_user() {
         let loaded = repo.get_user(&user.username).await.unwrap().unwrap();
         assert_eq!(
             serde_json::to_value(user).unwrap(),
-            serde_json::to_value(&loaded).unwrap(),
-            "list_users record differs from get_user for {}",
-            user.username
+            serde_json::to_value(&loaded).unwrap()
         );
     }
 }

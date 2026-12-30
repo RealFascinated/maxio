@@ -250,6 +250,16 @@ async fn console_request(
     body: Option<serde_json::Value>,
 ) -> (reqwest::StatusCode, serde_json::Value) {
     let session = console_login(base_url).await;
+    console_request_with_session(base_url, &session, method, path, body).await
+}
+
+async fn console_request_with_session(
+    base_url: &str,
+    session: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (reqwest::StatusCode, serde_json::Value) {
     let mut request = client()
         .request(method, format!("{base_url}{path}"))
         .header("cookie", format!("maxio_session={session}"))
@@ -277,9 +287,12 @@ async fn start_compress_job(
 }
 
 async fn wait_for_job(base_url: &str, id: &str) -> serde_json::Value {
+    // Log in once: logging in on every poll hits the login rate limit when the job is slow.
+    let session = console_login(base_url).await;
     for _ in 0..200 {
-        let (_, body) = console_request(
+        let (_, body) = console_request_with_session(
             base_url,
+            &session,
             reqwest::Method::GET,
             &format!("/api/jobs/{id}"),
             None,
