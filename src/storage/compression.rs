@@ -11,7 +11,6 @@ use bytes::Bytes;
 use futures::stream;
 use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use std::io::SeekFrom;
-use std::path::Path;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::io::StreamReader;
@@ -296,15 +295,15 @@ fn decode_all(stored: &[u8], plain_size: u64) -> std::io::Result<Vec<u8>> {
     Ok(plain)
 }
 
-/// Opens `length` plaintext bytes starting at `offset` of a compressed object file.
+/// Streams `length` plaintext bytes starting at `offset` of a compressed object file. `file` is
+/// the already open payload, so `stored_size` must be its length.
 pub async fn open_range(
-    path: &Path,
+    mut file: fs::File,
     stored_size: u64,
     plain_size: u64,
     offset: u64,
     length: u64,
 ) -> Result<ByteStream, StorageError> {
-    let mut file = fs::File::open(path).await?;
     if plain_size as usize <= super::blob::SMALL_OBJECT_THRESHOLD as usize {
         let mut stored = Vec::with_capacity(stored_size as usize);
         file.read_to_end(&mut stored).await?;
@@ -472,7 +471,8 @@ mod tests {
             (size - 500, 500),
         ];
         for (offset, length) in cases {
-            let mut reader = open_range(&path, stored.len() as u64, size, offset, length)
+            let file = tokio::fs::File::open(&path).await.unwrap();
+            let mut reader = open_range(file, stored.len() as u64, size, offset, length)
                 .await
                 .unwrap();
             let mut got = Vec::new();
