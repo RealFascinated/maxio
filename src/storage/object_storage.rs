@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::blob::{BlobStorage, validate_key, validate_upload_id};
+use super::blob::{
+    BlobStorage, publish_part_file, validate_key, validate_upload_id, verify_folder_marker_body,
+};
+use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
 use super::metadata::{MetadataStore, PutBucketContext};
 use super::traits::{ListPage, Storage};
@@ -19,9 +22,10 @@ use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
 /// rewrite all swap a payload file and its metadata row, which must not interleave.
-/// Keys share a fixed set of stripes, so unrelated keys rarely contend.
+/// Keys share a fixed set of stripes, so unrelated keys rarely contend. Collisions only add
+/// contention, never deadlock, because `lock_many` takes stripes in order.
 pub(super) struct KeyLocks {
-    stripes: Vec<tokio::sync::Mutex<()>>,
+    stripes: Vec<tokio::sync::RwLock<()>>,
 }
 
 impl KeyLocks {
@@ -30,7 +34,7 @@ impl KeyLocks {
     fn new() -> Self {
         Self {
             stripes: (0..Self::STRIPES)
-                .map(|_| tokio::sync::Mutex::new(()))
+                .map(|_| tokio::sync::RwLock::new(()))
                 .collect(),
         }
     }
@@ -43,8 +47,22 @@ impl KeyLocks {
         hasher.finish() as usize % Self::STRIPES
     }
 
-    pub(super) async fn lock(&self, bucket: &str, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
-        self.stripes[Self::stripe(bucket, key)].lock().await
+    /// Exclusive guard for the key's stripe.
+    pub(super) async fn lock(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.stripes[Self::stripe(bucket, key)].write().await
+    }
+
+    /// Shared guard for the key's stripe; shared holders never wait on each other.
+    pub(super) async fn read(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        self.stripes[Self::stripe(bucket, key)].read().await
     }
 
     /// Locks every key's stripe in ascending order, so concurrent callers cannot deadlock.
@@ -52,13 +70,13 @@ impl KeyLocks {
         &self,
         bucket: &str,
         keys: impl Iterator<Item = &'a str>,
-    ) -> Vec<tokio::sync::MutexGuard<'_, ()>> {
+    ) -> Vec<tokio::sync::RwLockWriteGuard<'_, ()>> {
         let mut indexes: Vec<usize> = keys.map(|key| Self::stripe(bucket, key)).collect();
         indexes.sort_unstable();
         indexes.dedup();
         let mut guards = Vec::with_capacity(indexes.len());
         for index in indexes {
-            guards.push(self.stripes[index].lock().await);
+            guards.push(self.stripes[index].write().await);
         }
         guards
     }
@@ -68,6 +86,13 @@ pub struct ObjectStorage {
     pub(super) blobs: BlobStorage,
     pub(super) meta: Arc<dyn MetadataStore>,
     pub(super) key_locks: KeyLocks,
+    /// Keyed by upload id. UploadPart takes it shared; Complete and Abort take it exclusive, so a
+    /// part's file and row are never seen apart by them. Kept separate from `key_locks` because
+    /// Complete also takes a key lock.
+    upload_locks: Arc<KeyLocks>,
+    /// Keyed by upload id and part number. Serializes swaps of the same part, so two re-uploads of
+    /// one part cannot interleave their file and row writes.
+    part_locks: Arc<KeyLocks>,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
@@ -77,6 +102,8 @@ impl ObjectStorage {
             blobs,
             meta,
             key_locks: KeyLocks::new(),
+            upload_locks: Arc::new(KeyLocks::new()),
+            part_locks: Arc::new(KeyLocks::new()),
             metrics: None,
         }
     }
@@ -202,11 +229,13 @@ impl ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: &DeclaredDigests,
     ) -> Result<PutResult, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
 
         if key.ends_with('/') {
+            verify_folder_marker_body(body, checksum, declared).await?;
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
@@ -255,6 +284,7 @@ impl ObjectStorage {
                 checksum,
                 content_length,
                 prep.compression.for_key(key),
+                declared,
             )
             .await?;
 
@@ -537,6 +567,7 @@ impl ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: &DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
@@ -551,37 +582,41 @@ impl ObjectStorage {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
         }
 
-        let (etag, size, checksum_algorithm, checksum_value) = match self
+        let staged = self
             .blobs
-            .write_part(bucket, upload_id, part_number, body, checksum)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self
-                    .blobs
-                    .remove_part_file(bucket, upload_id, part_number)
-                    .await;
-                return Err(e);
-            }
-        };
-
+            .stage_part(bucket, body, checksum, declared)
+            .await?;
         let part = PartMeta {
             part_number,
-            etag,
-            size,
+            etag: staged.etag.clone(),
+            size: staged.size,
             last_modified: Self::now_ts(),
-            checksum_algorithm,
-            checksum_value,
+            checksum_algorithm: staged.checksum_algorithm,
+            checksum_value: staged.checksum_value.clone(),
         };
 
-        if let Err(e) = self.meta.upsert_part(upload_id, &part).await {
-            let _ = self
-                .blobs
-                .remove_part_file(bucket, upload_id, part_number)
-                .await;
-            return Err(e);
-        }
+        let part_path = self.blobs.part_path(bucket, upload_id, part_number);
+        let backup_path = self.blobs.new_temp_path(bucket);
+        let meta = Arc::clone(&self.meta);
+        let upload_locks = Arc::clone(&self.upload_locks);
+        let part_locks = Arc::clone(&self.part_locks);
+        let bucket_owned = bucket.to_string();
+        let upload_id_owned = upload_id.to_string();
+        let part_key = format!("{upload_id}/{part_number}");
+        let committed_part = part.clone();
+        // Runs in its own task so a dropped request cannot stop the swap between the rename and
+        // the row write.
+        tokio::spawn(async move {
+            let _upload_guard = upload_locks.read(&bucket_owned, &upload_id_owned).await;
+            let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
+            meta.get_multipart_upload(&upload_id_owned).await?;
+            let published = publish_part_file(part_path, backup_path, staged).await?;
+            meta.upsert_part(&upload_id_owned, &committed_part).await?;
+            published.commit();
+            Ok::<(), StorageError>(())
+        })
+        .await
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))??;
 
         Ok(part)
     }
@@ -600,6 +635,7 @@ impl ObjectStorage {
             ));
         }
 
+        let _upload_guard = self.upload_locks.lock(bucket, upload_id).await;
         let (upload_meta, listed_parts) = self.meta.load_multipart_session(upload_id).await?;
         if upload_meta.bucket != bucket {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
@@ -858,10 +894,19 @@ impl Storage for ObjectStorage {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .put_object_inner(bucket, key, content_type, body, checksum, content_length)
+            .put_object_inner(
+                bucket,
+                key,
+                content_type,
+                body,
+                checksum,
+                content_length,
+                &declared,
+            )
             .await;
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);
         self.record("put_object", t.elapsed(), bytes);
@@ -1098,10 +1143,11 @@ impl Storage for ObjectStorage {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError> {
         let t = std::time::Instant::now();
         let result = self
-            .upload_part_inner(bucket, upload_id, part_number, body, checksum)
+            .upload_part_inner(bucket, upload_id, part_number, body, checksum, &declared)
             .await;
         let bytes = result.as_ref().map(|part| part.size).unwrap_or(0);
         self.record("upload_part", t.elapsed(), bytes);
@@ -1138,6 +1184,7 @@ impl Storage for ObjectStorage {
     ) -> Result<(), StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
+        let _upload_guard = self.upload_locks.lock(bucket, upload_id).await;
         let upload = self.meta.get_multipart_upload(upload_id).await?;
         if upload.bucket != bucket {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));

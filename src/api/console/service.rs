@@ -2,6 +2,7 @@ use axum::http::HeaderMap;
 
 use crate::auth::signature_v4;
 use crate::config::Config;
+use crate::storage::checksum::DeclaredDigests;
 use crate::storage::{ObjectMeta, Storage, StorageError};
 
 use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult};
@@ -126,6 +127,7 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
             Box::pin(tokio::io::empty()),
             None,
             None,
+            DeclaredDigests::default(),
         )
         .await?;
     Ok(())

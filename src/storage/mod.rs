@@ -356,4 +356,6 @@ pub enum StorageError {
     VersionNotFound(String),
     #[error("Checksum mismatch: {0}")]
     ChecksumMismatch(String),
+    #[error("Content-MD5 mismatch: {0}")]
+    DigestMismatch(String),
 }
