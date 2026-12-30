@@ -193,24 +193,75 @@ pub struct ListMultipartUploadsResult {
     pub uploads: Vec<MultipartUploadEntry>,
 }
 
-#[derive(Serialize)]
+/// Used both to render GetObjectTagging responses and to parse PutObjectTagging request bodies.
+#[derive(Serialize, Deserialize)]
 pub struct Tagging {
     #[serde(rename = "TagSet")]
     pub tag_set: TagSet,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct TagSet {
-    #[serde(rename = "Tag", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Tag", default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<Tag>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Tag {
     #[serde(rename = "Key")]
     pub key: String,
     #[serde(rename = "Value")]
     pub value: String,
+}
+
+/// Request body of DeleteObjects (`POST /{bucket}?delete`). Children are read as one
+/// sequence so that unrelated elements between `<Object>`s do not break parsing.
+#[derive(Deserialize)]
+#[serde(rename = "Delete")]
+pub struct DeleteRequest {
+    #[serde(rename = "$value", default)]
+    pub children: Vec<DeleteChild>,
+}
+
+#[derive(Deserialize)]
+pub enum DeleteChild {
+    #[serde(rename = "Object")]
+    Object(DeleteObjectEntry),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteObjectEntry {
+    #[serde(rename = "Key")]
+    pub key: String,
+    #[serde(rename = "VersionId")]
+    pub version_id: Option<String>,
+}
+
+/// Request body of CompleteMultipartUpload (`POST /{bucket}/{key}?uploadId=X`). Children are
+/// read as one sequence so that unrelated elements between `<Part>`s do not break parsing.
+#[derive(Deserialize)]
+#[serde(rename = "CompleteMultipartUpload")]
+pub struct CompleteMultipartUploadRequest {
+    #[serde(rename = "$value", default)]
+    pub children: Vec<CompleteChild>,
+}
+
+#[derive(Deserialize)]
+pub enum CompleteChild {
+    #[serde(rename = "Part")]
+    Part(CompletePartEntry),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+pub struct CompletePartEntry {
+    #[serde(rename = "PartNumber")]
+    pub part_number: String,
+    #[serde(rename = "ETag")]
+    pub etag: String,
 }
 
 #[derive(Serialize)]
