@@ -1,3 +1,1 @@
-import Root from "./kbd.svelte";
-
-export { Root, Root as Kbd };
+export { default as Kbd } from "./kbd.svelte";

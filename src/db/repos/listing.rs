@@ -6,7 +6,9 @@ use crate::db::DbContext;
 use crate::db::schema::objects;
 use crate::storage::traits::DelimitedListPage;
 use crate::storage::{ObjectMeta, StorageError};
+use diesel::dsl::{count_star, sql};
 use diesel::prelude::*;
+use diesel::sql_types::{BigInt, Bool, Text};
 use diesel_async::RunQueryDsl;
 
 use super::objects::{ObjectRow, row_into_read_meta};
@@ -49,6 +51,54 @@ pub fn delimited_common_prefix(key: &str, prefix: &str, delimiter: &str) -> Opti
     None
 }
 
+/// Smallest string greater than every string that starts with `prefix`, or `None` when no such
+/// string exists (the prefix is empty or only largest-code-point characters). Serves as the
+/// exclusive end of a prefix range scan.
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut characters: Vec<char> = prefix.chars().collect();
+    while let Some(last) = characters.pop() {
+        if let Some(next) = next_code_point(last) {
+            characters.push(next);
+            return Some(characters.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// The following Unicode scalar value, skipping the surrogate range which `char` cannot hold.
+fn next_code_point(character: char) -> Option<char> {
+    let mut code = character as u32 + 1;
+    if code == 0xD800 {
+        code = 0xE000;
+    }
+    char::from_u32(code)
+}
+
+/// Restricts `query` to keys starting with `prefix` as the half-open range
+/// `key >= prefix AND key < upper`, so the `(bucket_id, key)` index bounds the scan.
+fn filter_key_prefix<'a>(
+    query: diesel::dsl::IntoBoxed<'a, objects::table, diesel::pg::Pg>,
+    prefix: &str,
+) -> diesel::dsl::IntoBoxed<'a, objects::table, diesel::pg::Pg> {
+    if prefix.is_empty() {
+        return query;
+    }
+    let query = query.filter(objects::key.ge(prefix.to_string()));
+    match prefix_upper_bound(prefix) {
+        Some(upper) => query.filter(objects::key.lt(upper)),
+        None => query,
+    }
+}
+
+/// Matches keys containing `search`, ignoring case. Keys are COLLATE "C", where ILIKE folds ASCII
+/// only; the default collation keeps Unicode folding.
+pub(super) fn key_contains(
+    search: &str,
+) -> Box<dyn BoxableExpression<objects::table, diesel::pg::Pg, SqlType = Bool>> {
+    let pattern = format!("%{}%", super::escape_like(search));
+    Box::new(sql::<Bool>("key COLLATE \"default\" ILIKE ").bind::<Text, _>(pattern))
+}
+
 pub async fn max_key_under_prefix(
     ctx: &DbContext,
     bucket_name: &str,
@@ -56,17 +106,19 @@ pub async fn max_key_under_prefix(
 ) -> Result<Option<String>, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let pattern = format!("{}%", super::escape_like(key_prefix));
 
-    objects::table
-        .filter(objects::bucket_id.eq(bucket_id))
-        .filter(objects::key.like(pattern))
-        .order(objects::key.desc())
-        .select(objects::key)
-        .first::<String>(&mut conn)
-        .await
-        .optional()
-        .map_err(db_err)
+    filter_key_prefix(
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .into_boxed(),
+        key_prefix,
+    )
+    .order(objects::key.desc())
+    .select(objects::key)
+    .first::<String>(&mut conn)
+    .await
+    .optional()
+    .map_err(db_err)
 }
 
 pub async fn list_objects_page(
@@ -82,14 +134,12 @@ pub async fn list_objects_page(
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 
     let limit = max_keys.saturating_add(1) as i64;
-    let mut query = objects::table
-        .filter(objects::bucket_id.eq(bucket_id))
-        .into_boxed();
-
-    if !prefix.is_empty() {
-        let pattern = format!("{}%", super::escape_like(prefix));
-        query = query.filter(objects::key.like(pattern));
-    }
+    let mut query = filter_key_prefix(
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .into_boxed(),
+        prefix,
+    );
 
     if let Some(marker) = start_after.filter(|m| !m.is_empty()) {
         query = match order {
@@ -99,8 +149,7 @@ pub async fn list_objects_page(
     }
 
     if let Some(q) = search.filter(|s| !s.is_empty()) {
-        let pattern = format!("%{}%", super::escape_like(q));
-        query = query.filter(objects::key.ilike(pattern));
+        query = query.filter(key_contains(q));
     }
 
     query = match order {
@@ -123,6 +172,31 @@ pub async fn list_objects_page(
     let metas = page_rows.into_iter().map(row_into_read_meta).collect();
 
     Ok((metas, truncated, next_key))
+}
+
+/// Count and total size of objects whose key starts with `prefix`, using the same key range as
+/// `list_objects_page` so both see the same rows.
+pub async fn count_objects_under_prefix(
+    ctx: &DbContext,
+    bucket_name: &str,
+    prefix: &str,
+) -> Result<(i64, i64), StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    filter_key_prefix(
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .into_boxed(),
+        prefix,
+    )
+    .select((
+        count_star(),
+        sql::<BigInt>("COALESCE(SUM(size), 0)::bigint"),
+    ))
+    .first(&mut conn)
+    .await
+    .map_err(db_err)
 }
 
 /// List objects collapsed by `delimiter`, skipping entire subtrees after each common prefix.
@@ -165,6 +239,15 @@ pub async fn list_objects_delimited_page(
     .await
 }
 
+/// Where the next page resumes (exclusive): the furthest of the last handled key and the largest
+/// key of the last emitted folder, so a folder split across pages is never emitted twice.
+fn resume_after(handled: Option<&str>, covered: Option<&str>) -> Option<String> {
+    match (handled, covered) {
+        (Some(handled), Some(covered)) => Some(handled.max(covered).to_string()),
+        (handled, covered) => handled.or(covered).map(str::to_string),
+    }
+}
+
 async fn list_objects_delimited_page_key_scan(
     ctx: &DbContext,
     bucket_name: &str,
@@ -179,10 +262,11 @@ async fn list_objects_delimited_page_key_scan(
     let mut prefix_set = BTreeSet::new();
     let mut prefix_max_keys: HashMap<String, String> = HashMap::new();
     let mut cursor = start_after.map(str::to_string);
+    let mut covered_through: Option<String> = None;
     let mut next_continuation = None;
 
     'outer: loop {
-        let (batch, batch_truncated, batch_next) = list_objects_page(
+        let (batch, batch_truncated, _) = list_objects_page(
             ctx,
             bucket_name,
             prefix,
@@ -200,21 +284,13 @@ async fn list_objects_delimited_page_key_scan(
         let mut i = 0;
         while i < batch.len() {
             if files.len() + prefix_set.len() >= max_keys {
-                let more_in_batch = i + 1 < batch.len();
-                if more_in_batch || batch_truncated {
-                    next_continuation = Some(batch[i].key.clone());
-                } else if has_keys_after(
-                    ctx,
-                    bucket_name,
-                    prefix,
-                    Some(&batch[i].key),
-                    search,
-                    order,
-                )
-                .await?
-                {
-                    next_continuation = Some(batch[i].key.clone());
-                }
+                // batch[i] is unread, so the page resumes right after the last handled key.
+                let handled = if i == 0 {
+                    cursor.as_deref()
+                } else {
+                    Some(batch[i - 1].key.as_str())
+                };
+                next_continuation = resume_after(handled, covered_through.as_deref());
                 break 'outer;
             }
 
@@ -237,6 +313,7 @@ async fn list_objects_delimited_page_key_scan(
                         key
                     }
                 };
+                covered_through = Some(max_key.clone());
                 i += 1;
                 while i < batch.len() && batch[i].key <= max_key {
                     i += 1;
@@ -248,13 +325,16 @@ async fn list_objects_delimited_page_key_scan(
         }
 
         if files.len() + prefix_set.len() >= max_keys {
-            if batch_truncated {
-                next_continuation = batch.last().map(|o| o.key.clone());
+            let last_key = batch.last().map(|o| o.key.as_str());
+            let resume = resume_after(last_key, covered_through.as_deref());
+            // A truncated batch proves more keys only if the resume point is its last key.
+            let more = if batch_truncated && resume.as_deref() == last_key {
+                true
             } else {
-                let last_key = batch.last().map(|o| o.key.as_str());
-                if has_keys_after(ctx, bucket_name, prefix, last_key, search, order).await? {
-                    next_continuation = batch.last().map(|o| o.key.clone());
-                }
+                has_keys_after(ctx, bucket_name, prefix, resume.as_deref(), search, order).await?
+            };
+            if more {
+                next_continuation = resume;
             }
             break;
         }
@@ -262,7 +342,7 @@ async fn list_objects_delimited_page_key_scan(
         if !batch_truncated {
             break;
         }
-        cursor = batch_next;
+        cursor = batch.last().map(|o| o.key.clone());
     }
 
     Ok(DelimitedListPage {

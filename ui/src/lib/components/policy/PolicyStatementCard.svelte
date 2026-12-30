@@ -42,13 +42,12 @@
   }
 
   function setEffect(effect: 'Allow' | 'Deny') {
-    if (readonly) return
     onchange?.({ ...statement, Effect: effect })
   }
 </script>
 
 {#snippet iconAction(label: string, disabled: boolean, onclick: () => void, icon: typeof Trash2)}
-  {@const Icon = icon}
+  {const Icon = $derived(icon)}
   <Tooltip.Root>
     <Tooltip.Trigger>
       {#snippet child({ props })}

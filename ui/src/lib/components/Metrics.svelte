@@ -48,14 +48,23 @@
     staleTime: 0,
   }))
 
-  const historyQuery = createQuery(() => ({
-    queryKey: metricsKeys.history(range),
-    queryFn: () => fetchMetricsHistory(range),
-    refetchInterval,
-    staleTime: 0,
-    placeholderData: (previous) => previous,
-    retry: (count, error) => !(error instanceof ApiError && error.status === 403) && count < 2,
-  }))
+  const historyQuery = createQuery(() => {
+    // Read synchronously so the query options re-run when the refresh rate changes.
+    const selectedIntervalMs = refetchInterval
+    return {
+      queryKey: metricsKeys.history(range),
+      queryFn: () => fetchMetricsHistory(range),
+      // The server downsamples each range to one point per resolution step, so polling faster
+      // than that would refetch identical data. The resolution comes from the last response.
+      refetchInterval: (query) =>
+        selectedIntervalMs === false
+          ? false
+          : Math.max(selectedIntervalMs, (query.state.data?.resolutionSeconds ?? 0) * 1000),
+      staleTime: 0,
+      placeholderData: (previous) => previous,
+      retry: (count, error) => !(error instanceof ApiError && error.status === 403) && count < 2,
+    }
+  })
 
   const historyStatus = $derived<HistoryStatus>(
     historyQuery.isError

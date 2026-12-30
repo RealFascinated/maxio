@@ -3,8 +3,14 @@ use std::sync::Arc;
 use crate::cache::MetricsLruCache;
 use crate::metrics::{MetricsRegistry, cache_name};
 
-/// Cached entry: (date, region, derived_key).
-type CacheEntry = (String, String, Vec<u8>);
+/// What a signing key was derived from, and the key itself.
+#[derive(Clone)]
+struct CacheEntry {
+    date: String,
+    region: String,
+    secret_key: String,
+    derived: Vec<u8>,
+}
 
 /// Per-access-key signing key cache. The signing key derived from
 /// (secret_key, date, region) only changes once per day, so caching it
@@ -20,8 +26,9 @@ impl SigningKeyCache {
         }
     }
 
-    /// Returns the cached signing key when date and region match; otherwise
-    /// derives it, stores it, and returns it.
+    /// Returns the cached signing key when date, region and secret match; otherwise
+    /// derives it, stores it, and returns it. Comparing the secret stops a key id that was
+    /// re-created with a new secret from still accepting the old one.
     pub fn get_or_derive(
         &self,
         access_key_id: &str,
@@ -30,16 +37,23 @@ impl SigningKeyCache {
         secret_key: &str,
     ) -> Vec<u8> {
         let key = access_key_id.to_string();
-        if let Some((cached_date, cached_region, derived)) = self.entries.lookup(&key) {
-            if cached_date == date && cached_region == region {
+        if let Some(entry) = self.entries.lookup(&key) {
+            if entry.date == date && entry.region == region && entry.secret_key == secret_key {
                 self.entries.record_hit();
-                return derived;
+                return entry.derived;
             }
         }
         self.entries.record_miss();
         let derived = super::signature_v4::derive_signing_key(secret_key, date, region);
-        self.entries
-            .insert(key, (date.to_string(), region.to_string(), derived.clone()));
+        self.entries.insert(
+            key,
+            CacheEntry {
+                date: date.to_string(),
+                region: region.to_string(),
+                secret_key: secret_key.to_string(),
+                derived: derived.clone(),
+            },
+        );
         derived
     }
 
