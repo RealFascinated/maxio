@@ -654,3 +654,112 @@ async fn test_console_listing_lists_every_entry_for_each_sort() {
         }
     }
 }
+
+/// A page that ends on a folder must not bring that folder back on a later page when keys land in it
+/// between the requests. `a/2` is uploaded after the first page of each protocol, so every page
+/// after the first must skip `a/`.
+#[tokio::test]
+async fn folder_not_repeated_after_upload_between_pages() {
+    let base_url = start_server().await;
+    let initial_keys = ["a/1", "b/1", "c.txt"].map(String::from);
+    let delimited = "delimiter=%2F&max-keys=1";
+
+    let v2_bucket = "folder-repeat-v2";
+    put_keys(&base_url, v2_bucket, &initial_keys).await;
+    let mut v2_prefixes = Vec::new();
+    let mut token: Option<String> = None;
+    let mut uploaded = false;
+    loop {
+        let mut url = format!("{base_url}/{v2_bucket}?list-type=2&{delimited}");
+        if let Some(token) = &token {
+            url.push_str(&format!(
+                "&continuation-token={}",
+                url_encode_query_value(token)
+            ));
+        }
+        let body = s3_request("GET", &url, vec![]).await.text().await.unwrap();
+        v2_prefixes.extend(parse_listing(&body).1);
+        if !uploaded {
+            put_key(&base_url, v2_bucket, "a/2").await;
+            uploaded = true;
+        }
+        if !body.contains("<IsTruncated>true</IsTruncated>") {
+            break;
+        }
+        token = Some(extract_xml_tag(&body, "NextContinuationToken").expect("token"));
+    }
+    assert_eq!(v2_prefixes, ["a/", "b/"], "ListObjectsV2");
+
+    let v1_bucket = "folder-repeat-v1";
+    put_keys(&base_url, v1_bucket, &initial_keys).await;
+    let mut v1_prefixes = Vec::new();
+    let mut v1_markers = Vec::new();
+    let mut marker: Option<String> = None;
+    uploaded = false;
+    loop {
+        let mut url = format!("{base_url}/{v1_bucket}?{delimited}");
+        if let Some(marker) = &marker {
+            url.push_str(&format!("&marker={}", url_encode_query_value(marker)));
+        }
+        let body = s3_request("GET", &url, vec![]).await.text().await.unwrap();
+        v1_prefixes.extend(parse_listing(&body).1);
+        if !uploaded {
+            put_key(&base_url, v1_bucket, "a/2").await;
+            uploaded = true;
+        }
+        if !body.contains("<IsTruncated>true</IsTruncated>") {
+            break;
+        }
+        let next_marker = extract_xml_tag(&body, "NextMarker").expect("NextMarker");
+        v1_markers.push(next_marker.clone());
+        marker = Some(next_marker);
+    }
+    assert_eq!(v1_prefixes, ["a/", "b/"], "ListObjectsV1");
+    assert_eq!(
+        v1_markers,
+        ["a/", "b/"],
+        "ListObjectsV1 NextMarker is the plain folder name"
+    );
+
+    let console_bucket = "folder-repeat-console";
+    put_keys(&base_url, console_bucket, &initial_keys).await;
+    let session = console_login(&base_url).await;
+    let mut console_prefixes = Vec::new();
+    let mut start_after: Option<String> = None;
+    uploaded = false;
+    loop {
+        let mut url =
+            format!("{base_url}/api/buckets/{console_bucket}/objects?delimiter=%2F&max_keys=1");
+        if let Some(start_after) = &start_after {
+            url.push_str(&format!(
+                "&start_after={}",
+                url_encode_query_value(start_after)
+            ));
+        }
+        let body: serde_json::Value = client()
+            .get(url)
+            .header("cookie", format!("maxio_session={session}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        console_prefixes.extend(
+            body["prefixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|prefix| prefix.as_str().unwrap().to_string()),
+        );
+        if !uploaded {
+            put_key(&base_url, console_bucket, "a/2").await;
+            uploaded = true;
+        }
+        match body["nextContinuationToken"].as_str() {
+            Some(next) => start_after = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(console_prefixes, ["a/", "b/"], "console listing");
+}
