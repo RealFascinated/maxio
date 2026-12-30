@@ -14,8 +14,11 @@ use crate::server::AppState;
 use crate::storage::checksum::{
     DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
 };
-use crate::storage::{ChecksumAlgorithm, StorageError};
-use crate::xml::{response::to_xml, types::*};
+use crate::storage::{ChecksumAlgorithm, MultipartUploadMeta, StorageError};
+use crate::xml::{
+    response::{to_xml, xml_response},
+    types::*,
+};
 
 const COMPLETE_BODY_MAX: usize = 1024 * 1024;
 const DEFAULT_MAX_PARTS: usize = 1000;
@@ -52,16 +55,12 @@ pub async fn create_multipart_upload(
     })
     .map_err(S3Error::internal)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub async fn upload_part(
     State(state): State<AppState>,
-    Path((bucket, key)): Path<(String, String)>,
+    Path((bucket, _key)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
@@ -73,14 +72,7 @@ pub async fn upload_part(
         .get("uploadId")
         .ok_or_else(|| S3Error::invalid_argument("missing uploadId"))?;
 
-    let upload = state
-        .storage
-        .get_multipart_upload(upload_id)
-        .await
-        .map_err(map_storage_err)?;
-    if upload.bucket != bucket {
-        return Err(S3Error::no_such_upload(upload_id));
-    }
+    let upload = require_upload(&state, &bucket, upload_id).await?;
 
     check_object_access(&state, &principal, &bucket, &upload.key, "s3:PutObject").await?;
 
@@ -90,7 +82,7 @@ pub async fn upload_part(
         .parse::<u32>()
         .map_err(|_| S3Error::invalid_part("invalid part number"))?;
 
-    let decoded = decode_request_body(&headers, body).await?;
+    let decoded = decode_request_body(&headers, body);
     let checksum = extract_upload_checksum(&headers);
     let declared = DeclaredDigests::from_request(&headers, &decoded);
     let part = state
@@ -106,7 +98,6 @@ pub async fn upload_part(
         .await
         .map_err(map_storage_err)?;
 
-    let _ = key;
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("ETag", &part.etag);
@@ -121,7 +112,6 @@ pub async fn complete_multipart_upload(
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
     Extension(principal): Extension<Principal>,
-    _headers: HeaderMap,
     body: Body,
 ) -> Result<Response<Body>, S3Error> {
     ensure_bucket_exists(&state, &bucket).await?;
@@ -171,14 +161,7 @@ pub async fn abort_multipart_upload(
         .get("uploadId")
         .ok_or_else(|| S3Error::invalid_argument("missing uploadId"))?;
 
-    let upload = state
-        .storage
-        .get_multipart_upload(upload_id)
-        .await
-        .map_err(map_storage_err)?;
-    if upload.bucket != bucket {
-        return Err(S3Error::no_such_upload(upload_id));
-    }
+    let upload = require_upload(&state, &bucket, upload_id).await?;
 
     check_object_access(
         &state,
@@ -212,14 +195,7 @@ pub async fn list_parts(
         .get("uploadId")
         .ok_or_else(|| S3Error::invalid_argument("missing uploadId"))?;
 
-    let upload = state
-        .storage
-        .get_multipart_upload(upload_id)
-        .await
-        .map_err(map_storage_err)?;
-    if upload.bucket != bucket {
-        return Err(S3Error::no_such_upload(upload_id));
-    }
+    let upload = require_upload(&state, &bucket, upload_id).await?;
 
     check_object_access(
         &state,
@@ -273,11 +249,7 @@ pub async fn list_parts(
     })
     .map_err(S3Error::internal)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub async fn list_multipart_uploads(
@@ -315,20 +287,14 @@ pub async fn list_multipart_uploads(
 
     let is_truncated = uploads.len() > max_uploads;
     let page: Vec<_> = uploads.into_iter().take(max_uploads).collect();
-    let (next_key_marker, next_upload_id_marker) = if is_truncated {
-        page.last()
-            .map(|u| (Some(u.key.clone()), Some(u.upload_id.clone())))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
-    };
+    let last = page.last().filter(|_| is_truncated);
 
     let xml = to_xml(&ListMultipartUploadsResult {
         bucket,
         key_marker,
         upload_id_marker,
-        next_key_marker,
-        next_upload_id_marker,
+        next_key_marker: last.map(|upload| upload.key.clone()),
+        next_upload_id_marker: last.map(|upload| upload.upload_id.clone()),
         prefix: prefix.map(str::to_string),
         delimiter: params.get("delimiter").cloned(),
         max_uploads: Some(max_uploads as i32),
@@ -344,11 +310,7 @@ pub async fn list_multipart_uploads(
     })
     .map_err(S3Error::internal)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub(super) async fn ensure_bucket_exists(state: &AppState, bucket: &str) -> Result<(), S3Error> {
@@ -357,6 +319,23 @@ pub(super) async fn ensure_bucket_exists(state: &AppState, bucket: &str) -> Resu
         Ok(false) => Err(S3Error::no_such_bucket(bucket)),
         Err(e) => Err(S3Error::internal(e)),
     }
+}
+
+/// Loads an upload, reporting it as missing when it belongs to another bucket than the request's.
+pub(super) async fn require_upload(
+    state: &AppState,
+    bucket: &str,
+    upload_id: &str,
+) -> Result<MultipartUploadMeta, S3Error> {
+    let upload = state
+        .storage
+        .get_multipart_upload(upload_id)
+        .await
+        .map_err(map_storage_err)?;
+    if upload.bucket != bucket {
+        return Err(S3Error::no_such_upload(upload_id));
+    }
+    Ok(upload)
 }
 
 pub(super) fn map_storage_err(err: StorageError) -> S3Error {

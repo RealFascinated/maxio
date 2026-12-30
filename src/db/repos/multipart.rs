@@ -17,7 +17,7 @@ type PartRow = (
     Option<String>,
 );
 
-type MultipartUploadListRow = (
+type UploadRow = (
     String,
     String,
     String,
@@ -37,16 +37,7 @@ fn multipart_db_err(upload_id: &str, e: DieselError) -> StorageError {
 async fn load_multipart_upload_row(
     conn: &mut diesel_async::AsyncPgConnection,
     upload_id: &str,
-) -> Result<
-    (
-        String,
-        String,
-        String,
-        chrono::DateTime<Utc>,
-        Option<String>,
-    ),
-    StorageError,
-> {
+) -> Result<UploadRow, StorageError> {
     multipart_uploads::table
         .inner_join(crate::db::schema::buckets::table)
         .filter(multipart_uploads::upload_id.eq(upload_id))
@@ -65,16 +56,7 @@ async fn load_multipart_upload_row(
         })
 }
 
-fn row_to_multipart_meta(
-    upload_id: &str,
-    row: (
-        String,
-        String,
-        String,
-        chrono::DateTime<Utc>,
-        Option<String>,
-    ),
-) -> MultipartUploadMeta {
+fn row_to_multipart_meta(upload_id: &str, row: UploadRow) -> MultipartUploadMeta {
     MultipartUploadMeta {
         upload_id: upload_id.to_string(),
         bucket: row.0,
@@ -152,7 +134,7 @@ pub async fn get_multipart_upload(
         return Ok(meta);
     }
 
-    ctx.multipart_cache().record_upload_miss();
+    ctx.multipart_cache().record_miss();
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
@@ -172,8 +154,8 @@ pub async fn load_multipart_session(
         return Ok((meta, parts));
     }
 
-    ctx.multipart_cache().record_upload_miss();
-    ctx.multipart_cache().record_parts_miss();
+    ctx.multipart_cache().record_miss();
+    ctx.multipart_cache().record_miss();
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;
     let meta = row_to_multipart_meta(upload_id, row);
@@ -277,7 +259,7 @@ pub async fn list_parts(ctx: &DbContext, upload_id: &str) -> Result<Vec<PartMeta
         return Ok(parts);
     }
 
-    ctx.multipart_cache().record_parts_miss();
+    ctx.multipart_cache().record_miss();
     let mut conn = get_conn(ctx.pool()).await?;
     let revision = ctx.multipart_cache().revision(upload_id);
     let parts = load_parts_rows(&mut conn, upload_id).await?;
@@ -293,7 +275,7 @@ pub async fn list_multipart_uploads(
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket).await?;
 
-    let rows: Vec<MultipartUploadListRow> = multipart_uploads::table
+    let rows: Vec<UploadRow> = multipart_uploads::table
         .filter(multipart_uploads::bucket_id.eq(bucket_id))
         .order(multipart_uploads::initiated.asc())
         .select((
@@ -309,16 +291,12 @@ pub async fn list_multipart_uploads(
 
     Ok(rows
         .into_iter()
-        .map(
-            |(upload_id, key, content_type, initiated, algo)| MultipartUploadMeta {
-                upload_id,
-                bucket: bucket.to_string(),
-                key,
-                content_type,
-                initiated: format_ts(initiated),
-                checksum_algorithm: algo.and_then(|s| ChecksumAlgorithm::from_header_str(&s)),
-            },
-        )
+        .map(|(upload_id, key, content_type, initiated, algorithm)| {
+            row_to_multipart_meta(
+                &upload_id,
+                (bucket.to_string(), key, content_type, initiated, algorithm),
+            )
+        })
         .collect())
 }
 
@@ -348,6 +326,8 @@ pub async fn cleanup_stale_uploads(
     .await
     .map_err(db_err)?;
 
-    ctx.multipart_cache().remove_many(&stale_ids);
+    for upload_id in &stale_ids {
+        ctx.multipart_cache().remove(upload_id);
+    }
     Ok(removed as u64)
 }

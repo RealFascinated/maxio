@@ -89,14 +89,7 @@ pub(super) async fn upload_part_copy(
 
     multipart::ensure_bucket_exists(&state, &bucket).await?;
 
-    let upload = state
-        .storage
-        .get_multipart_upload(upload_id)
-        .await
-        .map_err(multipart::map_storage_err)?;
-    if upload.bucket != bucket {
-        return Err(S3Error::no_such_upload(upload_id));
-    }
+    let upload = multipart::require_upload(&state, &bucket, upload_id).await?;
 
     check_object_access(&state, &principal, &src_bucket, &src_key, "s3:GetObject").await?;
     check_object_access(&state, &principal, &bucket, &upload.key, "s3:PutObject").await?;

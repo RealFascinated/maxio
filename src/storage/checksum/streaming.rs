@@ -5,7 +5,6 @@ use axum::http::HeaderMap;
 use futures::TryStreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
-use crate::error::S3Error;
 use crate::storage::ByteStream;
 
 /// Marks an I/O error as a body that ended before its aws-chunked framing was complete.
@@ -53,17 +52,17 @@ impl RequestBodyEncoding {
         }
     }
 
-    async fn decode(self, body: Body) -> Result<DecodedRequestBody, S3Error> {
+    fn decode(self, body: Body) -> DecodedRequestBody {
         let stream = body.into_data_stream();
         let raw_reader = tokio_util::io::StreamReader::new(
             stream.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)),
         );
 
         match self {
-            Self::Raw => Ok(DecodedRequestBody {
+            Self::Raw => DecodedRequestBody {
                 reader: Box::pin(raw_reader),
                 trailer_lines: None,
-            }),
+            },
             Self::AwsChunked { trailers } => {
                 let trailer_lines = Arc::new(Mutex::new(Vec::new()));
                 let capture = Arc::clone(&trailer_lines);
@@ -84,10 +83,10 @@ impl RequestBodyEncoding {
                         }
                     },
                 );
-                Ok(DecodedRequestBody {
+                DecodedRequestBody {
                     reader: Box::pin(tokio_util::io::StreamReader::new(chunked)),
                     trailer_lines: Some(trailer_lines),
-                })
+                }
             }
         }
     }
@@ -106,13 +105,8 @@ impl DecodedRequestBody {
     }
 }
 
-pub async fn decode_request_body(
-    headers: &HeaderMap,
-    body: Body,
-) -> Result<DecodedRequestBody, S3Error> {
-    RequestBodyEncoding::from_headers(headers)
-        .decode(body)
-        .await
+pub fn decode_request_body(headers: &HeaderMap, body: Body) -> DecodedRequestBody {
+    RequestBodyEncoding::from_headers(headers).decode(body)
 }
 
 /// Largest slice of one chunk's data buffered at a time. Memory use then never depends on the
