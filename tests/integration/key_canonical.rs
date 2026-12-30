@@ -83,7 +83,7 @@ async fn store_both_spellings(storage: &dyn Storage, database_url: &str, bucket:
 #[tokio::test]
 async fn test_non_canonical_keys_are_rejected_on_storage_create_paths() {
     let tmp = TempDir::new().unwrap();
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(tmp.path().to_str().unwrap(), &database_url).await;
     create_bucket(storage.as_ref(), "keys-bucket", false).await;
 
@@ -204,7 +204,7 @@ async fn test_s3_and_console_writes_reject_empty_segment_keys() {
 async fn test_stored_non_canonical_row_is_readable_and_deletes_keep_shared_file() {
     for versioned in [false, true] {
         let tmp = TempDir::new().unwrap();
-        let (_postgres, database_url) = start_postgres().await;
+        let database_url = start_postgres().await;
         let storage = create_storage(tmp.path().to_str().unwrap(), &database_url).await;
         create_bucket(storage.as_ref(), "legacy-bucket", versioned).await;
         store_both_spellings(storage.as_ref(), &database_url, "legacy-bucket").await;
@@ -238,7 +238,7 @@ async fn test_stored_non_canonical_row_is_readable_and_deletes_keep_shared_file(
 #[tokio::test]
 async fn test_batch_delete_of_non_canonical_row_keeps_shared_file() {
     let tmp = TempDir::new().unwrap();
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(tmp.path().to_str().unwrap(), &database_url).await;
     create_bucket(storage.as_ref(), "legacy-bucket", false).await;
     store_both_spellings(storage.as_ref(), &database_url, "legacy-bucket").await;

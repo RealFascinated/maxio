@@ -16,6 +16,7 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 http = "1"
 bytes = "1"
+tower-http = { version = "0.7", features = ["compression-gzip", "compression-br"] }
 
 # XML
 quick-xml = { version = "0.43", features = ["serialize"] }
@@ -69,9 +70,10 @@ lz4_flex = "1.0.1"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "gzip", "brotli"] }
 tempfile = "3"
-testcontainers = "0.29"
+testcontainers = { version = "0.29", features = ["watchdog"] }
+libc = "0.2"
 testcontainers-modules = { version = "0.16", features = ["postgres"] }
 
 [profile.dev]

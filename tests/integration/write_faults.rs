@@ -24,7 +24,6 @@ struct Fixture {
     storage: Arc<dyn Storage>,
     plan: Arc<FaultPlan>,
     _tmp: TempDir,
-    _postgres: testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
 }
 
 async fn fixture(writeback: bool) -> Fixture {
@@ -32,7 +31,7 @@ async fn fixture(writeback: bool) -> Fixture {
     let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
     let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
     std::fs::create_dir_all(&data_dir).unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     maxio::db::run_migrations(&database_url).await.unwrap();
     let pool = maxio::db::create_pool(&database_url, Default::default())
         .await
@@ -88,7 +87,6 @@ async fn fixture(writeback: bool) -> Fixture {
         storage,
         plan,
         _tmp: tmp,
-        _postgres: postgres,
     }
 }
 
@@ -466,7 +464,7 @@ async fn lost_part_reply_keeps_the_other_parts_listed() {
 /// uploaded before the restart, or completing the upload fails with a missing part.
 #[tokio::test]
 async fn part_uploaded_after_a_restart_keeps_earlier_parts_listed() {
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     maxio::db::run_migrations(&database_url).await.unwrap();
     let mut stores = Vec::new();
     for _ in 0..2 {

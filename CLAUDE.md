@@ -114,7 +114,7 @@ MaxIO handles object storage workloads where throughput matters. Performance is 
 
 **Test-Driven Development (TDD)**: Before implementing any new function or feature, write a failing test first. Then implement until the test passes.
 
-**After every code change**, run `cargo fmt --all` and re-run the full test suite to catch regressions (see [Development Workflow](#development-workflow) below).
+**After every code change**, run `cargo fmt --all` and re-run the tests that cover the change, e.g. `cargo test --test integration <filter>`. Run the full suite and the AWS CLI script once before handoff and after merging main (see [Development Workflow](#development-workflow) below).
 
 Only add tests if requested or they add meaningful coverage of real behavior. Do not add tests that trivially assert the obvious.
 
@@ -166,12 +166,19 @@ Defaults: port 9000, access/secret `maxioadmin`/`maxioadmin`, region `us-east-1`
 
 ## Development Workflow
 
-**After every code change**, format and re-run the full test suite to catch regressions:
+**After every code change**, run `cargo fmt --all` and the tests that cover the change:
 
 ```bash
 cargo fmt --all
 
-# 1. Unit + integration tests (always run first, no server needed)
+# While iterating: only the tests covering the change
+cargo test --test integration <filter>
+```
+
+**Before handoff and after merging main**, run the full suite and the AWS CLI script once:
+
+```bash
+# 1. Full unit + integration tests (no server needed)
 cargo test
 
 # 2. AWS CLI integration tests (start server, run tests, stop server)
@@ -181,6 +188,8 @@ cargo build && RUST_LOG=info ./target/debug/maxio --data-dir /tmp/maxio-test --d
 ./tests/aws_cli_test.sh 9876 /tmp/maxio-test
 kill %1 && rm -rf /tmp/maxio-test
 ```
+
+**Running builds and tests**: run them in the background and check the output once they finish, not with sleep or polling loops. Don't benchmark while other builds are running. After a killed test run, remove only the leftover test containers you created.
 
 **Hot-reload dev server** (for manual testing):
 

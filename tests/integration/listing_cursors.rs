@@ -165,7 +165,7 @@ async fn assert_listing_matches_expected(
 async fn test_delimited_listing_keeps_keys_after_bare_folder_marker_in_one_batch() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     let keys: Vec<String> = ["foo/", "foo/bar", "foo/baz", "foo/x-1", "foo/x::1", "zz"]
@@ -174,8 +174,6 @@ async fn test_delimited_listing_keeps_keys_after_bare_folder_marker_in_one_batch
         .collect();
     store_keys(&storage, "small-markers-bucket", &keys).await;
     assert_listing_matches_expected(&storage, "small-markers-bucket", &keys).await;
-
-    let _postgres = postgres;
 }
 
 /// The marker is the last key of the first 200-key scan batch, so the batch seek must not skip the
@@ -184,7 +182,7 @@ async fn test_delimited_listing_keeps_keys_after_bare_folder_marker_in_one_batch
 async fn test_delimited_listing_keeps_keys_after_bare_folder_marker_at_batch_end() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     let mut keys: Vec<String> = (0..199).map(|number| format!("bulk{number:03}")).collect();
@@ -195,15 +193,13 @@ async fn test_delimited_listing_keeps_keys_after_bare_folder_marker_at_batch_end
     );
     store_keys(&storage, "batch-markers-bucket", &keys).await;
     assert_listing_matches_expected(&storage, "batch-markers-bucket", &keys).await;
-
-    let _postgres = postgres;
 }
 
 #[tokio::test]
 async fn test_console_listing_pages_each_sort_once_with_equal_timestamps() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
     let bucket = "equal-timestamps-bucket";
@@ -240,6 +236,4 @@ async fn test_console_listing_pages_each_sort_once_with_equal_timestamps() {
             );
         }
     }
-
-    let _postgres = postgres;
 }

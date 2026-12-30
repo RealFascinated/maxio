@@ -167,7 +167,7 @@ async fn test_delete_bucket_rejects_real_object() {
 async fn test_delete_bucket_sweeps_nested_versions() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
     storage
@@ -201,7 +201,6 @@ async fn test_delete_bucket_sweeps_nested_versions() {
         "delete_bucket should succeed when metadata has no objects"
     );
     assert!(!storage.head_bucket("leftover").await.unwrap());
-    let _postgres = postgres;
 }
 
 async fn enable_versioning(base_url: &str, bucket: &str) {
@@ -256,7 +255,7 @@ async fn test_delete_bucket_allows_empty_versioned_bucket() {
 async fn test_delete_bucket_rejects_only_old_versions() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
     let bucket = "old-only";
 
@@ -300,7 +299,6 @@ async fn test_delete_bucket_rejects_only_old_versions() {
         Err(maxio::storage::StorageError::BucketNotEmpty)
     ));
     assert!(storage.head_bucket(bucket).await.unwrap());
-    let _postgres = postgres;
 }
 
 // A PUT acknowledged while DeleteBucket runs must never be lost. If the delete
@@ -310,7 +308,7 @@ async fn test_delete_bucket_rejects_only_old_versions() {
 async fn test_delete_bucket_never_drops_concurrent_put() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
     for round in 0..200 {
@@ -356,5 +354,4 @@ async fn test_delete_bucket_never_drops_concurrent_put() {
             );
         }
     }
-    let _postgres = postgres;
 }
