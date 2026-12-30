@@ -776,24 +776,19 @@ impl BlobStorage {
         }
     }
 
-    pub async fn write_part(
+    /// Streams a part body into a temp file and verifies its checksum. The part file itself is
+    /// untouched, so a failed or dropped upload leaves the previously stored part as it was.
+    pub async fn stage_part(
         &self,
         bucket: &str,
-        upload_id: &str,
-        part_number: u32,
         mut body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         declared: &DeclaredDigests,
-    ) -> Result<(String, u64, Option<ChecksumAlgorithm>, Option<String>), StorageError> {
-        self.ensure_upload_dir(bucket, upload_id).await?;
-        let part_path = self.part_path(bucket, upload_id, part_number);
-        // Written beside the part and renamed over it only after verification, so a rejected
-        // upload leaves the part it would have replaced intact.
-        let temp_path = self
-            .upload_dir(bucket, upload_id)
-            .join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()));
-        let mut tmp_guard = TempPathGuard::new(temp_path.clone());
-        let file = fs::File::create(&temp_path).await?;
+    ) -> Result<StagedPart, StorageError> {
+        let temp_path = self.new_temp_path(bucket);
+        let temp = TempPathGuard::new(temp_path.clone());
+        let file =
+            retry_after_creating_uploads_dir(&temp_path, |path| fs::File::create(path)).await?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
         let mut hasher = EtagMd5::new();
         let mut checksum_hasher = checksum
@@ -818,19 +813,19 @@ impl BlobStorage {
 
         let (etag, checksum_algorithm, checksum_value) =
             finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
-        Self::publish_temp_payload(&temp_path, &part_path).await?;
-        tmp_guard.disarm();
         self.record_drive_write();
-        Ok((etag, size, checksum_algorithm, checksum_value))
+        Ok(StagedPart {
+            temp,
+            etag,
+            size,
+            checksum_algorithm,
+            checksum_value,
+        })
     }
 
-    pub async fn remove_part_file(
-        &self,
-        bucket: &str,
-        upload_id: &str,
-        part_number: u32,
-    ) -> Result<(), StorageError> {
-        remove_file_if_exists(&self.part_path(bucket, upload_id, part_number)).await
+    /// A fresh temp path in the bucket's `.uploads`, on the same filesystem as the part files.
+    pub fn new_temp_path(&self, bucket: &str) -> PathBuf {
+        temp_payload_path(self.staging_buckets_dir(), bucket)
     }
 
     pub async fn assemble_multipart_temp(
@@ -1242,6 +1237,121 @@ impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A part body fully written to a temp file with its checksum verified. Dropping it unpublished
+/// removes the temp file.
+pub struct StagedPart {
+    temp: TempPathGuard,
+    pub etag: String,
+    pub size: u64,
+    pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    pub checksum_value: Option<String>,
+}
+
+/// A staged part swapped in over its part file, waiting for its row to be recorded.
+pub struct PublishedPart {
+    part_path: PathBuf,
+    /// Hard link to the previous part's bytes; `None` when the part had no file yet.
+    previous: Option<TempPathGuard>,
+    committed: bool,
+}
+
+impl PublishedPart {
+    /// Keeps the new part bytes. Call only after the part's row has been recorded.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PublishedPart {
+    /// Any drop before `commit` puts the previous part back, so the file keeps matching its row.
+    /// Runs synchronously because it may happen while a request future is being cancelled.
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        match self.previous.as_mut() {
+            Some(backup) => {
+                if let Err(error) = std::fs::rename(&backup.path, &self.part_path) {
+                    // The backup is the only copy of the old bytes, so it must survive.
+                    backup.disarm();
+                    tracing::warn!(
+                        "failed to restore part {} from {}: {}",
+                        self.part_path.display(),
+                        backup.path.display(),
+                        error
+                    );
+                }
+            }
+            None => match std::fs::remove_file(&self.part_path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        "failed to remove unrecorded part {}: {}",
+                        self.part_path.display(),
+                        error
+                    );
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+/// Swaps `staged` in over `part_path`. A new part is hard-linked into place, which leaves the
+/// rename-over path (and its flush cost) to re-uploads. A re-upload first moves the previous part
+/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedPart`
+/// can put it back. Must run under the upload's lock.
+pub async fn publish_part_file(
+    part_path: PathBuf,
+    backup_path: PathBuf,
+    mut staged: StagedPart,
+) -> Result<PublishedPart, StorageError> {
+    let temp_path = staged.temp.path.clone();
+    let linked =
+        retry_after_creating_uploads_dir(&part_path, |_| fs::hard_link(&temp_path, &part_path))
+            .await;
+    if linked.is_ok() {
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    if !fs::try_exists(&part_path).await? {
+        fs::rename(&temp_path, &part_path).await?;
+        staged.temp.disarm();
+        return Ok(PublishedPart {
+            part_path,
+            previous: None,
+            committed: false,
+        });
+    }
+    let previous = move_previous_aside(&part_path, backup_path).await?;
+    let published = PublishedPart {
+        part_path: part_path.clone(),
+        previous,
+        committed: false,
+    };
+    fs::rename(&temp_path, &part_path).await?;
+    staged.temp.disarm();
+    Ok(published)
+}
+
+/// Moves the current part to `backup_path` so a rename over `part_path` can be undone. Returns
+/// `None` when the part vanished, since there is nothing to restore.
+async fn move_previous_aside(
+    part_path: &Path,
+    backup_path: PathBuf,
+) -> Result<Option<TempPathGuard>, StorageError> {
+    match fs::hard_link(part_path, &backup_path).await {
+        Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => {
+            fs::rename(part_path, &backup_path).await?;
+            Ok(Some(TempPathGuard::new(backup_path)))
         }
     }
 }

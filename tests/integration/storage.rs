@@ -897,6 +897,7 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
             put_v1,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -911,6 +912,7 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
             put_v2,
             None,
             None,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -981,7 +983,15 @@ async fn test_batch_rollback_keeps_read_cache_consistent() {
             let stream: maxio::storage::ByteStream =
                 Box::pin(std::io::Cursor::new(body.as_bytes().to_vec()));
             let result = storage
-                .put_object("rollback-bucket", key, "text/plain", stream, None, None)
+                .put_object(
+                    "rollback-bucket",
+                    key,
+                    "text/plain",
+                    stream,
+                    None,
+                    None,
+                    Default::default(),
+                )
                 .await
                 .unwrap();
             if body == "second" {
