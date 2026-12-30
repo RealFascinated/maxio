@@ -1199,7 +1199,7 @@ async fn assert_put_at_parent_name_after_delete(writeback: bool) {
         .with_cache(cache);
     put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
     blobs
-        .open_object("bucket", "p/a", &blob_meta(5))
+        .open_object("bucket", "p/a", &blob_meta(5), false)
         .await
         .unwrap();
     wait_for_cache_file(&cache_root.path().join("buckets/bucket/p/a"), b"first").await;
