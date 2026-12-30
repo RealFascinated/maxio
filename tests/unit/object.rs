@@ -25,6 +25,28 @@ fn parse_delete_objects_xml_rejects_bare_keys() {
     assert!(parse_delete_objects_xml(xml).is_err());
 }
 
+#[test]
+fn parse_delete_objects_xml_treats_empty_version_id_as_absent() {
+    let xml = br#"<Delete><Object><Key>a.txt</Key><VersionId></VersionId></Object></Delete>"#;
+    let objects = parse_delete_objects_xml(xml).unwrap();
+    assert!(objects[0].version_id.is_none());
+}
+
+#[test]
+fn parse_delete_objects_xml_does_not_trim_keys() {
+    let xml = br#"<Delete><Object><Key> a </Key></Object></Delete>"#;
+    let objects = parse_delete_objects_xml(xml).unwrap();
+    assert_eq!(objects[0].key, " a ");
+}
+
+#[test]
+fn parse_delete_objects_xml_accepts_interleaved_elements() {
+    let xml = br#"<Delete><Object><Key>a.txt</Key></Object><Quiet>true</Quiet><Object><Key>b.txt</Key></Object></Delete>"#;
+    let objects = parse_delete_objects_xml(xml).unwrap();
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[1].key, "b.txt");
+}
+
 fn make_meta(etag: &str, last_modified: &str) -> ObjectMeta {
     ObjectMeta {
         key: "test.txt".into(),
