@@ -213,6 +213,7 @@ pub trait Storage: Send + Sync {
         key: &str,
         content_type: &str,
         checksum_algorithm: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<MultipartUploadMeta, StorageError>;
     async fn upload_part(
         &self,

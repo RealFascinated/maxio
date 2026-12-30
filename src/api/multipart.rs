@@ -8,6 +8,7 @@ use axum::{
 };
 
 use crate::api::authz::{check_bucket_access, check_object_access};
+use crate::api::object::side_rows_from_headers;
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
@@ -42,10 +43,11 @@ pub async fn create_multipart_upload(
         .get("x-amz-checksum-algorithm")
         .and_then(|v| v.to_str().ok())
         .and_then(ChecksumAlgorithm::from_header_str);
+    let side_rows = side_rows_from_headers(&state, &bucket, &headers, &principal).await?;
 
     let upload = state
         .storage
-        .create_multipart_upload(&bucket, &key, content_type, checksum_algorithm)
+        .create_multipart_upload(&bucket, &key, content_type, checksum_algorithm, side_rows)
         .await
         .map_err(map_storage_err)?;
 

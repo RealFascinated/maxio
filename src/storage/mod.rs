@@ -139,7 +139,7 @@ impl BucketMeta {
 
 /// Tags and ACL a PUT stores with the object. They are written in the same transaction as the
 /// object row, so a concurrent writer of the key never sees the object without its own tags.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ObjectSideRows {
     pub tags: Option<HashMap<String, String>>,
     pub acl: Option<crate::iam::Acl>,
@@ -228,6 +228,9 @@ pub struct MultipartUploadMeta {
     pub initiated: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    /// Tags and ACL the create request asked for; applied to the object when the upload completes.
+    #[serde(default)]
+    pub side_rows: ObjectSideRows,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

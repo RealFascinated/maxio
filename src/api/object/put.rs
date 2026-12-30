@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 
@@ -19,6 +19,35 @@ use crate::storage::checksum::{
     is_truncated_body,
 };
 use crate::storage::{ObjectSideRows, StorageError};
+
+/// Reads the tags and canned ACL a write asks for. A malformed header fails here, before anything
+/// is stored, so the caller can persist the result with the object's row or the upload's row.
+pub async fn side_rows_from_headers(
+    state: &AppState,
+    bucket: &str,
+    headers: &HeaderMap,
+    principal: &Principal,
+) -> Result<ObjectSideRows, S3Error> {
+    let has_acl_header = headers.contains_key("x-amz-acl")
+        || headers
+            .keys()
+            .any(|k| k.as_str().starts_with("x-amz-grant-"));
+    Ok(ObjectSideRows {
+        tags: parse_amz_tagging_header(headers)?,
+        acl: if has_acl_header {
+            acl::put_object_acl_from_headers(
+                state,
+                bucket,
+                headers,
+                &principal.canonical_id,
+                &principal.display_name,
+            )
+            .await?
+        } else {
+            None
+        },
+    })
+}
 
 pub async fn put_object(
     State(state): State<AppState>,
@@ -87,25 +116,7 @@ pub async fn put_object(
     let declared = DeclaredDigests::from_request(&headers, &decoded);
 
     let checksum = extract_upload_checksum(&headers);
-    let has_acl_header = headers.contains_key("x-amz-acl")
-        || headers
-            .keys()
-            .any(|k| k.as_str().starts_with("x-amz-grant-"));
-    let side_rows = ObjectSideRows {
-        tags: parse_amz_tagging_header(&headers)?,
-        acl: if has_acl_header {
-            acl::put_object_acl_from_headers(
-                &state,
-                &bucket,
-                &headers,
-                &principal.canonical_id,
-                &principal.display_name,
-            )
-            .await?
-        } else {
-            None
-        },
-    };
+    let side_rows = side_rows_from_headers(&state, &bucket, &headers, &principal).await?;
 
     let content_length = headers
         .get("content-length")

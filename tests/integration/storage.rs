@@ -225,7 +225,13 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
     create_bucket(&storage, "mp-bucket", false).await;
 
     let upload = storage
-        .create_multipart_upload("mp-bucket", "stale.txt", "text/plain", None)
+        .create_multipart_upload(
+            "mp-bucket",
+            "stale.txt",
+            "text/plain",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     let upload_id = upload.upload_id.clone();
@@ -268,7 +274,13 @@ async fn create_multipart_bucket(storage: &Arc<dyn Storage>, name: &str) {
 /// Creates an upload with one part on disk and returns its id.
 async fn create_upload_with_part(storage: &Arc<dyn Storage>, bucket: &str) -> String {
     let upload = storage
-        .create_multipart_upload(bucket, "file.txt", "text/plain", None)
+        .create_multipart_upload(
+            bucket,
+            "file.txt",
+            "text/plain",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     storage
@@ -327,7 +339,13 @@ async fn test_housekeeping_keeps_fresh_upload_and_completes_it() {
     let stale_upload_id = create_upload_with_part(&storage, "mp-bucket").await;
     tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
     let fresh_upload = storage
-        .create_multipart_upload("mp-bucket", "fresh.txt", "text/plain", None)
+        .create_multipart_upload(
+            "mp-bucket",
+            "fresh.txt",
+            "text/plain",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap();
     let fresh_part = storage

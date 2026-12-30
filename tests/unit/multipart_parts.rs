@@ -98,7 +98,13 @@ fn leftover_temp_files(data_dir: &std::path::Path) -> Vec<String> {
 
 async fn new_upload(storage: &dyn Storage) -> String {
     storage
-        .create_multipart_upload(BUCKET, KEY, "application/octet-stream", None)
+        .create_multipart_upload(
+            BUCKET,
+            KEY,
+            "application/octet-stream",
+            None,
+            maxio::storage::ObjectSideRows::default(),
+        )
         .await
         .unwrap()
         .upload_id

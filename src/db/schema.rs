@@ -159,6 +159,7 @@ diesel::table! {
         content_type -> Text,
         initiated -> Timestamptz,
         checksum_algorithm -> Nullable<Text>,
+        side_rows -> Jsonb,
     }
 }
 
