@@ -153,7 +153,7 @@ pub async fn test_app_state(storage: Arc<dyn Storage>, config: Arc<Config>) -> A
     let pool = Arc::new(pool);
     let user_store: Arc<dyn IamStore> = Arc::new(PgIamStore::new(pool.clone()));
     let metrics = Arc::new(maxio::metrics::MetricsRegistry::new().unwrap());
-    let stats = maxio::stats::BucketStatsCache::new(Arc::clone(&pool), Arc::clone(&metrics));
+    let stats = maxio::stats::BucketStatsCache::new(Arc::clone(&pool));
     let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
         Arc::clone(&pool),
         maxio::config::MemoryCacheLimits::default(),

@@ -80,7 +80,7 @@ pub async fn create_bucket(ctx: &DbContext, meta: &BucketMeta) -> Result<bool, S
             id: bucket_id,
             versioning: meta.versioning,
             versioning_suspended: false,
-            compression: crate::storage::compression::Compression::None,
+            compression: crate::storage::compression::Compression::Lz4,
             owner_id: meta.owner_id.clone(),
             owner_display_name: meta.owner_display_name.clone(),
             policy: meta.policy.clone(),

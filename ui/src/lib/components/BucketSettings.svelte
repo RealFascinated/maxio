@@ -442,7 +442,7 @@
   {#if activeTab === 'general'}
     <div class="divide-y divide-border rounded-surface border border-border bg-panel">
       {@render toggleRow('Versioning', versioningEnabled, versioningQuery.isPending, versioningMutation.isPending, toggleVersioning)}
-      {@render toggleRow('LZ4 compression', compressionEnabled, compressionQuery.isPending, compressionMutation.isPending, toggleCompression)}
+      {@render toggleRow('Compression', compressionEnabled, compressionQuery.isPending, compressionMutation.isPending, toggleCompression)}
       {@render toggleRow('Public read', publicRead, publicQuery.isPending, publicMutation.isPending, togglePublicRead, publicRead)}
       {@render toggleRow('Public listing', publicList, publicQuery.isPending, publicMutation.isPending, togglePublicList, publicList)}
       {@render toggleRow('Cross-origin read', corsEnabled, corsQuery.isPending, corsMutation.isPending, toggleCors)}
