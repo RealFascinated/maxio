@@ -20,7 +20,7 @@ function validatePrincipal(principal: PrincipalSpec | undefined, index: number):
   if (principal === '*') return issues
   const aws = principal.AWS
   const arns = Array.isArray(aws) ? aws : [aws]
-  if (!arns.length || arns.every((a) => !a.trim())) {
+  if (arns.every((a) => !a.trim())) {
     issues.push({ message: `Statement ${index + 1}: Principal.AWS must not be empty` })
   }
   for (const arn of arns) {
@@ -65,11 +65,8 @@ function validateStatement(
     })
   }
 
-  if (stmt.Condition !== undefined) {
-    const cond = stmt.Condition
-    if (typeof cond !== 'object' || cond === null || Array.isArray(cond)) {
-      issues.push({ message: `Statement ${n}: Condition must be a JSON object` })
-    }
+  if (Array.isArray(stmt.Condition)) {
+    issues.push({ message: `Statement ${n}: Condition must be a JSON object` })
   }
 
   return issues

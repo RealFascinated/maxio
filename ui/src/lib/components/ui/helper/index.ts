@@ -1,3 +1,1 @@
-import Root from "./helper.svelte";
-
-export { Root, Root as Helper };
+export { default as Helper } from "./helper.svelte";

@@ -1,3 +1,4 @@
+use crate::db::repos::BucketAuthSnapshot;
 use crate::error::S3Error;
 use crate::iam::Acl;
 use crate::iam::authz::authorize;
@@ -11,18 +12,21 @@ pub fn get_principal(extensions: &http::Extensions) -> Principal {
         .unwrap_or_else(Principal::anonymous)
 }
 
-pub struct BucketAuthContext {
-    pub policy: Option<String>,
-    pub acl: Option<Acl>,
-    pub owner_id: String,
-    pub owner_display_name: String,
+/// Empty bucket auth for root, which `authorize` allows without consulting policy or ACL.
+fn root_bucket_auth() -> BucketAuthSnapshot {
+    BucketAuthSnapshot {
+        policy: None,
+        acl: None,
+        owner_id: String::new(),
+        owner_display_name: String::new(),
+    }
 }
 
 pub async fn load_bucket_auth(
     state: &AppState,
     bucket: &str,
-) -> Result<BucketAuthContext, S3Error> {
-    let snap = state
+) -> Result<BucketAuthSnapshot, S3Error> {
+    state
         .storage
         .fetch_bucket_auth_context(bucket)
         .await
@@ -30,13 +34,7 @@ pub async fn load_bucket_auth(
             crate::storage::StorageError::NotFound(_) => S3Error::no_such_bucket(bucket),
             crate::storage::StorageError::InvalidKey(_) => S3Error::no_such_bucket(bucket),
             e => S3Error::internal(e),
-        })?;
-    Ok(BucketAuthContext {
-        policy: snap.policy,
-        acl: snap.acl,
-        owner_id: snap.owner_id,
-        owner_display_name: snap.owner_display_name,
-    })
+        })
 }
 
 pub async fn check_access(
@@ -44,14 +42,11 @@ pub async fn check_access(
     principal: &Principal,
     action: &str,
     resource: &str,
-    ctx: &BucketAuthContext,
+    ctx: &BucketAuthSnapshot,
     object_acl: Option<&Acl>,
 ) -> Result<(), S3Error> {
     // Bucket owner has full control (MinIO-style)
-    if !principal.is_root
-        && !principal.is_anonymous
-        && (principal.canonical_id == ctx.owner_id || principal.user_id == ctx.owner_id)
-    {
+    if is_bucket_owner(principal, &ctx.owner_id) {
         return Ok(());
     }
     authorize(
@@ -71,14 +66,9 @@ pub async fn check_bucket_access(
     principal: &Principal,
     bucket: &str,
     action: &str,
-) -> Result<BucketAuthContext, S3Error> {
+) -> Result<BucketAuthSnapshot, S3Error> {
     if principal.is_root {
-        return Ok(BucketAuthContext {
-            policy: None,
-            acl: None,
-            owner_id: String::new(),
-            owner_display_name: String::new(),
-        });
+        return Ok(root_bucket_auth());
     }
 
     let ctx = load_bucket_auth(state, bucket).await?;
@@ -97,21 +87,12 @@ pub async fn check_object_access(
     bucket: &str,
     key: &str,
     action: &str,
-) -> Result<BucketAuthContext, S3Error> {
+) -> Result<BucketAuthSnapshot, S3Error> {
     if principal.is_root {
-        return Ok(BucketAuthContext {
-            policy: None,
-            acl: None,
-            owner_id: String::new(),
-            owner_display_name: String::new(),
-        });
+        return Ok(root_bucket_auth());
     }
 
     let ctx = load_bucket_auth(state, bucket).await?;
-
-    if is_bucket_owner(principal, &ctx.owner_id) {
-        return Ok(ctx);
-    }
 
     let arn = crate::iam::authz::object_arn(bucket, key);
 

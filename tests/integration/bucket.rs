@@ -274,7 +274,15 @@ async fn test_delete_bucket_rejects_only_old_versions() {
         .unwrap();
     for body in [&b"v1"[..], &b"v2"[..]] {
         storage
-            .put_object(bucket, "a", "text/plain", Box::pin(body), None, None)
+            .put_object(
+                bucket,
+                "a",
+                "text/plain",
+                Box::pin(body),
+                None,
+                None,
+                Default::default(),
+            )
             .await
             .unwrap();
     }
@@ -328,6 +336,7 @@ async fn test_delete_bucket_never_drops_concurrent_put() {
                         Box::pin(&b"data"[..]),
                         None,
                         None,
+                        Default::default(),
                     )
                     .await
                     .is_ok()

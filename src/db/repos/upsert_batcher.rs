@@ -5,12 +5,48 @@ use crate::db::DbPool;
 use crate::db::schema::objects;
 use crate::storage::{ObjectMeta, StorageError};
 use diesel::prelude::*;
+use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
 use diesel::upsert::excluded;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
 
-use super::{db_err, do_upsert_object, get_conn, part_sizes_to_db};
+use super::{clear_object_side_rows, db_err, do_upsert_object, get_conn, part_sizes_to_db};
+
+/// Inserts the checksum rows of a flushed batch in one statement. Joining on bucket and key finds
+/// the objects the upsert just wrote, so no ids need to come back from it.
+const INSERT_OBJECT_CHECKSUMS_SQL: &str = "
+    INSERT INTO object_checksums (object_id, algorithm, value)
+    SELECT objects.id, target.algorithm, target.value
+    FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[])
+        AS target(bucket_id, key, algorithm, value)
+    JOIN objects ON objects.bucket_id = target.bucket_id AND objects.key = target.key";
+
+/// Inserts one checksum row per `(bucket_id, key, algorithm, value)` entry. Callers run it after
+/// the upsert and clear in the same transaction, so the previous checksum rows are already gone.
+async fn insert_object_checksums(
+    conn: &mut diesel_async::AsyncPgConnection,
+    checksums: &[(Uuid, &str, &str, &str)],
+) -> Result<(), diesel::result::Error> {
+    if checksums.is_empty() {
+        return Ok(());
+    }
+    let bucket_ids: Vec<Uuid> = checksums.iter().map(|(bucket_id, ..)| *bucket_id).collect();
+    let keys: Vec<&str> = checksums.iter().map(|(_, key, _, _)| *key).collect();
+    let algorithms: Vec<&str> = checksums
+        .iter()
+        .map(|(_, _, algorithm, _)| *algorithm)
+        .collect();
+    let values: Vec<&str> = checksums.iter().map(|(_, _, _, value)| *value).collect();
+    diesel::sql_query(INSERT_OBJECT_CHECKSUMS_SQL)
+        .bind::<Array<SqlUuid>, _>(bucket_ids)
+        .bind::<Array<Text>, _>(keys)
+        .bind::<Array<Text>, _>(algorithms)
+        .bind::<Array<Text>, _>(values)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
 
 /// Upper bound on rows per statement; keeps bind parameters far below Postgres' 65535 limit.
 const MAX_BATCH: usize = 128;
@@ -30,8 +66,10 @@ struct PendingUpsert {
 /// Every PUT used to be its own transaction, so concurrent writers serialized on one WAL flush
 /// each. Concurrent upserts are now coalesced into a single multi-row `INSERT .. ON CONFLICT`
 /// (one round trip, one commit). Callers still wait for the commit, so durability is unchanged.
-/// Deletes are deliberately not batched: mixing them in needs an explicit transaction, which
-/// costs more round trips than the shared commit saves.
+/// Each flush clears the tag, ACL and checksum rows of its keys in the same transaction as the
+/// upsert, so an overwrite never keeps the previous object's side rows. Batched objects carry no
+/// tags or ACL, so the clear is one statement for the whole batch, and the checksums they do carry
+/// are inserted by one more statement in that transaction.
 pub struct UpsertBatcher {
     queue: mpsc::UnboundedSender<PendingUpsert>,
 }
@@ -99,11 +137,15 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
         .enumerate()
         .map(|(index, p)| ((p.bucket_id, p.meta.key.as_str()), index))
         .collect();
-    let rows: Vec<_> = batch
+    let winners: Vec<&PendingUpsert> = batch
         .iter()
         .enumerate()
         .filter(|(index, p)| latest[&(p.bucket_id, p.meta.key.as_str())] == *index)
-        .map(|(_, p)| {
+        .map(|(_, p)| p)
+        .collect();
+    let rows: Vec<_> = winners
+        .iter()
+        .map(|p| {
             (
                 objects::id.eq(Uuid::now_v7()),
                 objects::bucket_id.eq(p.bucket_id),
@@ -123,29 +165,52 @@ async fn flush(pool: &DbPool, batch: &mut Vec<PendingUpsert>) {
         })
         .collect();
 
-    let result = diesel::insert_into(objects::table)
-        .values(&rows)
-        .on_conflict((objects::bucket_id, objects::key))
-        .do_update()
-        .set((
-            objects::size.eq(excluded(objects::size)),
-            objects::etag.eq(excluded(objects::etag)),
-            objects::content_type.eq(excluded(objects::content_type)),
-            objects::last_modified.eq(excluded(objects::last_modified)),
-            objects::owner_id.eq(excluded(objects::owner_id)),
-            objects::owner_display_name.eq(excluded(objects::owner_display_name)),
-            objects::version_id.eq(excluded(objects::version_id)),
-            objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
-            objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
-            objects::part_sizes.eq(excluded(objects::part_sizes)),
-            objects::compressed_size.eq(excluded(objects::compressed_size)),
-        ))
-        .execute(&mut *conn)
+    let targets: Vec<(Uuid, &str)> = batch
+        .iter()
+        .map(|p| (p.bucket_id, p.meta.key.as_str()))
+        .collect();
+    let checksums: Vec<(Uuid, &str, &str, &str)> = winners
+        .iter()
+        .filter_map(
+            |p| match (p.meta.checksum_algorithm, p.meta.checksum_value.as_deref()) {
+                (Some(algorithm), Some(value)) => {
+                    Some((p.bucket_id, p.meta.key.as_str(), algorithm.db_name(), value))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    let result = conn
+        .transaction::<_, diesel::result::Error, _>(async |conn| {
+            diesel::insert_into(objects::table)
+                .values(&rows)
+                .on_conflict((objects::bucket_id, objects::key))
+                .do_update()
+                .set((
+                    objects::size.eq(excluded(objects::size)),
+                    objects::etag.eq(excluded(objects::etag)),
+                    objects::content_type.eq(excluded(objects::content_type)),
+                    objects::last_modified.eq(excluded(objects::last_modified)),
+                    objects::owner_id.eq(excluded(objects::owner_id)),
+                    objects::owner_display_name.eq(excluded(objects::owner_display_name)),
+                    objects::version_id.eq(excluded(objects::version_id)),
+                    objects::is_delete_marker.eq(excluded(objects::is_delete_marker)),
+                    objects::is_folder_marker.eq(excluded(objects::is_folder_marker)),
+                    objects::part_sizes.eq(excluded(objects::part_sizes)),
+                    objects::compressed_size.eq(excluded(objects::compressed_size)),
+                ))
+                .execute(conn)
+                .await?;
+            // After the upsert, so its row locks order concurrent writers of the same keys.
+            clear_object_side_rows(conn, &targets).await?;
+            insert_object_checksums(conn, &checksums).await?;
+            Ok(())
+        })
         .await;
     drop(rows);
 
     match result {
-        Ok(_) => {
+        Ok(()) => {
             for pending in batch.drain(..) {
                 let _ = pending.reply.send(Ok(()));
             }

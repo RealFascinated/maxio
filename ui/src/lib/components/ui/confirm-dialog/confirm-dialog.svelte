@@ -9,7 +9,6 @@
     title: string
     description?: string
     confirmLabel?: string
-    cancelLabel?: string
     confirmVariant?: ButtonVariant
     confirmationText?: string
     confirmationLabel?: string
@@ -23,7 +22,6 @@
     title,
     description,
     confirmLabel = 'Confirm',
-    cancelLabel = 'Cancel',
     confirmVariant = 'default',
     confirmationText,
     confirmationLabel,
@@ -98,7 +96,7 @@
       {/if}
 
       <div class="mt-4 flex flex-wrap justify-end gap-2 border-t border-border bg-inset px-4 py-2.5">
-        <Button variant="secondary" disabled={loading} onclick={close}>{cancelLabel}</Button>
+        <Button variant="secondary" disabled={loading} onclick={close}>Cancel</Button>
         <Button variant={confirmVariant} loading={loading} disabled={!canConfirm} onclick={confirm}>
           {confirmLabel}
         </Button>

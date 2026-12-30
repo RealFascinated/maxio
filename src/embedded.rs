@@ -26,7 +26,7 @@ pub async fn ui_handler(uri: Uri) -> Response {
             let mime = mime_guess::from_path(served_path).first_or_octet_stream();
             let hash = file.metadata.sha256_hash();
             let etag = hex::encode(&hash[..8]);
-            let is_shell = served_path == "200.html" || served_path.ends_with(".html");
+            let is_shell = served_path.ends_with(".html");
             let cache_control = if is_shell {
                 "no-store, must-revalidate"
             } else {

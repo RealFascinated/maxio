@@ -57,6 +57,13 @@ pub(crate) fn db_err(e: impl std::fmt::Display) -> StorageError {
     StorageError::Io(std::io::Error::other(e.to_string()))
 }
 
+/// Lets diesel-async transactions propagate query errors as storage errors.
+impl From<diesel::result::Error> for StorageError {
+    fn from(error: diesel::result::Error) -> Self {
+        db_err(error)
+    }
+}
+
 pub(crate) fn format_ts(dt: DateTime<Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }

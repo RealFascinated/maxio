@@ -8,6 +8,32 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use crate::error::S3Error;
 use crate::storage::ByteStream;
 
+/// Marks an I/O error as a body that ended before its aws-chunked framing was complete.
+#[derive(Debug, thiserror::Error)]
+#[error("request body ended before the aws-chunked framing was complete")]
+struct TruncatedBodyError;
+
+/// Builds the I/O error for a body that ended early. Callers map it to `IncompleteBody`.
+pub fn truncated_body_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, TruncatedBodyError)
+}
+
+/// True when `error` reports a body that ended early rather than a transport failure.
+pub fn is_truncated_body(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TruncatedBodyError>())
+}
+
+/// Turns an unexpected EOF inside a chunk into a truncated-body error.
+fn truncated_on_eof(error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        truncated_body_error()
+    } else {
+        error
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestBodyEncoding {
     Raw,
@@ -109,13 +135,13 @@ impl<R: tokio::io::AsyncRead + Unpin> AwsChunkDecoder<R> {
         if self.remaining_in_chunk == 0 {
             if self.crlf_pending {
                 let mut crlf = [0u8; 2];
-                self.reader.read_exact(&mut crlf).await?;
+                self.reader
+                    .read_exact(&mut crlf)
+                    .await
+                    .map_err(truncated_on_eof)?;
                 self.crlf_pending = false;
             }
-            let chunk_size = match self.read_chunk_size().await? {
-                Some(chunk_size) => chunk_size,
-                None => return Ok(None),
-            };
+            let chunk_size = self.read_chunk_size().await?;
             if chunk_size == 0 {
                 self.finish_stream().await?;
                 return Ok(None);
@@ -127,26 +153,22 @@ impl<R: tokio::io::AsyncRead + Unpin> AwsChunkDecoder<R> {
         let window = self.remaining_in_chunk.min(self.buffer.len());
         let read = self.reader.read(&mut self.buffer[..window]).await?;
         if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated chunk data",
-            ));
+            return Err(truncated_body_error());
         }
         self.remaining_in_chunk -= read;
         let piece = bytes::Bytes::copy_from_slice(&self.buffer[..read]);
         Ok(Some((piece, self)))
     }
 
-    /// Reads a chunk header line; `None` means the raw body ended before a terminating chunk.
-    async fn read_chunk_size(&mut self) -> std::io::Result<Option<usize>> {
+    /// Reads a chunk header line. A body that ends before its header is truncated, not complete.
+    async fn read_chunk_size(&mut self) -> std::io::Result<usize> {
         let line = read_bounded_line(&mut self.reader).await?;
         if line.is_empty() {
-            return Ok(None);
+            return Err(truncated_body_error());
         }
         let line = line.trim_end_matches(|c| c == '\r' || c == '\n');
         let size_str = line.split(';').next().unwrap_or("0");
         usize::from_str_radix(size_str.trim(), 16)
-            .map(Some)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size"))
     }
 
@@ -263,6 +285,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn truncated_chunk_data_is_reported_as_truncated_body() {
+        let error = decode_payload(b"5;chunk-signature=aa\r\nabc".to_vec())
+            .await
+            .unwrap_err();
+        assert!(is_truncated_body(&error));
     }
 
     #[tokio::test]

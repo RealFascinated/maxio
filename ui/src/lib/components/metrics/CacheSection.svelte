@@ -64,7 +64,7 @@
         <p class="text-muted-foreground">Disabled</p>
       {:else}
         {#if diskCache.maxSizeBytes > 0}
-          {@const percent = Math.min(100, (diskCache.sizeBytes / diskCache.maxSizeBytes) * 100)}
+          {const percent = $derived(Math.min(100, (diskCache.sizeBytes / diskCache.maxSizeBytes) * 100))}
           <div class="mb-3">
             <div class="mb-1 flex items-baseline justify-between">
               <span class="text-muted-foreground">Capacity</span>
@@ -105,7 +105,7 @@
       </Table.Header>
       <Table.Body>
         {#each rows as cache (cache.id)}
-          {@const ratio = hitRatio(cache)}
+          {const ratio = $derived(hitRatio(cache))}
           <Table.Row>
             <Table.Cell class="font-medium">{formatMetricName(cache.id)}</Table.Cell>
             <Table.Cell class="num text-right">{cache.hits.toLocaleString()}</Table.Cell>

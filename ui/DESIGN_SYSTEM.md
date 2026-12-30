@@ -69,7 +69,7 @@ Elevation: `bg` < `panel` < `raised`. A surface is separated from its parent by 
 
 ### Chart palette
 
-`--chart-1..8` (`bg-chart-1`, `var(--chart-3)`): sky, amber, green, yellow, indigo, orange, pink, grey. Okabe-Ito derived, colourblind-safe, tuned per theme. Use in order; never rely on colour alone, add direct labels or distinct line styles.
+`--chart-1..8` (`var(--chart-3)`): sky, amber, green, yellow, indigo, orange, pink, grey. Okabe-Ito derived, colourblind-safe, tuned per theme. Use in order; never rely on colour alone, add direct labels or distinct line styles.
 
 ### Shape, type, spacing
 
@@ -116,7 +116,7 @@ Import from `$lib/components/ui/<folder>`. Prop APIs of existing primitives are 
 
 | Component | Import | Notes |
 |---|---|---|
-| `Button` | `button` | `variant`: `default` (accent), `secondary`, `outline`, `ghost`, `destructive`, `link`. `size`: `xs`, `sm`, `md`, `lg`, `icon`, `icon-xs`, `icon-sm`, `icon-lg`. `loading` shows a spinner and disables. `href` renders an anchor. `highlighted` and `brand` are deprecated aliases of `default` |
+| `Button` | `button` | `variant`: `default` (accent), `secondary`, `outline`, `ghost`, `destructive`, `link`. `size`: `xs`, `sm`, `md`, `lg`, `icon`, `icon-xs`, `icon-sm`, `icon-lg`. `loading` shows a spinner and disables. `href` renders an anchor. |
 | `Input` | `input` | Bordered, inset fill, accent border and ring on focus, `aria-invalid` turns the border red |
 | `Select` | `select` | `options: {value,label}[]`, `bind:value`, `size` |
 | `Switch` | `switch` | `checked` plus your own `onclick` |
@@ -206,4 +206,4 @@ The palette's "Create bucket" navigates to `/?new`; the buckets page opens its c
 
 - Svelte 5 runes, TanStack Query for server state, Tailwind v4, bun.
 - Every `fetch` catch logs via `console.error` with context (`'fetchBuckets failed:'`).
-- Use tokens and the primitives. Do not introduce raw hex colours, `neutral-*`/`gray-*` palette classes, or bespoke buttons and inputs. The legacy aliases `coollabs-*`, `coolgray-*`, `base` and `warning-50..900` exist only so unmigrated pages stay readable; remove them from `app.css` once nothing references them.
+- Use tokens and the primitives. Do not introduce raw hex colours, `neutral-*`/`gray-*` palette classes, or bespoke buttons and inputs.

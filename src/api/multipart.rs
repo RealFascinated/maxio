@@ -12,7 +12,7 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::checksum::{
-    decode_request_body, extract_upload_checksum, stored_checksum_matches_trailer,
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
 };
 use crate::storage::{ChecksumAlgorithm, StorageError};
 use crate::xml::{response::to_xml, types::*};
@@ -92,22 +92,19 @@ pub async fn upload_part(
 
     let decoded = decode_request_body(&headers, body).await?;
     let checksum = extract_upload_checksum(&headers);
-    let trailer_handle = decoded.trailer_lines_handle();
+    let declared = DeclaredDigests::from_request(&headers, &decoded);
     let part = state
         .storage
-        .upload_part(&bucket, upload_id, part_number, decoded.reader, checksum)
+        .upload_part(
+            &bucket,
+            upload_id,
+            part_number,
+            decoded.reader,
+            checksum,
+            declared,
+        )
         .await
         .map_err(map_storage_err)?;
-
-    if let Some(handle) = trailer_handle {
-        let mismatch = {
-            let lines = handle.lock().unwrap();
-            !stored_checksum_matches_trailer(&lines, part.checksum_value.as_deref())
-        };
-        if mismatch {
-            return Err(S3Error::bad_checksum("x-amz-checksum"));
-        }
-    }
 
     let _ = key;
     let mut builder = Response::builder()
@@ -365,6 +362,8 @@ pub(super) async fn ensure_bucket_exists(state: &AppState, bucket: &str) -> Resu
 pub(super) fn map_storage_err(err: StorageError) -> S3Error {
     match err {
         StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
+        StorageError::DigestMismatch(_) => S3Error::bad_digest(),
+        StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
         StorageError::UploadNotFound(upload_id) => S3Error::no_such_upload(&upload_id),
         StorageError::InvalidKey(msg) if msg.contains("part too small") => {
             S3Error::entity_too_small()
@@ -383,64 +382,29 @@ pub(super) fn map_storage_err(err: StorageError) -> S3Error {
 }
 
 fn parse_complete_parts(xml: &str) -> Result<Vec<(u32, String)>, S3Error> {
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let request: CompleteMultipartUploadRequest =
+        quick_xml::de::from_str(xml).map_err(|_| S3Error::malformed_xml())?;
 
-    let mut parts = Vec::new();
-    let mut in_part = false;
-    let mut in_part_number = false;
-    let mut in_etag = false;
-    let mut part_number: Option<u32> = None;
-    let mut etag: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                "Part" => {
-                    in_part = true;
-                    part_number = None;
-                    etag = None;
-                }
-                "PartNumber" if in_part => in_part_number = true,
-                "ETag" if in_part => in_etag = true,
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_part_number {
-                    let value = e.xml10_content().into_owned();
-                    part_number = Some(
-                        value
-                            .parse::<u32>()
-                            .map_err(|_| S3Error::invalid_part("invalid part number"))?,
-                    );
-                    in_part_number = false;
-                } else if in_etag {
-                    let value = e.xml10_content().into_owned();
-                    let normalized = if value.starts_with('"') && value.ends_with('"') {
-                        value
-                    } else {
-                        format!("\"{}\"", value)
-                    };
-                    etag = Some(normalized);
-                    in_etag = false;
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                "PartNumber" => in_part_number = false,
-                "ETag" => in_etag = false,
-                "Part" => {
-                    let n = part_number.ok_or_else(S3Error::malformed_xml)?;
-                    let tag = etag.clone().ok_or_else(S3Error::malformed_xml)?;
-                    parts.push((n, tag));
-                    in_part = false;
-                }
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Eof) => break,
-            Err(_) => return Err(S3Error::malformed_xml()),
-            _ => {}
-        }
-    }
-
-    Ok(parts)
+    request
+        .children
+        .into_iter()
+        .filter_map(|child| match child {
+            CompleteChild::Part(part) => Some(part),
+            CompleteChild::Other => None,
+        })
+        .map(|part| {
+            let part_number = part
+                .part_number
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| S3Error::invalid_part("invalid part number"))?;
+            let etag = part.etag.trim();
+            let etag = if etag.starts_with('"') && etag.ends_with('"') {
+                etag.to_string()
+            } else {
+                format!("\"{}\"", etag)
+            };
+            Ok((part_number, etag))
+        })
+        .collect()
 }

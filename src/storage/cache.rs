@@ -408,12 +408,12 @@ impl CacheLayer {
         }
         self.reserve_space(size).await?;
         let cache_path = self.object_path(bucket, key);
-        if let Some(parent) = cache_path.parent() {
-            fs::create_dir_all(parent).await.map_err(StorageError::Io)?;
-        }
-        fs::copy(data_path, &cache_path)
-            .await
-            .map_err(StorageError::Io)?;
+        let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
+        super::blob::retry_after_creating_dir(cache_dir, Some(data_path), || {
+            fs::copy(data_path, &cache_path)
+        })
+        .await
+        .map_err(StorageError::Io)?;
         if let Some(m) = &self.metrics {
             m.record_drive_read_op();
         }
@@ -467,10 +467,9 @@ impl CacheLayer {
         let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
         self.reserve_space(size).await?;
         let cache_path = self.object_path(bucket, key);
-        let parent = cache_path
+        let cache_dir = cache_path
             .parent()
             .expect("cache object path always has a parent");
-        fs::create_dir_all(parent).await.map_err(StorageError::Io)?;
         let temp_path = super::blob::temp_payload_path(self.buckets_dir(), bucket);
         let outcome = async {
             super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
@@ -481,7 +480,11 @@ impl CacheLayer {
             if after.len() != source.len() || after.modified()? != source.modified()? {
                 return Ok(false);
             }
-            match fs::hard_link(&temp_path, &cache_path).await {
+            match super::blob::retry_after_creating_dir(cache_dir, Some(&temp_path), || {
+                fs::hard_link(&temp_path, &cache_path)
+            })
+            .await
+            {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
                 Err(e) => Err(e),
@@ -539,19 +542,12 @@ impl CacheLayer {
                     continue;
                 }
             }
-            if let Some(parent) = data_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent).await {
-                    tracing::error!(
-                        bucket,
-                        key,
-                        error = %e,
-                        "writeback flush: failed to create data dir"
-                    );
-                    had_failure = true;
-                    continue;
-                }
-            }
-            match fs::copy(&cache_path, &data_path).await {
+            let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
+            match super::blob::retry_after_creating_dir(data_dir, Some(&cache_path), || {
+                fs::copy(&cache_path, &data_path)
+            })
+            .await
+            {
                 Ok(_) => {
                     flushed_bytes += size;
                     flushed_objects += 1;

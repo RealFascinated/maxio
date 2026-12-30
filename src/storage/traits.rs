@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+use super::checksum::DeclaredDigests;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult, StorageError,
@@ -97,6 +98,7 @@ pub trait Storage: Send + Sync {
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
+        declared: DeclaredDigests,
     ) -> Result<PutResult, StorageError>;
     async fn get_object(
         &self,
@@ -147,6 +149,12 @@ pub trait Storage: Send + Sync {
         max_keys: usize,
         search: Option<&str>,
     ) -> Result<ListPage, StorageError>;
+    /// Count and total size of current objects whose key starts with `prefix` (literal match, folder markers included).
+    async fn count_objects_under_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<(i64, i64), StorageError>;
     async fn list_objects_delimited_page(
         &self,
         bucket: &str,
@@ -189,6 +197,7 @@ pub trait Storage: Send + Sync {
         part_number: u32,
         body: ByteStream,
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+        declared: DeclaredDigests,
     ) -> Result<PartMeta, StorageError>;
     async fn complete_multipart_upload(
         &self,
