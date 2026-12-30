@@ -36,9 +36,14 @@ mod storage;
 mod xml;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+
+/// How long in-flight requests may keep running after a shutdown signal before their
+/// connections are closed. Kept under docker's default 10 s stop grace period.
+const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(8);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -95,29 +100,67 @@ async fn main() -> anyhow::Result<()> {
     };
     tracing::info!("Web UI:     http://{}:{}/ui/", display_host, config.port);
 
-    axum::serve(
+    let (drain_started_sender, drain_started_receiver) = tokio::sync::oneshot::channel::<()>();
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
-        if let Some(cache) = cache_for_shutdown {
-            if let Err(e) = cache.save_index().await {
-                tracing::warn!("shutdown cache index save: {}", e);
-            }
-            if let Err(e) = cache.flush_dirty().await {
-                tracing::warn!("shutdown writeback flush: {}", e);
-            }
-        }
-    })
-    .await?;
+        let _ = drain_started_sender.send(());
+    });
 
+    // Graceful shutdown waits for every open connection, so a stalled upload would hold the
+    // process forever. Past the deadline the server future is dropped, which closes what is left.
+    let drain_deadline = async {
+        let _ = drain_started_receiver.await;
+        tokio::time::sleep(SHUTDOWN_DRAIN_DEADLINE).await;
+    };
+    let serve_result = tokio::select! {
+        result = serve => result,
+        () = drain_deadline => {
+            tracing::warn!(
+                "shutdown drain deadline of {}s reached, closing remaining connections",
+                SHUTDOWN_DRAIN_DEADLINE.as_secs()
+            );
+            Ok(())
+        }
+    };
+
+    // Flush only after the drain so writes that landed during it are persisted.
+    if let Some(cache) = cache_for_shutdown {
+        if let Err(e) = cache.save_index().await {
+            tracing::warn!("shutdown cache index save: {}", e);
+        }
+        if let Err(e) = cache.flush_dirty().await {
+            tracing::warn!("shutdown writeback flush: {}", e);
+        }
+    }
+
+    serve_result?;
     Ok(())
 }
 
+/// Resolves on the first shutdown request. SIGTERM (sent by `docker stop`) is handled like
+/// Ctrl+C on unix so both drain instead of killing the process.
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c()
-        .await
-        .expect("failed to install CTRL+C signal handler");
+    #[cfg(unix)]
+    {
+        let mut terminate_signal =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM signal handler");
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.expect("failed to install CTRL+C signal handler");
+            }
+            _ = terminate_signal.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install CTRL+C signal handler");
+    }
     tracing::info!("Shutdown signal received, draining connections...");
 }
