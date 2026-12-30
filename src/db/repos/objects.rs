@@ -23,21 +23,6 @@ fn object_has_side_tables(meta: &ObjectMeta) -> bool {
         || (meta.checksum_algorithm.is_some() && meta.checksum_value.is_some())
 }
 
-/// Upsert an object row using a caller-supplied connection and bucket_id.
-/// Used by version pointer updates that already hold an open connection.
-pub(super) async fn upsert_object_conn(
-    ctx: &DbContext,
-    bucket_name: &str,
-    conn: &mut diesel_async::AsyncPgConnection,
-    bucket_id: Uuid,
-    meta: &ObjectMeta,
-) -> Result<(), StorageError> {
-    let last_modified = parse_ts(&meta.last_modified)?;
-    do_upsert_object(conn, bucket_id, meta, last_modified).await?;
-    write_through_read_cache(ctx, bucket_name, meta);
-    Ok(())
-}
-
 pub async fn upsert_object(
     ctx: &DbContext,
     bucket_name: &str,
@@ -418,7 +403,7 @@ fn meta_for_read_cache(meta: &ObjectMeta) -> ObjectMeta {
     }
 }
 
-fn write_through_read_cache(ctx: &DbContext, bucket_name: &str, meta: &ObjectMeta) {
+pub(super) fn write_through_read_cache(ctx: &DbContext, bucket_name: &str, meta: &ObjectMeta) {
     ctx.object_read_cache()
         .insert(bucket_name, &meta.key, meta_for_read_cache(meta));
 }
