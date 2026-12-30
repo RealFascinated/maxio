@@ -7,8 +7,12 @@ use crate::db::schema::{object_acl_grants, object_checksums, object_tags, object
 use crate::iam::Acl;
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::Utc;
+use diesel::pg::Pg;
 use diesel::prelude::*;
+use diesel::query_builder::{AstPass, QueryFragment};
+use diesel::result::QueryResult;
 use diesel::sql_types::{Array, Text, Uuid as SqlUuid};
+use diesel_async::methods::ExecuteDsl;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
@@ -122,23 +126,42 @@ pub(super) async fn clear_object_side_rows(
     conn: &mut diesel_async::AsyncPgConnection,
     targets: &[(Uuid, &str)],
 ) -> Result<(), diesel::result::Error> {
-    let bucket_ids: Vec<Uuid> = targets.iter().map(|(bucket_id, _)| *bucket_id).collect();
-    let keys: Vec<&str> = targets.iter().map(|(_, key)| *key).collect();
-    diesel::sql_query(CLEAR_OBJECT_SIDE_ROWS_SQL)
-        .bind::<Array<SqlUuid>, _>(bucket_ids)
-        .bind::<Array<Text>, _>(keys)
-        .execute(conn)
-        .await?;
+    ExecuteDsl::execute(
+        ClearObjectSideRows {
+            bucket_ids: targets.iter().map(|(bucket_id, _)| *bucket_id).collect(),
+            keys: targets.iter().map(|(_, key)| *key).collect(),
+        },
+        conn,
+    )
+    .await?;
     Ok(())
 }
 
-/// Joins the parallel bucket-id and key arrays to existing objects on both columns, so only the
-/// named objects are touched and no bucket/key cross product is matched.
-const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
+/// The clear as a typed fragment rather than `sql_query`: diesel never caches raw SQL as a prepared
+/// statement, so every flush would re-parse it. The static query id lets diesel-async cache it.
+#[derive(diesel::QueryId)]
+struct ClearObjectSideRows<'a> {
+    bucket_ids: Vec<Uuid>,
+    keys: Vec<&'a str>,
+}
+
+/// The SQL is split around its bind parameters: the arrays are bound, never spliced into the text.
+impl QueryFragment<Pg> for ClearObjectSideRows<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        // Joins the parallel bucket-id and key arrays to existing objects on both columns, so only
+        // the named objects are touched and no bucket/key cross product is matched.
+        pass.push_sql(
+            "
     WITH targets AS (
         SELECT objects.id
         FROM objects
-        JOIN unnest($1::uuid[], $2::text[]) AS target(bucket_id, key)
+        JOIN unnest(",
+        );
+        pass.push_bind_param::<Array<SqlUuid>, _>(&self.bucket_ids)?;
+        pass.push_sql(", ");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(
+            ") AS target(bucket_id, key)
             ON objects.bucket_id = target.bucket_id AND objects.key = target.key
     ),
     cleared_tags AS (
@@ -150,7 +173,11 @@ const CLEAR_OBJECT_SIDE_ROWS_SQL: &str = "
     cleared_checksums AS (
         DELETE FROM object_checksums WHERE object_id IN (SELECT id FROM targets)
     )
-    SELECT 1";
+    SELECT 1",
+        );
+        Ok(())
+    }
+}
 
 /// Load object metadata for GET/HEAD without tags or ACL side tables.
 pub async fn get_object_for_read(
