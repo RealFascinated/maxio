@@ -2,7 +2,7 @@ use axum::http::HeaderMap;
 
 use crate::auth::signature_v4;
 use crate::config::Config;
-use crate::storage::{ObjectMeta, Storage, StorageError, list_objects_all};
+use crate::storage::{ObjectMeta, Storage, StorageError};
 
 use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult};
 
@@ -109,10 +109,12 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
         return Ok(());
     };
 
-    if !list_objects_all(storage, bucket, &parent_prefix)
-        .await?
-        .is_empty()
-    {
+    // Keys under a prefix sort contiguously, so the first key of a one-row page
+    // answers "anything under this prefix, including its marker?" exactly.
+    let remaining = storage
+        .list_objects_page(bucket, &parent_prefix, None, 1, None)
+        .await?;
+    if !remaining.objects.is_empty() {
         return Ok(());
     }
 
