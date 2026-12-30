@@ -778,26 +778,6 @@ pub async fn delete_object_versions_batch(
     Ok(removed)
 }
 
-/// Removes the current object row for `key` (the unversioned or null-version object) and repoints
-/// the current object to the newest remaining entry, in one transaction.
-pub async fn remove_current_object(
-    ctx: &DbContext,
-    bucket_name: &str,
-    key: &str,
-) -> Result<(), StorageError> {
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let updates = conn
-        .transaction::<_, StorageError, _>(async |conn| {
-            let mut updates = Vec::new();
-            repoint_current(conn, bucket_id, key, &mut updates).await?;
-            Ok(updates)
-        })
-        .await?;
-    apply_read_cache_updates(ctx, bucket_name, updates);
-    Ok(())
-}
-
 /// Points the current object at the newest entry for `key`, delete markers included. A regular
 /// version is written to the objects row; a `null` row becomes the current null object and leaves
 /// `object_versions`; a delete marker or no entry leaves the key absent.

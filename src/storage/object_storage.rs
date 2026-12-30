@@ -1625,6 +1625,14 @@ impl Storage for ObjectStorage {
         self.meta.get_versioning_state(bucket).await
     }
 
+    async fn repair_orphaned_meta(
+        &self,
+        cache_dir: Option<&str>,
+        orphans: &[crate::db::repos::MetaBlobRef],
+    ) -> Result<u64, StorageError> {
+        super::orphans::delete_orphaned_meta(self, cache_dir, orphans).await
+    }
+
     async fn set_versioning_state(
         &self,
         bucket: &str,

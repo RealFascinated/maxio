@@ -697,14 +697,6 @@ impl MetadataStore for RacingMetadataStore {
             .await
     }
 
-    async fn remove_current_object_meta(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        self.inner.remove_current_object_meta(bucket, key).await
-    }
-
     async fn create_multipart_upload(
         &self,
         meta: &MultipartUploadMeta,

@@ -258,11 +258,6 @@ pub trait MetadataStore: Send + Sync {
         version_id_marker: Option<&str>,
         max_keys: usize,
     ) -> Result<crate::db::repos::VersionsPage, StorageError>;
-    /// Removes the current object row and promotes the newest remaining entry (delete markers
-    /// included) in one transaction.
-    async fn remove_current_object_meta(&self, bucket: &str, key: &str)
-    -> Result<(), StorageError>;
-
     async fn create_multipart_upload(&self, meta: &MultipartUploadMeta)
     -> Result<(), StorageError>;
     async fn get_multipart_upload(
