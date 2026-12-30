@@ -2709,6 +2709,33 @@ impl Storage for ObjectStorage {
                 }
             }
         }
+        // Upload directories with no row are left by older versions. Each is re-checked under the
+        // upload's lock, and only a database answer of "no such upload" lets it go.
+        let stale_dir_before = std::time::SystemTime::from(stale_before);
+        for (bucket, upload_id) in self
+            .blobs
+            .stale_upload_dir_candidates(stale_dir_before)
+            .await
+        {
+            let _upload_guard = self.upload_locks.write(&upload_id).await;
+            match self.meta.get_multipart_upload(&upload_id).await {
+                Err(StorageError::UploadNotFound(_)) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: looking up upload {upload_id} failed, keeping its directory: {error}"
+                    );
+                    continue;
+                }
+            }
+            if self
+                .blobs
+                .remove_stale_upload_dirs(&bucket, &upload_id, stale_dir_before)
+                .await
+            {
+                uploads_removed += 1;
+            }
+        }
         let temp_removed = self.blobs.housekeeping_temp_sweep().await;
         (uploads_removed, temp_removed)
     }
