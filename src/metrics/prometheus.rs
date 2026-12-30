@@ -28,8 +28,8 @@ pub struct PrometheusMetrics {
     cache_max_size_bytes: GaugeVec,
     cache_writeback_halted: GaugeVec,
     cache_enabled: GaugeVec,
-    uptime: prometheus::Gauge,
-    process_cpu_usage: prometheus::Gauge,
+    pub(super) uptime: prometheus::Gauge,
+    pub(super) process_cpu_usage: prometheus::Gauge,
     start_time: Instant,
 }
 
@@ -219,24 +219,8 @@ impl PrometheusMetrics {
         })
     }
 
-    pub fn uptime_seconds(&self) -> f64 {
-        self.uptime.get()
-    }
-
-    pub fn set_uptime(&self, seconds: f64) {
-        self.uptime.set(seconds);
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.start_time.elapsed()
-    }
-
-    pub fn set_process_cpu_usage(&self, ratio: f64) {
-        self.process_cpu_usage.set(ratio);
-    }
-
-    pub fn process_cpu_usage_ratio(&self) -> f64 {
-        self.process_cpu_usage.get()
+    pub fn update_uptime(&self) {
+        self.uptime.set(self.start_time.elapsed().as_secs_f64());
     }
 
     pub fn init_object_disk_cache(&self, max_size: u64) {
@@ -334,13 +318,13 @@ impl PrometheusMetrics {
         )
     }
 
-    pub fn cache_snapshot(&self, id: &str) -> CacheSnapshot {
-        let disk = id == cache_name::OBJECT_DISK;
+    pub fn cache_snapshot(&self, (id, name): (&str, &str)) -> CacheSnapshot {
+        let (hits, misses) = self.cache_hits_misses(id);
         CacheSnapshot {
             id: id.to_string(),
-            name: cache_name::display_name(id).to_string(),
-            hits: self.cache_hits.with_label_values(&[id]).get() as u64,
-            misses: self.cache_misses.with_label_values(&[id]).get() as u64,
+            name: name.to_string(),
+            hits,
+            misses,
             evictions: self.cache_evictions.with_label_values(&[id]).get() as u64,
             dirty_bytes: self.cache_dirty_bytes.with_label_values(&[id]).get() as u64,
             size_bytes: self.cache_size_bytes.with_label_values(&[id]).get() as u64,
@@ -348,11 +332,8 @@ impl PrometheusMetrics {
             dirty_objects: self.cache_dirty_objects.with_label_values(&[id]).get() as u64,
             max_size_bytes: self.cache_max_size_bytes.with_label_values(&[id]).get() as u64,
             writeback_halted: self.cache_writeback_halted.with_label_values(&[id]).get() > 0.0,
-            enabled: if disk {
-                self.cache_enabled.with_label_values(&[id]).get() > 0.0
-            } else {
-                true
-            },
+            enabled: id != cache_name::OBJECT_DISK
+                || self.cache_enabled.with_label_values(&[id]).get() > 0.0,
         }
     }
 

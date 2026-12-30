@@ -1,8 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { goto } from '$app/navigation'
+  import { afterNavigate, goto } from '$app/navigation'
   import { page } from '$app/state'
-  import { afterNavigate } from '$app/navigation'
   import { createMutation, createQuery } from '@tanstack/svelte-query'
   import Login from '$lib/components/Login.svelte'
   import AppSidebar from '$lib/components/app/sidebar/AppSidebar.svelte'
@@ -35,10 +34,7 @@
   }))
   const logoutMutation = createMutation(() => ({
     mutationFn: logout,
-    onSuccess: () => {
-      queryClient.clear()
-      queryClient.invalidateQueries({ queryKey: authKeys.all })
-    },
+    onSuccess: () => queryClient.clear(),
   }))
 
   let authenticatedOverride = $state<boolean | null>(null)

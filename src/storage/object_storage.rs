@@ -956,6 +956,14 @@ impl Storage for ObjectStorage {
         result
     }
 
+    async fn count_objects_under_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<(i64, i64), StorageError> {
+        self.meta.count_objects_under_prefix(bucket, prefix).await
+    }
+
     async fn list_objects_delimited_page(
         &self,
         bucket: &str,

@@ -21,7 +21,7 @@
   import { queryClient } from '$lib/query/client'
   import { formatBytes } from '$lib/format-bytes'
   import { formatDate } from '$lib/format'
-  import { toast } from '$lib/toast'
+  import { copyText } from '$lib/toast'
   import { displayName, truncateId } from '$lib/utils'
 
   interface Props {
@@ -67,16 +67,6 @@
     file.key
     tab = 'details'
   })
-
-  async function copyText(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast.success(`${label} copied`)
-    } catch (err) {
-      console.error('copyText failed:', err)
-      toast.error('Failed to copy')
-    }
-  }
 
   function formatEtag(etag: string): string {
     return etag.replace(/^"|"$/g, '')

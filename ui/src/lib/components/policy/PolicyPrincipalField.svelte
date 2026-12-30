@@ -11,13 +11,7 @@
 
   let { principal = $bindable(undefined), readonly = false, onchange }: Props = $props()
 
-  const mode = $derived(
-    principal === '*'
-      ? 'everyone'
-      : principal && typeof principal === 'object'
-        ? 'custom'
-        : 'everyone',
-  )
+  const mode = $derived(principal && typeof principal === 'object' ? 'custom' : 'everyone')
 
   let customArns = $state('')
 
@@ -31,20 +25,17 @@
   })
 
   function setEveryone() {
-    if (readonly) return
     principal = '*'
     onchange?.(principal)
   }
 
   function setCustom() {
-    if (readonly) return
     principal = { AWS: '' }
     onchange?.(principal)
   }
 
   function updateCustomArns(value: string) {
     customArns = value
-    if (readonly) return
     const parts = value
       .split(',')
       .map((s) => s.trim())

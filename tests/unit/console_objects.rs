@@ -141,6 +141,45 @@ async fn folder_delete_stats_counts_nested_objects() {
 }
 
 #[tokio::test]
+async fn count_objects_under_prefix_matches_wildcards_and_unicode_literally() {
+    let temp = tempfile::tempdir().unwrap();
+    let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();
+    create_test_bucket(storage.as_ref(), "bucket").await;
+
+    for (key, body, content_type) in [
+        ("a_b%\\c/", &b""[..], "application/x-directory"),
+        ("a_b%\\c/file.txt", &b"data"[..], "text/plain"),
+        ("a_b%\\c/é.txt", &b"hi"[..], "text/plain"),
+        ("aXb%\\c/other.txt", &b"nope"[..], "text/plain"),
+        ("a_b%Xc/other.txt", &b"nope"[..], "text/plain"),
+        ("a_b%\\cc/other.txt", &b"nope"[..], "text/plain"),
+        ("café/", &b""[..], "application/x-directory"),
+        ("café/menu.txt", &b"xyz"[..], "text/plain"),
+        ("cafe/menu.txt", &b"nope"[..], "text/plain"),
+    ] {
+        storage
+            .put_object("bucket", key, content_type, bytes(body), None, None)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        storage
+            .count_objects_under_prefix("bucket", "a_b%\\c/")
+            .await
+            .unwrap(),
+        (3, 6)
+    );
+    assert_eq!(
+        storage
+            .count_objects_under_prefix("bucket", "café/")
+            .await
+            .unwrap(),
+        (2, 3)
+    );
+}
+
+#[tokio::test]
 async fn deleting_last_console_file_preserves_parent_folder_marker() {
     let temp = tempfile::tempdir().unwrap();
     let (storage, _pg) = test_storage(temp.path().to_str().unwrap()).await.unwrap();

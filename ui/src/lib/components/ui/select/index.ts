@@ -1,3 +1,1 @@
-import Root, { type SelectOption } from "./select.svelte";
-
-export { Root, Root as Select, type SelectOption };
+export { default as Select, type SelectOption } from "./select.svelte";

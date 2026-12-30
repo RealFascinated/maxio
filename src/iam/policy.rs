@@ -1,5 +1,19 @@
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex};
+
 use super::principal::Principal;
 use super::types::{PolicyDocumentRaw, PrincipalSpec, StatementRaw};
+
+/// Statement elements MaxIO evaluates. Writes containing any other element are refused,
+/// because ignoring it would silently widen or narrow the grant.
+const EVALUATED_STATEMENT_ELEMENTS: [&str; 5] =
+    ["Sid", "Effect", "Action", "Resource", "Principal"];
+
+/// Fingerprints of stored policies already warned about, so per-request parsing logs once per policy.
+static WARNED_POLICY_FINGERPRINTS: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -27,31 +41,89 @@ pub enum AuthDecision {
     NoMatch,
 }
 
+/// Parses a stored policy. An Allow with a Condition is dropped, since conditions are not
+/// evaluated and an unconditional grant would be wrong; a Deny with a Condition stays and denies always.
 pub fn parse_policy_document(raw: &PolicyDocumentRaw) -> Result<PolicyDocument, String> {
-    let statements = raw
-        .statement
-        .iter()
-        .map(|s| {
-            let effect = match s.effect.to_ascii_lowercase().as_str() {
-                "allow" => Effect::Allow,
-                "deny" => Effect::Deny,
-                other => return Err(format!("invalid Effect: {other}")),
-            };
-            Ok(Statement {
-                effect,
-                actions: s.action.clone(),
-                resources: s.resource.clone(),
-                principal: s.principal.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut statements = Vec::with_capacity(raw.statement.len());
+    let mut skipped_conditional_allows = 0;
+    for s in &raw.statement {
+        let effect = match s.effect.to_ascii_lowercase().as_str() {
+            "allow" => Effect::Allow,
+            "deny" => Effect::Deny,
+            other => return Err(format!("invalid Effect: {other}")),
+        };
+        if effect == Effect::Allow && s.condition.is_some() {
+            skipped_conditional_allows += 1;
+            continue;
+        }
+        statements.push(Statement {
+            effect,
+            actions: s.action.clone(),
+            resources: s.resource.clone(),
+            principal: s.principal.clone(),
+        });
+    }
+    if skipped_conditional_allows > 0 {
+        warn_skipped_conditional_allows(raw, skipped_conditional_allows);
+    }
     Ok(PolicyDocument { statements })
+}
+
+/// Logs once per distinct policy that has Allow statements MaxIO ignores.
+/// Parsing runs on every request that reads a bucket policy, so this must not log each time.
+fn warn_skipped_conditional_allows(raw: &PolicyDocumentRaw, skipped: usize) {
+    let fingerprint = {
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_string(raw)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    };
+    let mut warned = WARNED_POLICY_FINGERPRINTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.insert(fingerprint) {
+        tracing::warn!(
+            skipped,
+            "stored policy has Allow statements with a Condition; MaxIO does not evaluate conditions, so they grant nothing"
+        );
+    }
 }
 
 pub fn parse_policy_json(json: &str) -> Result<PolicyDocument, String> {
     let raw: PolicyDocumentRaw =
         serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
     parse_policy_document(&raw)
+}
+
+/// Parses a policy document submitted through a write path, refusing any statement element
+/// MaxIO does not evaluate (non-null Condition, NotAction/NotResource/NotPrincipal, unknown keys).
+pub fn parse_writable_policy(json: &str) -> Result<PolicyDocumentRaw, String> {
+    let document: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    if let Some(statements) = document
+        .get("Statement")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (index, statement) in statements.iter().enumerate() {
+            let Some(elements) = statement.as_object() else {
+                continue;
+            };
+            for (name, value) in elements {
+                let supported = if name == "Condition" {
+                    value.is_null()
+                } else {
+                    EVALUATED_STATEMENT_ELEMENTS.contains(&name.as_str())
+                };
+                if !supported {
+                    return Err(format!(
+                        "Statement[{index}]: {name} is not supported by MaxIO"
+                    ));
+                }
+            }
+        }
+    }
+    serde_json::from_value(document).map_err(|e| format!("invalid policy JSON: {e}"))
 }
 
 fn is_supported_policy_version(version: &str) -> bool {
@@ -108,8 +180,7 @@ pub fn resource_allowed_for_bucket(resource: &str, bucket: &str) -> bool {
 
 /// Validate a bucket policy document before PutBucketPolicy.
 pub fn validate_bucket_policy_for_put(json: &str, bucket: &str) -> Result<PolicyDocument, String> {
-    let raw: PolicyDocumentRaw =
-        serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    let raw = parse_writable_policy(json)?;
 
     if !is_supported_policy_version(&raw.version) {
         return Err(format!(
@@ -137,11 +208,6 @@ pub fn validate_bucket_policy_for_put(json: &str, bucket: &str) -> Result<Policy
                 return Err(format!(
                     "Statement[{i}]: Resource {resource} is not allowed for bucket {bucket}"
                 ));
-            }
-        }
-        if let Some(condition) = &stmt.condition {
-            if !condition.is_object() {
-                return Err(format!("Statement[{i}]: Condition must be a JSON object"));
             }
         }
     }
@@ -260,84 +326,54 @@ fn resource_matches(resource: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| glob_match(p, resource))
 }
 
+/// Matches `value` against an IAM-style glob: `*` matches any run (including empty and `/`),
+/// `?` matches exactly one char, everything else is literal.
+///
+/// Iterative two-pointer match: on mismatch only the most recent `*` is revisited, so the
+/// cost is O(pattern × value) with no allocation (earlier stars never need to absorb more).
 fn glob_match(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    let re_pattern = regex_from_glob(pattern);
-    glob_regex_match(&re_pattern, value)
-}
-
-fn regex_from_glob(pattern: &str) -> Vec<GlobPart> {
-    let mut parts = Vec::new();
-    let mut literal = String::new();
-    for ch in pattern.chars() {
-        match ch {
-            '*' => {
-                if !literal.is_empty() {
-                    parts.push(GlobPart::Literal(std::mem::take(&mut literal)));
-                }
-                parts.push(GlobPart::Star);
+    let mut pattern_rest = pattern;
+    let mut value_rest = value;
+    // Pattern after the most recent `*`, and the value suffix that star has absorbed so far.
+    let mut star_pattern_rest: Option<&str> = None;
+    let mut star_value_rest = value;
+    loop {
+        match pattern_rest.chars().next() {
+            Some('*') => {
+                pattern_rest = &pattern_rest[1..];
+                star_pattern_rest = Some(pattern_rest);
+                star_value_rest = value_rest;
+                continue;
             }
-            '?' => {
-                if !literal.is_empty() {
-                    parts.push(GlobPart::Literal(std::mem::take(&mut literal)));
-                }
-                parts.push(GlobPart::Question);
-            }
-            _ => literal.push(ch),
-        }
-    }
-    if !literal.is_empty() {
-        parts.push(GlobPart::Literal(literal));
-    }
-    parts
-}
-
-#[derive(Debug)]
-enum GlobPart {
-    Literal(String),
-    Star,
-    Question,
-}
-
-fn glob_regex_match(parts: &[GlobPart], value: &str) -> bool {
-    fn rec(parts: &[GlobPart], value: &str) -> bool {
-        if parts.is_empty() {
-            return value.is_empty();
-        }
-        match &parts[0] {
-            GlobPart::Literal(lit) => {
-                if value.starts_with(lit) {
-                    rec(&parts[1..], &value[lit.len()..])
-                } else {
-                    false
-                }
-            }
-            GlobPart::Question => {
-                if value.is_empty() {
-                    false
-                } else {
-                    let mut chars = value.chars();
-                    chars.next();
-                    rec(&parts[1..], chars.as_str())
-                }
-            }
-            GlobPart::Star => {
-                if parts.len() == 1 {
-                    return true;
-                }
-                let len = value.len();
-                for i in 0..=len {
-                    if rec(&parts[1..], &value[i..]) {
-                        return true;
+            Some(token) => {
+                if let Some(value_char) = value_rest.chars().next() {
+                    if token == '?' || token == value_char {
+                        pattern_rest = &pattern_rest[token.len_utf8()..];
+                        value_rest = &value_rest[value_char.len_utf8()..];
+                        continue;
                     }
                 }
-                false
+            }
+            None => {
+                if value_rest.is_empty() {
+                    return true;
+                }
             }
         }
+        // Mismatch: let the most recent `*` absorb one more value char and retry from it.
+        let Some(star_pattern) = star_pattern_rest else {
+            return false;
+        };
+        let Some(absorbed_char) = star_value_rest.chars().next() else {
+            return false;
+        };
+        star_value_rest = &star_value_rest[absorbed_char.len_utf8()..];
+        pattern_rest = star_pattern;
+        value_rest = star_value_rest;
     }
-    rec(parts, value)
 }
 
 /// Build a bucket policy document for console public read/list toggles.
@@ -428,4 +464,75 @@ pub fn policy_has_public_list(policy_json: Option<&str>) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Direct recursive transcription of the glob rules, used as the oracle for `glob_match`.
+    fn naive_glob_match(pattern: &[char], value: &[char]) -> bool {
+        match pattern.split_first() {
+            None => value.is_empty(),
+            Some(('*', rest)) => {
+                (0..=value.len()).any(|skip| naive_glob_match(rest, &value[skip..]))
+            }
+            Some(('?', rest)) => !value.is_empty() && naive_glob_match(rest, &value[1..]),
+            Some((literal, rest)) => {
+                value.first() == Some(literal) && naive_glob_match(rest, &value[1..])
+            }
+        }
+    }
+
+    /// Every string of length 0..=max_len built from `alphabet`.
+    fn all_strings(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut strings = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            let mut next_frontier = Vec::new();
+            for prefix in &frontier {
+                for &ch in alphabet {
+                    let mut extended = prefix.clone();
+                    extended.push(ch);
+                    next_frontier.push(extended);
+                }
+            }
+            strings.extend(next_frontier.iter().cloned());
+            frontier = next_frontier;
+        }
+        strings
+    }
+
+    #[test]
+    fn glob_match_agrees_with_reference_on_exhaustive_short_inputs() {
+        let alphabet = ['a', 'b', 'é', '*', '?'];
+        let strings = all_strings(&alphabet, 4);
+        for pattern in &strings {
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            for value in &strings {
+                let value_chars: Vec<char> = value.chars().collect();
+                let expected = naive_glob_match(&pattern_chars, &value_chars);
+                assert_eq!(
+                    glob_match(pattern, value),
+                    expected,
+                    "pattern={pattern:?} value={value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn glob_match_stays_fast_with_many_wildcards() {
+        // Seven wildcards against a 60-char key: the old recursive matcher took ~8 s in release.
+        let pattern = format!("{}*b", "*a".repeat(6));
+        let value = "a".repeat(60);
+        let started = Instant::now();
+        assert!(!glob_match(&pattern, &value));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "glob_match took {:?}",
+            started.elapsed()
+        );
+    }
 }

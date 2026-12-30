@@ -30,14 +30,14 @@ export default defineConfig({
     }),
     tailwindcss(),
   ],
+  build: {
+    // The console's Content-Security-Policy blocks `data:` fonts, so always emit fonts as files.
+    assetsInlineLimit: (filePath) => (/\.woff2?$/.test(filePath) ? false : undefined),
+  },
   server: {
     proxy: {
-      '/api': backendTarget,
-      '/healthz': backendTarget,
-      '/readyz': backendTarget,
-      '/metrics': backendTarget,
-      '/iam': backendTarget,
-      // Path-style S3 API (ListBuckets, /{bucket}, /{bucket}/{key}, …).
+      // Everything outside the Vite/SvelteKit paths goes to the backend: the console API,
+      // health/metrics/IAM routes, and the path-style S3 API (ListBuckets, /{bucket}, /{bucket}/{key}, …).
       // Without this, requests like GET /my-bucket hit SvelteKit and return the
       // "did you mean /ui/…?" base-path page instead of S3 XML errors.
       [NOT_S3]: {

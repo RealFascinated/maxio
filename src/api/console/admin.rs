@@ -66,12 +66,12 @@ pub async fn put_user_policy_api(
     Path((username, policy_name)): Path<(String, String)>,
     Json(body): Json<PutUserPolicyRequest>,
 ) -> impl IntoResponse {
-    let doc: crate::iam::types::PolicyDocumentRaw = match serde_json::from_str(&body.document) {
+    let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
-        Err(_) => {
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Invalid policy document JSON"})),
+                Json(serde_json::json!({"error": e})),
             )
                 .into_response();
         }
@@ -95,11 +95,18 @@ pub async fn get_user_policy_api(
     Path((username, policy_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let user = match state.user_store.get_user(&username).await {
-        Some(u) => u,
-        None => {
+        Ok(Some(u)) => u,
+        Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "User not found"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
             )
                 .into_response();
         }
@@ -212,12 +219,12 @@ pub async fn create_policy_api(
     State(state): State<AppState>,
     Json(body): Json<CreatePolicyApiRequest>,
 ) -> impl IntoResponse {
-    let doc: crate::iam::types::PolicyDocumentRaw = match serde_json::from_str(&body.document) {
+    let doc = match crate::iam::policy::parse_writable_policy(&body.document) {
         Ok(d) => d,
-        Err(_) => {
+        Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Invalid policy document JSON"})),
+                Json(serde_json::json!({"error": e})),
             )
                 .into_response();
         }

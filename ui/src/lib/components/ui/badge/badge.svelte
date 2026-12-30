@@ -11,7 +11,6 @@
 				success: "bg-success",
 				warning: "bg-warning",
 				error: "bg-danger",
-				danger: "bg-danger",
 				info: "bg-info",
 				neutral: "bg-subtle",
 			},
@@ -27,6 +26,15 @@
 		variant?: BadgeVariant;
 		label?: string;
 	};
+
+	/** Text colour for the `label`, per variant. */
+	const labelTextClasses: Record<NonNullable<BadgeVariant>, string> = {
+		success: "text-success",
+		warning: "text-warning",
+		error: "text-danger",
+		info: "text-info",
+		neutral: "text-muted-foreground",
+	};
 </script>
 
 <script lang="ts">
@@ -38,34 +46,23 @@
 		...restProps
 	}: BadgeProps = $props();
 
-	const textColor = $derived(
-		variant === "success"
-			? "text-success"
-			: variant === "error" || variant === "danger"
-				? "text-danger"
-				: variant === "warning"
-					? "text-warning"
-					: variant === "info"
-						? "text-info"
-						: "text-muted-foreground"
-	);
+	const labelTextClass = $derived(labelTextClasses[variant ?? "neutral"]);
 </script>
 
-{#if label}
-	<span class="inline-flex items-center gap-1.5">
-		<span
-			bind:this={ref}
-			data-slot="badge"
-			class={cn(badgeVariants({ variant }), className)}
-			{...restProps}
-		></span>
-		<span class="text-xs font-medium {textColor}">{label}</span>
-	</span>
-{:else}
+{#snippet dot()}
 	<span
 		bind:this={ref}
 		data-slot="badge"
 		class={cn(badgeVariants({ variant }), className)}
 		{...restProps}
 	></span>
+{/snippet}
+
+{#if label}
+	<span class="inline-flex items-center gap-1.5">
+		{@render dot()}
+		<span class="text-xs font-medium {labelTextClass}">{label}</span>
+	</span>
+{:else}
+	{@render dot()}
 {/if}
