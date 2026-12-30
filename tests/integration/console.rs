@@ -195,6 +195,49 @@ async fn test_console_list_objects_sort_by_size_desc() {
 }
 
 #[tokio::test]
+async fn test_console_list_objects_sort_by_size_under_multibyte_prefix_excludes_subfolder_files() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/multibyte-bucket", base_url), vec![]).await;
+
+    for (key, body) in [
+        ("日本語/a.txt", b"1".as_slice()),
+        ("日本語/b.txt", b"12345".as_slice()),
+        ("日本語/sub/big.txt", b"0123456789".as_slice()),
+    ] {
+        s3_request(
+            "PUT",
+            &format!("{}/multibyte-bucket/{}", base_url, key),
+            body.to_vec(),
+        )
+        .await;
+    }
+
+    let session = console_login(&base_url).await;
+
+    let resp = client()
+        .get(format!(
+            "{}/api/buckets/multibyte-bucket/objects?prefix=%E6%97%A5%E6%9C%AC%E8%AA%9E/&sort=size&order=desc",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let keys: Vec<String> = body["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["key"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["日本語/b.txt".to_string(), "日本語/a.txt".to_string()]
+    );
+}
+
+#[tokio::test]
 async fn test_console_list_objects_returns_all_sibling_folders_on_first_page() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/sibling-bucket", base_url), vec![]).await;

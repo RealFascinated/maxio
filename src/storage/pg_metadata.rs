@@ -470,6 +470,18 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
+    async fn count_objects_under_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<(i64, i64), StorageError> {
+        meta_op!(
+            self,
+            "count_objects_under_prefix",
+            repos::count_objects_under_prefix(&self.ctx, bucket, prefix).await
+        )
+    }
+
     async fn list_objects_delimited_page(
         &self,
         bucket: &str,

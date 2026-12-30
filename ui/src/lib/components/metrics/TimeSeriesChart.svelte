@@ -5,7 +5,6 @@
     color: string
     /** Aligned with the chart's `t`; `null` leaves a gap. */
     values: (number | null)[]
-    dashed?: boolean
   }
 
   export interface ChartRefLine {
@@ -45,7 +44,6 @@
     yMax?: number
     refLine?: ChartRefLine
     label: string
-    class?: string
   }
 
   let {
@@ -60,7 +58,6 @@
     yMax,
     refLine,
     label,
-    class: className,
   }: Props = $props()
 
   let wrapper = $state<HTMLDivElement>()
@@ -96,11 +93,12 @@
     return { ticks, max: ticks[ticks.length - 1] }
   })
 
-  const leftMargin = $derived(
-    Math.max(36, 14 + 6 * Math.max(...yTop.ticks.map((tick) => fmtAxis(tick).length))),
-  )
-
-  const margin = $derived({ top: 8, right: 16, bottom: 22, left: leftMargin })
+  const margin = $derived({
+    top: 8,
+    right: 16,
+    bottom: 22,
+    left: Math.max(36, 14 + 6 * Math.max(...yTop.ticks.map((tick) => fmtAxis(tick).length))),
+  })
 
   const innerWidth = $derived(Math.max(width - margin.left - margin.right, 1))
   const innerHeight = $derived(height - margin.top - margin.bottom)
@@ -175,8 +173,7 @@
   }
 
   function onPointerMove(event: PointerEvent) {
-    if (!wrapper) return
-    const px = event.clientX - wrapper.getBoundingClientRect().left
+    const px = event.clientX - wrapper!.getBoundingClientRect().left
     const ratio = Math.min(1, Math.max(0, (px - margin.left) / innerWidth))
     setIndex(nearestIndex(t0 + ratio * (t1 - t0)))
   }
@@ -217,7 +214,7 @@
   )
 </script>
 
-<div class={cn('w-full', className)}>
+<div class="w-full">
   <div bind:this={wrapper} bind:clientWidth={width} class="relative w-full" style="height: {height}px">
     {#if width > 0}
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -254,7 +251,7 @@
         {/each}
 
         {#each xTicks as tick (tick)}
-          {@const px = x(tick)}
+          {const px = $derived(x(tick))}
           <text
             x={px}
             y={height - 6}
@@ -292,7 +289,6 @@
             stroke-width="1.5"
             stroke-linecap="round"
             stroke-linejoin="round"
-            stroke-dasharray={path.item.dashed ? '4 3' : undefined}
           />
         {/each}
 
@@ -306,7 +302,7 @@
             stroke-dasharray="3 3"
           />
           {#each layers as layer (layer.item.key)}
-            {@const bound = layer.bounds[activeIndex]}
+            {const bound = $derived(layer.bounds[activeIndex])}
             {#if bound}
               <circle
                 cx={x(t[activeIndex])}
@@ -333,7 +329,7 @@
       </svg>
 
       {#if localIndex !== null}
-        {@const px = x(t[localIndex])}
+        {const px = $derived(x(t[localIndex]))}
         <div
           class="pointer-events-none absolute top-2 z-10 min-w-40 max-w-64 rounded-surface border border-border-strong bg-raised px-2.5 py-2 text-xs text-foreground shadow-pop"
           style={px > width / 2 ? `right: ${width - px + 12}px` : `left: ${px + 12}px`}
@@ -343,7 +339,7 @@
           </p>
           <ul class="space-y-1">
             {#each visible as item (item.key)}
-              {@const value = item.values[localIndex]}
+              {const value = $derived(item.values[localIndex])}
               <li class="flex items-center gap-2">
                 <span class="size-2 shrink-0 rounded-full" style="background: {item.color}"></span>
                 <span class="truncate text-muted-foreground">{item.label}</span>
@@ -369,7 +365,7 @@
   {#if series.length > 1}
     <ul class="mt-2 flex flex-wrap gap-x-1 gap-y-1">
       {#each series as item (item.key)}
-        {@const value = item.values[legendIndex] ?? null}
+        {const value = $derived(item.values[legendIndex] ?? null)}
         <li>
           <button
             type="button"

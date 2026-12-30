@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { base } from '$lib/base'
+  import type { BucketUsageSnapshot } from '$lib/api/metrics'
   import { formatBytes } from '$lib/format-bytes'
+  import { routes } from '$lib/navigation'
   import { StatTile } from '$lib/components/ui/stat-tile'
   import BarList from './BarList.svelte'
   import ChartPanel from './ChartPanel.svelte'
@@ -29,27 +30,17 @@
     }),
   )
 
-  const savedBuckets = $derived(
+  const topBuckets = (valueOf: (bucket: BucketUsageSnapshot) => number) =>
     view.snapshot.buckets
-      .map((bucket) => ({
-        label: bucket.name,
-        value: bucket.sizeBytes - bucket.storedBytes,
-        href: `${base}/buckets/${encodeURIComponent(bucket.name)}`,
-      }))
-      .filter((item) => item.value > 0)
+      .map((bucket) => ({ label: bucket.name, value: valueOf(bucket), href: routes.bucket(bucket.name) }))
       .toSorted((a, b) => b.value - a.value)
-      .slice(0, 10),
+      .slice(0, 10)
+
+  const savedBuckets = $derived(
+    topBuckets((bucket) => bucket.sizeBytes - bucket.storedBytes).filter((item) => item.value > 0),
   )
 
-  const bucketItems = (key: 'sizeBytes' | 'objectCount') =>
-    view.snapshot.buckets
-      .toSorted((a, b) => b[key] - a[key])
-      .slice(0, 10)
-      .map((bucket) => ({
-        label: bucket.name,
-        value: bucket[key],
-        href: `${base}/buckets/${encodeURIComponent(bucket.name)}`,
-      }))
+  const bucketItems = (key: 'sizeBytes' | 'objectCount') => topBuckets((bucket) => bucket[key])
 
   const facts = $derived([
     { label: 'Buckets', value: totals.bucketCount.toLocaleString() },

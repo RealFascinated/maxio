@@ -1,3 +1,1 @@
-import Root, { type SegmentedOption } from "./segmented-control.svelte";
-
-export { Root, Root as SegmentedControl, type SegmentedOption };
+export { default as SegmentedControl, type SegmentedOption } from "./segmented-control.svelte";

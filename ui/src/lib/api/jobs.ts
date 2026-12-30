@@ -77,10 +77,6 @@ export async function listJobs(params: ListJobsParams = {}): Promise<{ jobs: Job
   return apiFetch<{ jobs: Job[] }>(`/api/jobs${suffix}`)
 }
 
-export async function getJob(id: string): Promise<{ job: Job }> {
-  return apiFetch<{ job: Job }>(`/api/jobs/${encodeURIComponent(id)}`)
-}
-
 export async function startJob(input: StartJobInput): Promise<{ job: Job }> {
   return apiFetch<{ job: Job }>('/api/jobs', {
     method: 'POST',

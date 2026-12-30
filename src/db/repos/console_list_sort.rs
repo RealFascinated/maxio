@@ -288,7 +288,8 @@ fn apply_direct_child_filter<'a>(
         query = query.filter(objects::key.like(pattern));
     }
     query = query.filter(objects::key.not_like("%/"));
-    let from = (prefix.len() + 1) as i32;
+    // Postgres substring() offsets count characters, not the UTF-8 bytes `str::len` returns.
+    let from = (prefix.chars().count() + 1) as i32;
     let delim = delimiter.replace('\'', "''");
     query.filter(sql::<Bool>(&format!(
         "strpos(substring(key from {from}), '{delim}') = 0"
