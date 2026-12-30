@@ -7,11 +7,13 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::error::S3Error;
 use crate::jobs::{JobKind, JobStatus, JobTrigger};
 use crate::server::AppState;
 use crate::storage::StorageError;
 
-use super::access::{console_bucket_check, console_forbidden};
+use super::access::console_bucket_check;
+use super::error::ConsoleError;
 use super::session::ConsoleSession;
 
 const DEFAULT_LIST_LIMIT: i64 = 50;
@@ -34,7 +36,7 @@ async fn authorize(
     kind: Option<JobKind>,
     scope: Option<&str>,
     write: bool,
-) -> Result<(), Response> {
+) -> Result<(), ConsoleError> {
     match (kind, scope) {
         (Some(kind), Some(bucket)) if kind.is_scoped() => {
             let action = if write {
@@ -42,12 +44,10 @@ async fn authorize(
             } else {
                 "s3:GetBucketVersioning"
             };
-            console_bucket_check(state, session, bucket, action)
-                .await
-                .map_err(IntoResponse::into_response)
+            console_bucket_check(state, session, bucket, action).await
         }
         _ if session.is_root => Ok(()),
-        _ => Err(console_forbidden().into_response()),
+        _ => Err(ConsoleError::S3(S3Error::access_denied("Access Denied"))),
     }
 }
 
@@ -66,7 +66,7 @@ pub async fn list_jobs(
 ) -> Response {
     if let Err(resp) = authorize(&state, &session, query.kind, query.scope.as_deref(), false).await
     {
-        return resp;
+        return resp.into_response();
     }
     let limit = query
         .limit
@@ -100,7 +100,7 @@ pub async fn get_job(
     )
     .await
     {
-        return resp;
+        return resp.into_response();
     }
     (StatusCode::OK, Json(serde_json::json!({"job": job}))).into_response()
 }
@@ -125,7 +125,7 @@ pub async fn start_job(
     )
     .await
     {
-        return resp;
+        return resp.into_response();
     }
     match state
         .jobs
@@ -151,7 +151,7 @@ pub async fn cancel_job(
     };
     if let Err(resp) = authorize(&state, &session, Some(job.kind), job.scope.as_deref(), true).await
     {
-        return resp;
+        return resp.into_response();
     }
     if state.jobs.cancel(id) {
         (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
