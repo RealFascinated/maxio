@@ -47,6 +47,8 @@ mod delete_objects;
 mod folder_marker;
 #[path = "integration/iam.rs"]
 mod iam;
+#[path = "integration/iam_cache.rs"]
+mod iam_cache;
 #[path = "integration/lifecycle.rs"]
 mod lifecycle;
 #[path = "integration/list_v1.rs"]

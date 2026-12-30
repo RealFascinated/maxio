@@ -18,9 +18,22 @@ pub async fn list_buckets(
 ) -> impl IntoResponse {
     match state.storage.list_buckets().await {
         Ok(buckets) => {
-            let buckets =
-                crate::iam::authz::filter_buckets_by_access(&state, &session.principal(), buckets)
-                    .await;
+            let buckets = match crate::iam::authz::filter_buckets_by_access(
+                &state,
+                &session.principal(),
+                buckets,
+            )
+            .await
+            {
+                Ok(buckets) => buckets,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
             let mut list = Vec::with_capacity(buckets.len());
             for b in buckets {
                 let can_delete =
