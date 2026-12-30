@@ -377,3 +377,57 @@ async fn test_console_orphan_meta_repair_api() {
     assert_eq!(scan.status(), 200);
     assert_eq!(scan.json::<serde_json::Value>().await.unwrap()["count"], 0);
 }
+
+// Console DeleteBucket must refuse a versioned bucket that only holds history.
+#[tokio::test]
+async fn test_console_delete_bucket_rejects_version_history() {
+    let base_url = start_server().await;
+    let session = console_login(&base_url).await;
+    let bucket = "console-history-bucket";
+
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let enable = br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#;
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}?versioning", base_url),
+            enable.to_vec()
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}/file.txt", base_url),
+            b"precious".to_vec(),
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        s3_request("DELETE", &format!("{}/{bucket}/file.txt", base_url), vec![])
+            .await
+            .status(),
+        204
+    );
+
+    let delete = client()
+        .delete(format!("{}/api/buckets/{bucket}", base_url))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", &*base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), 409);
+
+    let head = s3_request("HEAD", &format!("{}/{bucket}", base_url), vec![]).await;
+    assert_eq!(head.status(), 200);
+}
