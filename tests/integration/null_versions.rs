@@ -10,8 +10,6 @@ use maxio::storage::{
     BucketMeta, ChecksumAlgorithm, MetadataStore, ObjectMeta, PgMetadataStore, StorageError,
     VersioningState,
 };
-use testcontainers::ContainerAsync;
-use testcontainers_modules::postgres::Postgres;
 
 use crate::common;
 
@@ -32,13 +30,12 @@ const V_2024: i64 = 1704067200000000;
 const V_2025: i64 = 1735689600000000;
 
 struct Harness {
-    _postgres: ContainerAsync<Postgres>,
     database_url: String,
     store: Arc<dyn MetadataStore>,
 }
 
 async fn harness() -> Harness {
-    let (postgres, database_url) = common::start_postgres().await;
+    let database_url = common::start_postgres().await;
     maxio::db::run_migrations(&database_url).await.unwrap();
     let pool = maxio::db::create_pool(&database_url, Default::default())
         .await
@@ -56,7 +53,6 @@ async fn harness() -> Harness {
         .await
         .unwrap();
     Harness {
-        _postgres: postgres,
         database_url,
         store,
     }

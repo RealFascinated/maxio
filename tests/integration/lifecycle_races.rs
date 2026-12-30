@@ -33,7 +33,6 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
-use testcontainers_modules::postgres::Postgres;
 use uuid::Uuid;
 
 /// Work a concurrent request would do while a sweep sits between listing and deleting.
@@ -95,7 +94,6 @@ struct RowCount {
 /// A sweep on one bucket plus the concurrent writes that race it. `storage` sweeps through the
 /// racing metadata store; `writer` is an unhooked store on the same database and data dir.
 struct Harness {
-    _postgres: testcontainers::ContainerAsync<Postgres>,
     _data_dir: TempDir,
     data_dir_path: String,
     database_url: String,
@@ -106,7 +104,7 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let (postgres, database_url) = start_postgres().await;
+        let database_url = start_postgres().await;
         let data_dir = TempDir::new().unwrap();
         let data_dir_path = data_dir.path().to_str().unwrap().to_string();
         let writer = create_storage(&data_dir_path, &database_url).await;
@@ -121,7 +119,6 @@ impl Harness {
         let blobs = BlobStorage::new(&data_dir_path).await.unwrap();
         let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
         Self {
-            _postgres: postgres,
             _data_dir: data_dir,
             data_dir_path,
             database_url,
