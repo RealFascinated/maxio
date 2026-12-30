@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
+use super::ObjectSideRows;
 use super::checksum::DeclaredDigests;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
@@ -106,7 +107,23 @@ pub trait Storage: Send + Sync {
         checksum: Option<(ChecksumAlgorithm, Option<String>)>,
         content_length: Option<u64>,
         declared: DeclaredDigests,
+        side_rows: ObjectSideRows,
     ) -> Result<PutResult, StorageError>;
+    /// Copies a stored object by copying its payload file, reusing the source row's ETag and
+    /// checksum. `Ok(None)` means the copy must take the normal get-then-put path, which answers
+    /// every case declined here (missing or folder keys, multipart or composite checksums, a
+    /// different stored form). `content_type` replaces the source's when `Some`;
+    /// `requested_checksum` is the algorithm the request asked for, `None` when it asked for none.
+    async fn copy_stored_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        source_version_id: Option<&str>,
+        destination_bucket: &str,
+        destination_key: &str,
+        content_type: Option<&str>,
+        requested_checksum: Option<ChecksumAlgorithm>,
+    ) -> Result<Option<PutResult>, StorageError>;
     async fn get_object(
         &self,
         bucket: &str,

@@ -1347,6 +1347,42 @@ impl BlobStorage {
         )))
     }
 
+    /// Opens the stored file a copy of `meta` reads, with its metadata. An explicit version reads
+    /// only its version file. A current object in a versioned bucket reads its version file when
+    /// the length fits, as `resolve_read_path` does. Otherwise, under write-back, the cache file is
+    /// used when its length fits `meta` (it may hold the only copy of a dirty object); else the
+    /// flat file. `None` when no candidate exists.
+    pub async fn open_stored_for_copy(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        versioned: bool,
+        meta: &ObjectMeta,
+    ) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
+        let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
+        if version_id.is_some() {
+            return open_file_if_present(&version_path).await;
+        }
+        if versioned {
+            if let Some((file, file_metadata)) = open_file_if_present(&version_path).await? {
+                if meta.accepts_stored_len(file_metadata.len()) {
+                    return Ok(Some((file, file_metadata)));
+                }
+            }
+        }
+        if let Some(cache) = self.cache.as_ref().filter(|cache| cache.writeback()) {
+            if let Some((file, file_metadata)) =
+                open_file_if_present(&cache.object_path(bucket, key)).await?
+            {
+                if meta.accepts_stored_len(file_metadata.len()) {
+                    return Ok(Some((file, file_metadata)));
+                }
+            }
+        }
+        open_file_if_present(&self.object_path(bucket, key)).await
+    }
+
     pub async fn restore_current_from_version(
         &self,
         bucket: &str,
@@ -1528,6 +1564,19 @@ pub async fn verify_folder_marker_body(
     Ok(())
 }
 
+/// Opens `path` and reads its metadata, or returns `None` when it does not exist.
+async fn open_file_if_present(
+    path: &Path,
+) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
+    let file = match fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StorageError::Io(error)),
+    };
+    let metadata = file.metadata().await.map_err(StorageError::Io)?;
+    Ok(Some((file, metadata)))
+}
+
 /// Whether the file at `path` exists with a length that `meta` accepts. A missing file is `false`.
 async fn stored_len_matches(path: &Path, meta: &ObjectMeta) -> Result<bool, StorageError> {
     match fs::metadata(path).await {
@@ -1644,6 +1693,7 @@ impl TempPathGuard {
         Self { path, armed: true }
     }
 
+    /// Keeps the file once it has been handed to a publish that will remove it on failure.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }

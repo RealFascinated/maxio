@@ -2,6 +2,7 @@ use crate::common::*;
 use diesel::sql_types::Text;
 use diesel_async::RunQueryDsl;
 use maxio::iam::{ROOT_CANONICAL_ID, ROOT_DISPLAY_NAME};
+use maxio::storage::ObjectSideRows;
 use maxio::storage::{BatchDeleteObject, BucketMeta, Storage, StorageError};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -40,6 +41,7 @@ async fn put(
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .map(|_| ())

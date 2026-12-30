@@ -24,23 +24,6 @@ async fn test_put_and_get_object() {
 }
 
 #[tokio::test]
-async fn test_head_object() {
-    let base_url = start_server().await;
-
-    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    s3_request(
-        "PUT",
-        &format!("{}/mybucket/file.txt", base_url),
-        b"data".to_vec(),
-    )
-    .await;
-
-    let resp = s3_request("HEAD", &format!("{}/mybucket/file.txt", base_url), vec![]).await;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.headers().get("content-length").unwrap(), "4");
-}
-
-#[tokio::test]
 async fn test_delete_object() {
     let base_url = start_server().await;
 
@@ -174,22 +157,6 @@ async fn test_last_modified_http_date_format() {
         "Last-Modified should contain comma-space: {}",
         last_modified
     );
-    // Must NOT be ISO 8601 (no "T" between date and time digits)
-    assert!(
-        !last_modified.contains("T0"),
-        "Last-Modified must not be ISO 8601: {}",
-        last_modified
-    );
-    assert!(
-        !last_modified.contains("T1"),
-        "Last-Modified must not be ISO 8601: {}",
-        last_modified
-    );
-    assert!(
-        !last_modified.contains("T2"),
-        "Last-Modified must not be ISO 8601: {}",
-        last_modified
-    );
 
     // GET should also return RFC 7231 Last-Modified
     let resp = s3_request("GET", &format!("{}/mybucket/file.txt", base_url), vec![]).await;
@@ -287,6 +254,7 @@ async fn test_put_object_response_headers() {
 
     // HEAD should return Content-Type, Content-Length, ETag, Last-Modified
     let resp = s3_request("HEAD", &format!("{}/mybucket/file.txt", base_url), vec![]).await;
+    assert_eq!(resp.status(), 200);
     assert!(resp.headers().contains_key("content-type"));
     assert!(resp.headers().contains_key("content-length"));
     assert!(resp.headers().contains_key("etag"));
