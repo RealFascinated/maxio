@@ -583,12 +583,12 @@ impl MetadataStore for RacingMetadataStore {
             .await
     }
 
-    async fn update_current_after_delete(
+    async fn remove_current_object_meta(
         &self,
         bucket: &str,
         key: &str,
     ) -> Result<(), StorageError> {
-        self.inner.update_current_after_delete(bucket, key).await
+        self.inner.remove_current_object_meta(bucket, key).await
     }
 
     async fn create_multipart_upload(
@@ -677,7 +677,7 @@ impl MetadataStore for RacingMetadataStore {
         bucket: &str,
         key: &str,
         version_id: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<bool, StorageError> {
         if self.failing_version_id.lock().unwrap().as_deref() == Some(version_id) {
             return Err(StorageError::Io(std::io::Error::other(
                 "injected delete failure",
