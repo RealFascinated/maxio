@@ -1,6 +1,6 @@
 <script lang="ts">
   import { goto } from '$app/navigation'
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { createInfiniteQuery, createMutation, createQuery, type InfiniteData } from '@tanstack/svelte-query'
   import { createVirtualizer, defaultRangeExtractor } from '@tanstack/svelte-virtual'
   import {
@@ -15,8 +15,10 @@
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
     gapBefore,
+    replacementRowIndex,
     scrollContainerOf,
     virtualPadding,
+    windowWithFocusedRow,
   } from '$lib/table/virtual-rows'
   import type { ObjectListSort, ObjectsResponse } from '$lib/api/objects'
   import { Button } from '$lib/components/ui/button'
@@ -76,6 +78,7 @@
   }
   let { bucket, prefix = '' }: Props = $props()
   let searchInput = $state('')
+  let searchInputElement = $state<HTMLInputElement | null>(null)
   let searchQuery = $state('')
   let fileInput: HTMLInputElement | undefined = $state()
   let shareKey = $state<string | null>(null)
@@ -169,8 +172,14 @@
     getNextPageParam: (lastPage) => lastPage.nextContinuationToken ?? undefined,
   }))
 
+  /** Loads the next page on scroll. A failed page waits for Retry instead of re-fetching on every scroll. */
   function maybeFetchNextPage() {
-    if (objectsQuery.hasNextPage && !objectsQuery.isFetchingNextPage && !objectsQuery.isPending) {
+    if (
+      objectsQuery.hasNextPage &&
+      !objectsQuery.isFetchingNextPage &&
+      !objectsQuery.isFetchNextPageError &&
+      !objectsQuery.isPending
+    ) {
       objectsQuery.fetchNextPage()
     }
   }
@@ -425,11 +434,14 @@
   ])
 
   /**
-   * Index of the row that holds keyboard focus. The virtualizer always renders it, even after it
-   * scrolls out of the window, so focus is not dropped to the body. Plain state: it is read by
-   * the range extractor on each scroll, not used to drive rendering.
+   * Key of the row that holds keyboard focus. The virtualizer always renders it, even after it
+   * scrolls out of the window, so focus is not dropped to the body. Keyed rather than indexed, so a
+   * refetch, filter or sort that moves the row keeps its focus. Plain state: it is read by the range
+   * extractor on each scroll, not used to drive rendering.
    */
-  let focusedRowIndex: number | null = null
+  let focusedRowKey: string | null = null
+  /** Index the focused row had when it was last in the list; its replacement takes this position. */
+  let focusedRowLastIndex = 0
 
   /** Only rows near the viewport are rendered; the rest are spacer rows. */
   const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
@@ -439,11 +451,8 @@
     overscan: 12,
     getItemKey: (index) => listRows[index]?.key ?? index,
     rangeExtractor: (range) => {
-      const indexes = defaultRangeExtractor(range)
-      if (focusedRowIndex === null || (focusedRowIndex >= range.startIndex && focusedRowIndex <= range.endIndex)) {
-        return indexes
-      }
-      return [...indexes, focusedRowIndex].sort((a, b) => a - b)
+      const focusedIndex = focusedRowKey === null ? null : listRows.findIndex((row) => row.key === focusedRowKey)
+      return windowWithFocusedRow(defaultRangeExtractor(range), focusedIndex, range.count)
     },
   })
 
@@ -472,10 +481,12 @@
     if (!body) return
     const trackFocus = (event: FocusEvent) => {
       const row = (event.target as HTMLElement).closest('tr[aria-rowindex]')
-      focusedRowIndex = row ? Number(row.getAttribute('aria-rowindex')) - 2 : null
+      const index = row ? Number(row.getAttribute('aria-rowindex')) - 2 : -1
+      focusedRowKey = listRows[index]?.key ?? null
+      focusedRowLastIndex = Math.max(index, 0)
     }
     const clearFocus = (event: FocusEvent) => {
-      if (!event.relatedTarget) focusedRowIndex = null
+      if (!event.relatedTarget) focusedRowKey = null
     }
     body.addEventListener('focusin', trackFocus)
     body.addEventListener('focusout', clearFocus)
@@ -483,6 +494,41 @@
       body.removeEventListener('focusin', trackFocus)
       body.removeEventListener('focusout', clearFocus)
     }
+  })
+
+  /**
+   * Moves focus from a removed focused row to the row now in its place, or to the search input when no
+   * rows are left. Called only once focus has fallen back to the body.
+   */
+  function focusReplacementRow(rows: ListRow[]) {
+    const replacementIndex = replacementRowIndex(focusedRowLastIndex, rows.length)
+    if (replacementIndex === null) {
+      focusedRowKey = null
+      searchInputElement?.focus()
+      return
+    }
+    focusedRowKey = rows[replacementIndex]!.key
+    focusedRowLastIndex = replacementIndex
+    untrack(() => $virtualizer.scrollToIndex(replacementIndex))
+    tick().then(() =>
+      tableBody
+        ?.querySelector<HTMLElement>(`tr[aria-rowindex="${replacementIndex + 2}"] button[aria-label^="Actions for"]`)
+        ?.focus(),
+    )
+  }
+
+  // A focused row that left the list (deleted, filtered or sorted away) hands focus on once focus has
+  // fallen back to the body. While focus sits elsewhere (the search input, or a confirm dialog that
+  // still holds focus) the row is only remembered, so the delete flow can settle focus afterwards.
+  $effect(() => {
+    const rows = listRows
+    if (focusedRowKey === null) return
+    const index = rows.findIndex((row) => row.key === focusedRowKey)
+    if (index !== -1) {
+      focusedRowLastIndex = index
+      return
+    }
+    if (document.activeElement === document.body) focusReplacementRow(rows)
   })
 
   // The shared menu is anchored to a fixed point, so it would drift from its row on scroll.
@@ -494,14 +540,19 @@
     return () => scroll.removeEventListener('scroll', closeMenu)
   })
 
+  // A resize moves the row under the fixed-position menu, so the menu closes rather than drifting.
+  $effect(() => {
+    viewportWidth
+    menuOpen = false
+  })
+
   /** Index the open menu's row had when the menu opened; a different index means it moved. */
   let menuRowIndex = -1
 
-  // A refetch or resize can move the row under the fixed-position menu, or remove it.
+  // A refetch can move the row under the fixed-position menu, or remove it.
   $effect(() => {
     const row = menuRow
     listRows
-    viewportWidth
     if (!menuOpen || !row) return
     const currentIndex = listRows.findIndex((candidate) => candidate.key === row.key)
     if (currentIndex !== menuRowIndex) menuOpen = false
@@ -686,6 +737,12 @@
     try {
       await deleteObjectMutation.mutateAsync(key)
       pendingDelete = null
+      // The dialog gives focus back only as it closes, which can be after the removed row has gone.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body && focusedRowKey !== null) focusReplacementRow(listRows)
+        }),
+      )
     } catch (err) {
       console.error('deleteObject failed:', err)
       toastApiError(err, 'Failed to connect to server')
@@ -932,6 +989,7 @@
             placeholder="Search in folder"
             class="pl-7 pr-7"
             bind:value={searchInput}
+            bind:ref={searchInputElement}
             aria-label="Search objects"
           />
           {#if searchInput}
@@ -966,8 +1024,16 @@
       {/snippet}
     </Toolbar>
 
-    {#if objectsQuery.isError}
+    {#if objectsQuery.isError && !objectsQuery.isFetchNextPageError}
       <Callout type="danger">{objectsQuery.error instanceof ApiError ? objectsQuery.error.message : 'Failed to load objects'}</Callout>
+    {/if}
+    {#if objectsQuery.isFetchNextPageError}
+      <Callout type="danger">
+        <div class="flex items-center justify-between gap-3">
+          <span>Couldn't load more objects.</span>
+          <Button size="sm" variant="outline" onclick={() => objectsQuery.fetchNextPage()}>Retry</Button>
+        </div>
+      </Callout>
     {/if}
 
     {#if !objectsQuery.isPending && files.length === 0 && prefixes.length === 0 && !objectsQuery.isError}

@@ -1,15 +1,17 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createVirtualizer } from '@tanstack/svelte-virtual'
+  import { createVirtualizer, defaultRangeExtractor } from '@tanstack/svelte-virtual'
   import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import {
     VIRTUAL_ROW_HEIGHT,
     bodyOffsetInScroll,
+    replacementRowIndex,
     scrollContainerOf,
     virtualPadding,
+    windowWithFocusedRow,
   } from '$lib/table/virtual-rows'
   import type { Bucket } from '$lib/api/buckets'
   import { Button } from '$lib/components/ui/button'
@@ -50,6 +52,7 @@
   let bucketToDelete = $state<string | null>(null)
   let createBucketInput = $state<HTMLInputElement | null>(null)
   let searchInput = $state('')
+  let filterInputElement = $state<HTMLInputElement | null>(null)
   let tableBody = $state<HTMLTableSectionElement | null>(null)
   let viewportWidth = $state(0)
   let menuOpen = $state(false)
@@ -134,6 +137,14 @@
     },
   })
 
+  /**
+   * Name of the bucket that holds keyboard focus. Kept rendered after it scrolls out of the window,
+   * so focus is not dropped to the body. Plain state: read by the range extractor, not for rendering.
+   */
+  let focusedBucketName: string | null = null
+  /** Index the focused bucket had when it was last in the list; its replacement takes this position. */
+  let focusedRowLastIndex = 0
+
   /** Only rows near the viewport are rendered; the rest are spacer rows. Keyed by bucket name. */
   const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
     count: 0,
@@ -141,6 +152,11 @@
     estimateSize: () => VIRTUAL_ROW_HEIGHT,
     overscan: 12,
     getItemKey: (index) => table.getRowModel().rows[index]?.id ?? index,
+    rangeExtractor: (range) => {
+      const focusedIndex =
+        focusedBucketName === null ? null : filteredBuckets.findIndex((bucket) => bucket.name === focusedBucketName)
+      return windowWithFocusedRow(defaultRangeExtractor(range), focusedIndex, range.count)
+    },
   })
 
   $effect(() => {
@@ -154,6 +170,60 @@
     untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
   })
 
+  $effect(() => {
+    const body = tableBody
+    if (!body) return
+    const trackFocus = (event: FocusEvent) => {
+      const row = (event.target as HTMLElement).closest('tr[aria-rowindex]')
+      const index = row ? Number(row.getAttribute('aria-rowindex')) - 2 : -1
+      focusedBucketName = filteredBuckets[index]?.name ?? null
+      focusedRowLastIndex = Math.max(index, 0)
+    }
+    const clearFocus = (event: FocusEvent) => {
+      if (!event.relatedTarget) focusedBucketName = null
+    }
+    body.addEventListener('focusin', trackFocus)
+    body.addEventListener('focusout', clearFocus)
+    return () => {
+      body.removeEventListener('focusin', trackFocus)
+      body.removeEventListener('focusout', clearFocus)
+    }
+  })
+
+  /**
+   * Moves focus from a removed focused bucket to the bucket now in its place, or to the filter input when
+   * none is left. Called only once focus has fallen back to the body.
+   */
+  function focusReplacementBucket(buckets: Bucket[]) {
+    const replacementIndex = replacementRowIndex(focusedRowLastIndex, buckets.length)
+    if (replacementIndex === null) {
+      focusedBucketName = null
+      filterInputElement?.focus()
+      return
+    }
+    focusedBucketName = buckets[replacementIndex]!.name
+    focusedRowLastIndex = replacementIndex
+    untrack(() => $virtualizer.scrollToIndex(replacementIndex))
+    tick().then(() =>
+      tableBody
+        ?.querySelector<HTMLElement>(`tr[aria-rowindex="${replacementIndex + 2}"] button[aria-label^="Actions for"]`)
+        ?.focus(),
+    )
+  }
+
+  // A focused bucket that left the list hands focus on once focus has fallen back to the body. While
+  // focus sits elsewhere (the filter input, or a confirm dialog that still holds focus) it is only remembered.
+  $effect(() => {
+    const buckets = filteredBuckets
+    if (focusedBucketName === null) return
+    const index = buckets.findIndex((bucket) => bucket.name === focusedBucketName)
+    if (index !== -1) {
+      focusedRowLastIndex = index
+      return
+    }
+    if (document.activeElement === document.body) focusReplacementBucket(buckets)
+  })
+
   // The shared menu is anchored to a fixed point, so it would drift from its row on scroll.
   $effect(() => {
     const scroll = tableBody ? scrollContainerOf(tableBody) : null
@@ -161,6 +231,12 @@
     const closeMenu = () => (menuOpen = false)
     scroll.addEventListener('scroll', closeMenu, { passive: true })
     return () => scroll.removeEventListener('scroll', closeMenu)
+  })
+
+  // A resize moves the row under the fixed-position menu, so the menu closes rather than drifting.
+  $effect(() => {
+    viewportWidth
+    menuOpen = false
   })
 
   /**
@@ -174,7 +250,7 @@
     savedBytes: 'w-26 text-right',
     createdAt: 'w-68',
     publicRead: 'w-28',
-    actions: 'w-10',
+    actions: 'w-10 sticky right-0 border-l border-border',
   }
 
   const createBucketMutation = createMutation(() => ({
@@ -225,6 +301,14 @@
     try {
       await deleteBucketMutation.mutateAsync(name)
       bucketToDelete = null
+      // The dialog gives focus back only as it closes, which can be after the removed row has gone.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body && focusedBucketName !== null) {
+            focusReplacementBucket(filteredBuckets)
+          }
+        }),
+      )
     } catch (err) {
       console.error('deleteBucket failed:', err)
       toastApiError(err, 'Connection failed')
@@ -257,6 +341,7 @@
         placeholder="Filter"
         class="w-56 max-w-full"
         bind:value={searchInput}
+        bind:ref={filterInputElement}
         aria-label="Filter buckets"
       />
       {#snippet end()}
@@ -279,7 +364,10 @@
         <EmptyState title="No matching buckets" />
       </div>
     {:else}
-      <!-- Fixed column widths sum to 904px; the name column needs 160px more, so the table scrolls sideways below 1064px. -->
+      <!--
+        Fixed column widths sum to 904px; the name column needs 160px more, so the table scrolls sideways
+        below 1064px. The row menu column is sticky so it stays in view without scrolling.
+      -->
       <Table.Root class="table-fixed min-w-[1064px]" aria-rowcount={filteredBuckets.length + 1}>
         <DataTableHeader {table} headClass={(columnId) => columnClasses[columnId]} rowClass="hover:bg-transparent" />
         <Table.Body bind:ref={tableBody}>
@@ -306,7 +394,7 @@
             {#each items as item (item.key)}
               {const bucket = $derived(rows[item.index]!.original)}
               {const saved = $derived(savedBytes(bucket))}
-              <Table.Row class="cursor-pointer" aria-rowindex={item.index + 2} onclick={() => goto(routes.bucket(bucket.name))}>
+              <Table.Row class="group cursor-pointer" aria-rowindex={item.index + 2} onclick={() => goto(routes.bucket(bucket.name))}>
                 <Table.Cell class="truncate font-medium">
                   <a
                     href={routes.bucket(bucket.name)}
@@ -336,7 +424,7 @@
                     <Badge variant="warning" label="Public" />
                   {/if}
                 </Table.Cell>
-                <Table.Cell class="w-10 pr-2 pl-0 text-right">
+                <Table.Cell class="sticky right-0 w-10 border-l border-border bg-panel pr-2 pl-0 text-right group-hover:bg-hover">
                   {#if bucket.canManageSettings || bucket.canDelete}
                     <Button
                       variant="ghost"

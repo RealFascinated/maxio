@@ -30,6 +30,31 @@ export function gapBefore(item: VirtualItem, previous: VirtualItem | undefined, 
 }
 
 /**
+ * Adds the focused row to a virtual window, so the row stays rendered after it scrolls away and
+ * keeps keyboard focus. Returns the window unchanged when no row is focused, the row is no longer
+ * listed (`focusedIndex` is -1 or null), or it is already in the window. Indexes outside
+ * `[0, count)` are never returned, so a stale count cannot point past the last row.
+ */
+export function windowWithFocusedRow(
+  windowIndexes: number[],
+  focusedIndex: number | null,
+  count: number,
+): number[] {
+  if (focusedIndex === null || focusedIndex < 0 || focusedIndex >= count) return windowIndexes
+  if (windowIndexes.includes(focusedIndex)) return windowIndexes
+  return [...windowIndexes, focusedIndex].sort((a, b) => a - b)
+}
+
+/**
+ * Index of the row that takes the place of a removed row: the same position, or the last row
+ * when the removed row was last. Null when no rows are left, so focus goes to the filter input.
+ */
+export function replacementRowIndex(removedIndex: number, count: number): number | null {
+  if (count === 0) return null
+  return Math.min(removedIndex, count - 1)
+}
+
+/**
  * Height of the spacer rows above and below the rendered window, so the scrollbar covers the
  * full list. `totalSize` is the virtualizer's size without the scroll margin.
  */
