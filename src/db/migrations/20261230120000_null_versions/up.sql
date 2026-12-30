@@ -11,7 +11,8 @@ UPDATE object_versions v SET is_current = false, noncurrent_since = COALESCE(v.n
 -- Repair: the version objects serves is current, so no expiry rule can delete it.
 UPDATE object_versions v SET is_current = true, noncurrent_since = NULL
   FROM objects o WHERE o.bucket_id = v.bucket_id AND o.key = v.key
-   AND NOT v.is_delete_marker AND o.version_id = v.version_id;
+   AND NOT v.is_delete_marker AND o.version_id = v.version_id
+   AND (NOT v.is_current OR v.noncurrent_since IS NOT NULL);
 
 -- Repair: a suspended DELETE left a non-marker current with no objects row; record one null delete
 -- marker per key, unless the key already has a current delete marker.

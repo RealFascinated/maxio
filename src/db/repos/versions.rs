@@ -759,8 +759,11 @@ pub async fn delete_object_versions_batch(
             }
 
             // The current null object has no version row to delete, so it is removed from `objects`.
-            for (key, current) in &objects_versions {
-                if current.is_none() && requested.contains(&(key.as_str(), "null")) {
+            // In key order, like every other multi-row write to `objects`.
+            for key in &keys {
+                if objects_versions.get(key) == Some(&None)
+                    && requested.contains(&(key.as_str(), "null"))
+                {
                     clear_object_row(conn, bucket_id, key).await?;
                     repoint_keys.insert(key.clone());
                     removed.push(DeletedVersion {
