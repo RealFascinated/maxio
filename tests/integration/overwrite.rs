@@ -142,3 +142,60 @@ async fn test_overwrite_without_acl_drops_public_read() {
     assert_eq!(after.status(), 200);
     assert!(!after.text().await.unwrap().contains("AllUsers"));
 }
+
+/// Checksum-only PUTs to one key run through the upsert batcher, which may coalesce them. Whichever
+/// write lands last, the stored checksum must describe the stored body.
+#[tokio::test]
+async fn test_concurrent_checksum_puts_store_checksum_of_stored_body() {
+    let (_postgres, database_url) = start_postgres().await;
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let data_dir_path = data_dir.path().to_str().unwrap();
+    let bucket = "concurrent-checksum";
+    let key = format!("{bucket}/obj.txt");
+
+    let base = start_server_on(&database_url, data_dir_path).await;
+    assert_eq!(
+        s3_request("PUT", &format!("{base}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let writes: Vec<_> = (0..50)
+        .map(|index| {
+            let url = format!("{base}/{key}");
+            tokio::spawn(async move {
+                let body = format!("body-{index}").into_bytes();
+                let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::CRC32);
+                hasher.update(&body);
+                let crc32 = hasher.finalize_base64();
+                s3_request_with_headers(
+                    "PUT",
+                    &url,
+                    body,
+                    vec![("x-amz-checksum-crc32", crc32.as_str())],
+                )
+                .await
+                .status()
+            })
+        })
+        .collect();
+    for write in writes {
+        assert_eq!(write.await.unwrap(), 200);
+    }
+
+    let cold = start_server_on(&database_url, data_dir_path).await;
+    let stored = s3_request("GET", &format!("{cold}/{key}"), vec![]).await;
+    assert_eq!(stored.status(), 200);
+    let stored_crc32 = stored
+        .headers()
+        .get("x-amz-checksum-crc32")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let stored_body = stored.bytes().await.unwrap();
+    let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::CRC32);
+    hasher.update(&stored_body);
+    assert_eq!(stored_crc32, hasher.finalize_base64());
+}

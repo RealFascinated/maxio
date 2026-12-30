@@ -29,7 +29,7 @@ pub async fn get_object(
     Extension(principal): Extension<Principal>,
 ) -> Result<Response<Body>, S3Error> {
     if params.contains_key("acl") {
-        return acl::handle_object_get_acl(state, bucket, key, params, principal).await;
+        return acl::handle_object_get_acl(state, bucket, key, principal).await;
     }
     if params.contains_key("tagging") {
         return get_object_tagging(State(state), Path((bucket, key)), Extension(principal)).await;
@@ -216,7 +216,7 @@ pub async fn head_object(
     Extension(principal): Extension<Principal>,
 ) -> Result<Response<Body>, S3Error> {
     if params.contains_key("acl") {
-        return acl::handle_object_get_acl(state, bucket, key, params, principal).await;
+        return acl::handle_object_get_acl(state, bucket, key, principal).await;
     }
     if params.contains_key("tagging") {
         return get_object_tagging(State(state), Path((bucket, key)), Extension(principal)).await;
