@@ -5,10 +5,10 @@ use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
 use crate::storage::checksum::ChecksumHasher;
 use rand::RngExt;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
@@ -22,8 +22,6 @@ pub const TEMP_SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
     cache: Option<Arc<CacheLayer>>,
-    /// Directories known to already exist — avoids a `create_dir_all` syscall on repeat paths.
-    known_dirs: Mutex<HashSet<PathBuf>>,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
@@ -116,7 +114,6 @@ impl BlobStorage {
         Ok(Self {
             buckets_dir,
             cache: None,
-            known_dirs: Mutex::new(HashSet::new()),
             metrics: None,
         })
     }
@@ -273,28 +270,8 @@ impl BlobStorage {
             .buckets_dir
             .join(bucket)
             .join(key.trim_end_matches('/'));
-        fs::create_dir_all(&folder_dir).await?;
-        fs::write(folder_dir.join(".folder"), b"").await?;
-        Ok(())
-    }
-
-    async fn ensure_object_parent_dir(&self, obj_path: &Path) -> Result<(), StorageError> {
-        let parent = obj_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let needs_create = {
-            let mut dirs = self.known_dirs.lock().unwrap();
-            if dirs.contains(&parent) {
-                false
-            } else {
-                dirs.insert(parent.clone());
-                true
-            }
-        };
-        if needs_create {
-            fs::create_dir_all(&parent).await?;
-        }
+        let marker_path = folder_dir.join(".folder");
+        retry_after_creating_dir(&folder_dir, None, || fs::write(&marker_path, b"")).await?;
         Ok(())
     }
 
@@ -309,7 +286,6 @@ impl BlobStorage {
     ) -> Result<WrittenPayload, StorageError> {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
-        self.ensure_object_parent_dir(&obj_path).await?;
         let write_path = temp_payload_path(write_base, bucket);
 
         if let Some(size) = content_length {
@@ -499,9 +475,12 @@ impl BlobStorage {
         final_payload: &Path,
     ) -> Result<(), StorageError> {
         // POSIX rename is atomic: atomically replaces any existing file at final_payload.
-        fs::rename(tmp_payload, final_payload)
-            .await
-            .map_err(StorageError::Io)
+        let final_dir = final_payload.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(final_dir, Some(tmp_payload), || {
+            fs::rename(tmp_payload, final_payload)
+        })
+        .await
+        .map_err(StorageError::Io)
     }
 
     /// Where a current object's payload is written (the cache dir when write-back is on).
@@ -510,18 +489,16 @@ impl BlobStorage {
     }
 
     /// Streams `source` (`plain_size` bytes) through the LZ4 encoder into a temp file in the
-    /// bucket's `.uploads` under `buckets_base`, which must be the base directory `final_path`
+    /// bucket's `.uploads` under `buckets_base`, which must be the base directory the final object
     /// lives under so the later rename stays on one filesystem. Returns `None` (and leaves
     /// nothing behind) when compression would not make the file smaller.
     pub async fn compress_to_temp(
         &self,
         bucket: &str,
         buckets_base: &Path,
-        final_path: &Path,
         mut source: ByteStream,
         plain_size: u64,
     ) -> Result<Option<CompressedTemp>, StorageError> {
-        self.ensure_object_parent_dir(final_path).await?;
         let tmp_path = temp_payload_path(buckets_base, bucket);
         let mut tmp_guard = TempPathGuard::new(tmp_path.clone());
         let file =
@@ -659,7 +636,9 @@ impl BlobStorage {
         Ok(())
     }
 
-    /// Unlink many object files with bounded concurrency; parent cleanup runs once after.
+    /// Unlink many object files with bounded concurrency, then remove the folders those deletes
+    /// emptied. Only ancestors of the deleted keys are considered, so folders holding anything
+    /// (folder markers, `.versions`, `.uploads`) are left alone.
     pub async fn unlink_objects_batch(
         &self,
         bucket: &str,
@@ -675,7 +654,6 @@ impl BlobStorage {
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let buckets_dir = self.buckets_dir.clone();
         let cache = self.cache.clone();
-        let writeback = cache.as_ref().is_some_and(|c| c.writeback());
         let bucket_name = bucket.to_string();
         let mut handles = Vec::with_capacity(keys.len());
         for key in keys {
@@ -697,13 +675,7 @@ impl BlobStorage {
                     let cache_path = cache.object_path(&bucket_name, &key);
                     let _ = remove_file_if_exists(&cache_path).await;
                 }
-                if writeback {
-                    tokio::spawn(async move {
-                        let _ = remove_file_if_exists(&obj_path).await;
-                    });
-                } else {
-                    let _ = remove_file_if_exists(&obj_path).await;
-                }
+                let _ = remove_file_if_exists(&obj_path).await;
             }));
         }
         for handle in handles {
@@ -711,14 +683,29 @@ impl BlobStorage {
                 .await
                 .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
         }
-        if writeback {
-            let buckets_dir = self.buckets_dir.clone();
-            let bucket_name = bucket.to_string();
-            tokio::spawn(async move {
-                prune_empty_subdirs(&buckets_dir.join(&bucket_name)).await;
-            });
-        } else {
-            self.prune_empty_dirs(bucket).await;
+
+        let bucket_dir = self.buckets_dir.join(bucket);
+        let data_leaves = keys
+            .iter()
+            .filter_map(|key| {
+                object_path_in(&self.buckets_dir, bucket, key)
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        remove_emptied_ancestors(data_leaves, &bucket_dir).await;
+        if let Some(cache) = &self.cache {
+            let cache_bucket_dir = cache.buckets_dir().join(bucket);
+            let cache_leaves = keys
+                .iter()
+                .filter_map(|key| {
+                    cache
+                        .object_path(bucket, key)
+                        .parent()
+                        .map(Path::to_path_buf)
+                })
+                .collect();
+            remove_emptied_ancestors(cache_leaves, &cache_bucket_dir).await;
         }
         Ok(())
     }
@@ -743,10 +730,6 @@ impl BlobStorage {
             Err(e) => return Err(StorageError::Io(e)),
         }
         Ok(())
-    }
-
-    pub async fn prune_empty_dirs(&self, bucket: &str) {
-        prune_empty_subdirs(&self.buckets_dir.join(bucket)).await;
     }
 
     pub async fn cleanup_empty_parents(&self, bucket: &str, key: &str) {
@@ -840,9 +823,6 @@ impl BlobStorage {
     ) -> Result<WrittenPayload, StorageError> {
         let write_base = self.write_buckets_dir()?;
         let obj_path = object_path_in(write_base, bucket, key);
-        if let Some(parent) = obj_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
         let tmp_obj_path = temp_payload_path(write_base, bucket);
         let mut tmp_obj_guard = TempPathGuard::new(tmp_obj_path.clone());
 
@@ -926,8 +906,9 @@ impl BlobStorage {
         data_path: &Path,
     ) -> Result<(), StorageError> {
         let ver_dir = self.versions_dir(bucket, key);
-        fs::create_dir_all(&ver_dir).await?;
-        fs::copy(data_path, self.version_data_path(bucket, key, version_id)).await?;
+        let ver_data = self.version_data_path(bucket, key, version_id);
+        retry_after_creating_dir(&ver_dir, Some(data_path), || fs::copy(data_path, &ver_data))
+            .await?;
         self.record_drive_write();
         Ok(())
     }
@@ -1014,10 +995,9 @@ impl BlobStorage {
     ) -> Result<(), StorageError> {
         let ver_data = self.version_data_path(bucket, key, version_id);
         let obj_path = self.object_path(bucket, key);
-        if let Some(parent) = obj_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-        fs::copy(&ver_data, &obj_path).await?;
+        let obj_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(obj_dir, Some(&ver_data), || fs::copy(&ver_data, &obj_path))
+            .await?;
         if let Some(cache) = &self.cache {
             let size = fs::metadata(&obj_path)
                 .await
@@ -1037,27 +1017,20 @@ impl BlobStorage {
     }
 }
 
-fn collect_subdirs_post_order(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `.uploads` holds live temps; pruning it could pull the directory out from under a write.
-        let is_uploads_dir = path.file_name().is_some_and(|name| name == ".uploads");
-        if !is_uploads_dir && entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-            collect_subdirs_post_order(&path, out);
-            out.push(path);
+/// Removes each of `leaf_dirs` and its ancestors while they stay empty. Goes deepest first, so a
+/// parent is tried once, after all its emptied children are gone. `root` is never removed.
+async fn remove_emptied_ancestors(leaf_dirs: HashSet<PathBuf>, root: &Path) {
+    let mut pending: BTreeSet<(usize, PathBuf)> = leaf_dirs
+        .into_iter()
+        .map(|dir| (dir.components().count(), dir))
+        .collect();
+    while let Some((depth, dir)) = pending.pop_last() {
+        if dir == root || !dir.starts_with(root) || fs::remove_dir(&dir).await.is_err() {
+            continue;
         }
-    }
-}
-
-/// Remove every empty subdirectory under `dir` (post-order). The root `dir` itself is kept.
-async fn prune_empty_subdirs(dir: &Path) {
-    let mut dirs = Vec::new();
-    collect_subdirs_post_order(dir, &mut dirs);
-    for d in dirs {
-        let _ = fs::remove_dir(&d).await;
+        if let Some(parent) = dir.parent() {
+            pending.insert((depth - 1, parent.to_path_buf()));
+        }
     }
 }
 
@@ -1130,6 +1103,43 @@ pub(crate) fn temp_payload_path(buckets_base: &Path, bucket: &str) -> PathBuf {
         .join(bucket)
         .join(".uploads")
         .join(format!(".maxio-tmp-{}", uuid::Uuid::new_v4()))
+}
+
+/// How many times `retry_after_creating_dir` re-creates a missing directory before giving up.
+const DIR_CREATE_ATTEMPTS: u32 = 3;
+
+/// Runs `operation`, creating `directory` and retrying when it reports NotFound. A concurrent
+/// delete can prune an emptied folder between attempts, hence the bounded retries. When `source`
+/// (the temp or version being moved) is itself missing, its error is returned without creating
+/// anything. Pass `None` when there is no source to check.
+pub(crate) async fn retry_after_creating_dir<T, Fut>(
+    directory: &Path,
+    source: Option<&Path>,
+    operation: impl Fn() -> Fut,
+) -> std::io::Result<T>
+where
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let mut attempts_left = DIR_CREATE_ATTEMPTS;
+    loop {
+        let error = match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let source_present = match source {
+            Some(path) => fs::try_exists(path).await.unwrap_or(false),
+            None => true,
+        };
+        if error.kind() != std::io::ErrorKind::NotFound || attempts_left == 0 || !source_present {
+            return Err(error);
+        }
+        attempts_left -= 1;
+        // A concurrent prune can also remove a folder while this creates the one below it.
+        match fs::create_dir_all(directory).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
 }
 
 /// Runs `operation` on `temp_path`. The bucket's `.uploads` is created and the operation retried
