@@ -226,6 +226,28 @@ pub async fn get_object_for_read(
     Ok(meta)
 }
 
+/// Returns the keys in `keys` that have a current row. Reads the database directly, so the read
+/// cache cannot hide a row another writer just inserted.
+pub async fn existing_object_keys(
+    ctx: &DbContext,
+    bucket_name: &str,
+    keys: &[String],
+) -> Result<Vec<String>, StorageError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq_any(keys))
+        .select(objects::key)
+        .load(&mut conn)
+        .await
+        .map_err(db_err)
+}
+
 pub async fn get_object_meta(
     ctx: &DbContext,
     bucket_name: &str,

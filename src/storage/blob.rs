@@ -83,6 +83,44 @@ pub fn validate_key(key: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Like `validate_key`, but also rejects spellings that name a file another key already names:
+/// empty segments (`a//b`, `g//`) and `.` segments (`./a`, `a/./b`, `a/b/.`). Only keys that
+/// create data use this; reads and deletes keep `validate_key` so older rows stay reachable.
+pub fn validate_new_key(key: &str) -> Result<(), StorageError> {
+    validate_key(key)?;
+    if !is_canonical_key(key) {
+        return Err(StorageError::InvalidKey(
+            "Key must not contain empty or '.' path segments".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The path segments of `key` that name its file: empty and `.` segments dropped. A folder
+/// key's trailing `/` is not a segment; callers check it with `ends_with('/')`.
+pub(crate) fn key_segments(key: &str) -> impl Iterator<Item = &str> {
+    key.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+}
+
+/// Whether `key` is already the spelling `canonical_key` would return, so no other key maps to
+/// the same file.
+pub(crate) fn is_canonical_key(key: &str) -> bool {
+    let body = key.strip_suffix('/').unwrap_or(key);
+    body.split('/')
+        .all(|segment| !segment.is_empty() && segment != ".")
+}
+
+/// The spelling of `key` that names its file, as `key_segments` joined by `/` with a folder
+/// key's trailing `/` kept. Allocates, so call it only for keys that fail `is_canonical_key`.
+pub(crate) fn canonical_key(key: &str) -> String {
+    let mut canonical = key_segments(key).collect::<Vec<_>>().join("/");
+    if key.ends_with('/') {
+        canonical.push('/');
+    }
+    canonical
+}
+
 fn is_reserved_segment(name: &str) -> bool {
     name.ends_with(".meta.json")
         || name == ".bucket.json"
