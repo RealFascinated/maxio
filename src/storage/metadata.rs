@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
-pub use crate::db::repos::PutBucketContext;
+use crate::db::repos::PutBucketContext;
 use crate::db::repos::ReplacedEntries;
 
 use super::compression::Compression;

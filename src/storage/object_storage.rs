@@ -17,19 +17,19 @@ use super::blob::{
     verify_folder_marker_body,
 };
 use super::checksum::DeclaredDigests;
-use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
-use super::metadata::{MetadataStore, PutBucketContext};
+use super::lifecycle::{action_cutoff, rule_prefix};
+use super::metadata::MetadataStore;
 use super::traits::{ListPage, Storage};
 use super::upload_locks::UploadLocks;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
-    StorageError, VersioningState, normalize_object_meta, validate_bucket_name,
+    StorageError, VersioningState, validate_bucket_name,
 };
 use crate::cache::MetricsLruCache;
 use crate::db::repos::{
     BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, KeyWrite, LifecycleProbe,
-    LifecycleTarget, ReplacedEntries,
+    LifecycleTarget, PutBucketContext, ReplacedEntries,
 };
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
@@ -149,7 +149,7 @@ where
 /// (see `ObjectMeta::version_file_id`), so the new write must come after the existing null, or
 /// the two would share one file name.
 fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
-    let now = ObjectStorage::now_ts();
+    let now = crate::db::repos::format_ts(chrono::Utc::now());
     match existing_null {
         Some(null) if null.last_modified >= now => {
             let bumped = chrono::DateTime::parse_from_rfc3339(&null.last_modified)
@@ -321,6 +321,18 @@ impl ObjectStorage {
             != crate::storage::VersioningState::Unversioned)
     }
 
+    /// Validates the names and reads the current row for a read path. A delete marker reads as
+    /// `NotFound`, the same as a missing key.
+    async fn readable_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        let meta = self.meta.get_object_for_read(bucket, key).await?;
+        if meta.is_delete_marker {
+            return Err(StorageError::NotFound(key.to_string()));
+        }
+        Ok(meta)
+    }
+
     /// Re-reads the row after its payload failed to open with `NotFound` or `VersionNotFound`. A
     /// compression swap or a newer write causes that, and a stale row from the object read cache
     /// can be the cause. The re-read bypasses the cache and feeds the caller's single retry.
@@ -366,12 +378,6 @@ impl ObjectStorage {
             return Ok(None);
         }
         Ok(Some(fresh))
-    }
-
-    pub(super) fn now_ts() -> String {
-        chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
     }
 
     /// Publishes a written payload and records its row, keeping the previous file until the row is
@@ -611,11 +617,7 @@ impl ObjectStorage {
         }
         Ok(())
     }
-}
 
-// Private async helpers extracted from trait impl methods so timing wrappers
-// in the trait impl can delegate to them from an inherent impl block.
-impl ObjectStorage {
     async fn put_object_inner(
         &self,
         bucket: &str,
@@ -635,7 +637,7 @@ impl ObjectStorage {
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
-            let last_modified = Self::now_ts();
+            let last_modified = crate::db::repos::format_ts(chrono::Utc::now());
             let mut meta = ObjectMeta {
                 key: key.to_string(),
                 size: 0,
@@ -653,7 +655,6 @@ impl ObjectStorage {
                 part_sizes: None,
                 compressed_size: None,
             };
-            normalize_object_meta(&mut meta, &prep.owner_id, &prep.owner_display_name);
             let version_id = if prep.versioning == VersioningState::Unversioned {
                 self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
                 None
@@ -695,7 +696,7 @@ impl ObjectStorage {
             .await?;
 
         // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
-        let mut object_meta = ObjectMeta {
+        let object_meta = ObjectMeta {
             key: key.to_string(),
             size: written.size,
             etag: written.etag.clone(),
@@ -712,9 +713,6 @@ impl ObjectStorage {
             part_sizes: None,
             compressed_size: written.compressed_size,
         };
-        let owner_id = object_meta.owner_id.clone();
-        let owner_name = object_meta.owner_display_name.clone();
-        normalize_object_meta(&mut object_meta, &owner_id, &owner_name);
 
         self.finalize_written_object(bucket, key, object_meta, written, prep)
             .await
@@ -1432,7 +1430,7 @@ impl ObjectStorage {
             part_number,
             etag: staged.etag.clone(),
             size: staged.size,
-            last_modified: Self::now_ts(),
+            last_modified: crate::db::repos::format_ts(chrono::Utc::now()),
             checksum_algorithm: staged.checksum_algorithm,
             checksum_value: staged.checksum_value.clone(),
         };
@@ -1652,7 +1650,7 @@ impl ObjectStorage {
                         );
                         return false;
                     }
-                    rule_matches_prefix(task.rule, key)
+                    true
                 })
                 .collect();
             outcome.absorb(self.expire_objects_page(task, candidate_keys).await);
@@ -1771,7 +1769,7 @@ impl ObjectStorage {
                         );
                         return false;
                     }
-                    rule_matches_prefix(task.rule, &version.key)
+                    true
                 })
                 .collect();
             outcome.absorb(self.expire_noncurrent_page(task, candidate_versions).await);
@@ -2133,12 +2131,7 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         let t = std::time::Instant::now();
         let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
+            let meta = self.readable_meta(bucket, key).await?;
             let versioned = self.bucket_is_versioned(bucket).await?;
             match self.blobs.open_object(bucket, key, &meta, versioned).await {
                 Ok(stream) => Ok((stream, meta)),
@@ -2174,12 +2167,7 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         let t = std::time::Instant::now();
         let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
+            let meta = self.readable_meta(bucket, key).await?;
             let versioned = self.bucket_is_versioned(bucket).await?;
             match self
                 .blobs
@@ -2210,16 +2198,7 @@ impl Storage for ObjectStorage {
 
     async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
         let t = std::time::Instant::now();
-        let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
-            Ok(meta)
-        }
-        .await;
+        let result = self.readable_meta(bucket, key).await;
         self.record("head_object", t.elapsed(), 0);
         result
     }
@@ -2404,7 +2383,7 @@ impl Storage for ObjectStorage {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 content_type: content_type.to_string(),
-                initiated: Self::now_ts(),
+                initiated: crate::db::repos::format_ts(chrono::Utc::now()),
                 checksum_algorithm,
                 side_rows,
             };

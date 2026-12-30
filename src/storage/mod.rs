@@ -92,9 +92,7 @@ impl BucketMeta {
     pub fn new_for_owner(name: String, owner_id: String, owner_display_name: String) -> Self {
         Self {
             name,
-            created_at: chrono::Utc::now()
-                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                .to_string(),
+            created_at: crate::db::repos::format_ts(chrono::Utc::now()),
             versioning: false,
             cors_rules: None,
             owner_id: owner_id.clone(),
@@ -141,7 +139,7 @@ pub fn version_payload_name(version_id: Option<&str>, last_modified: &str) -> St
     match version_id {
         Some(version_id) if version_id != "null" => version_id.to_string(),
         _ => {
-            // Stored timestamps are always RFC 3339 (see `now_ts`), so a parse failure means
+            // Stored timestamps are always RFC 3339 (see `format_ts`), so a parse failure means
             // a corrupt row; panicking beats naming two nulls the same.
             let micros = chrono::DateTime::parse_from_rfc3339(last_modified)
                 .expect("object last_modified is RFC 3339")
@@ -225,21 +223,6 @@ pub fn is_valid_bucket_name(name: &str) -> bool {
     }
 
     true
-}
-
-/// Normalize object metadata defaults for owner fields.
-/// Object ACL is implicit-private when absent; do not materialize `object_acl_grants` rows here.
-pub fn normalize_object_meta(
-    meta: &mut ObjectMeta,
-    bucket_owner_id: &str,
-    bucket_owner_name: &str,
-) {
-    if meta.owner_id.is_empty() {
-        meta.owner_id = bucket_owner_id.to_string();
-    }
-    if meta.owner_display_name.is_empty() {
-        meta.owner_display_name = bucket_owner_name.to_string();
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
