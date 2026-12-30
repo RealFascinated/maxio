@@ -280,3 +280,34 @@ async fn failed_key_load_is_not_an_unknown_key() {
     server.rename("hidden", "iam_user_inline_policies").await;
     assert_eq!(server.get().await, 200);
 }
+
+#[tokio::test]
+async fn external_detach_expires_within_one_ttl() {
+    let ttl = Duration::from_secs(2);
+    let server = Server::start().await;
+    server.attach("read", "Allow").await;
+    let pool = Arc::new(
+        maxio::db::create_pool(&server.database_url, crate::postgres::TEST_POOL_SETTINGS)
+            .await
+            .unwrap(),
+    );
+    let inner: Arc<dyn IamStore> = Arc::new(PgIamStore::new(pool));
+    let cached = CachingIamStore::new(
+        Arc::clone(&inner),
+        ttl,
+        Arc::new(SigningKeyCache::new(None, 100)),
+        None,
+        100,
+    );
+    let user = cached.get_user("alice").await.unwrap().unwrap();
+    tokio::time::sleep(ttl / 2).await;
+    // Another process detaches straight in Postgres, so the cache is not invalidated.
+    inner
+        .detach_user_policy("alice", &format!("{ARN_PREFIX}read"))
+        .await
+        .unwrap();
+    // The user entry is still cached here, and expires at `ttl` after it was loaded.
+    tokio::time::sleep(ttl * 3 / 10).await;
+    let policies = cached.effective_policies(&user).await.unwrap();
+    assert!(policies.is_empty(), "the detached policy still applies");
+}

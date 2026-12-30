@@ -1,6 +1,6 @@
 use clap::Subcommand;
 
-use crate::cli::load_iam_store;
+use crate::cli::{load_iam_store, print_iam_cache_notice};
 use crate::iam::policy::parse_writable_policy;
 
 #[derive(Subcommand, Debug)]
@@ -108,6 +108,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ user {username} deleted");
+            print_iam_cache_notice();
         }
         UserCmd::CreateKey {
             username,
@@ -132,6 +133,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ access key deleted");
+            print_iam_cache_notice();
         }
         UserCmd::PutPolicy {
             username,
@@ -146,6 +148,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ inline policy attached");
+            print_iam_cache_notice();
         }
         UserCmd::AttachPolicy {
             username,
@@ -158,6 +161,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             println!("✓ managed policy attached");
+            print_iam_cache_notice();
         }
     }
     Ok(())
