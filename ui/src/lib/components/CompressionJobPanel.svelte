@@ -120,10 +120,10 @@
   {/if}
 
   {#if running && compressionJob}
-    <ProgressBar value={compressionJob.status === 'completed' ? 100 : percent} />
+    <ProgressBar value={percent} />
     <div class="num flex flex-wrap gap-x-4 text-muted-foreground">
       <span class="capitalize">
-        {compressionJob.status}{running ? ` · ${compressionJob.detail.phase}` : ''}
+        running · {compressionJob.detail.phase}
       </span>
       <span>
         {compressionJob.processed.toLocaleString()} /
@@ -138,8 +138,5 @@
         {formatBytes(Math.max(0, compressionJob.detail.bytesBefore - compressionJob.detail.bytesAfter))} saved
       </span>
     </div>
-    {#if compressionJob.error}
-      <div class="text-danger">{compressionJob.error}</div>
-    {/if}
   {/if}
 </div>

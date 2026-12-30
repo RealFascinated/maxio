@@ -8,19 +8,14 @@ pub mod rolling;
 pub mod sampler;
 mod snapshot;
 
-#[allow(unused_imports)]
-pub use snapshot::{
-    BucketUsageSnapshot, CacheSnapshot, LATENCY_WINDOW_SECS, LatencySnapshot, MetadataOpSnapshot,
-    MetricsSnapshot, OpsTotalsSnapshot, ProcessSnapshot, StorageOpSnapshot, StorageTotalsSnapshot,
-    ThroughputSnapshot,
-};
+use snapshot::MetricsSnapshot;
+pub use snapshot::StorageTotalsSnapshot;
 
 use std::time::Duration;
 
 use crate::stats::BucketStatsCache;
 
 use console::ConsoleMetrics;
-#[allow(unused_imports)]
 pub use console::RawCounters;
 use history::{Counters, MetricsHistory};
 use prometheus::PrometheusMetrics;
@@ -132,16 +127,16 @@ impl MetricsRegistry {
             raw: self.console.raw_counters(),
             caches: cache_name::ALL
                 .iter()
-                .map(|id| {
-                    let (hits, misses) = self.prom.cache_hits_misses(id);
-                    (*id, hits, misses)
+                .map(|cache| {
+                    let (hits, misses) = self.prom.cache_hits_misses(cache.0);
+                    (cache.0, hits, misses)
                 })
                 .collect(),
         }
     }
 
     pub fn update_uptime(&self) {
-        self.prom.set_uptime(self.prom.elapsed().as_secs_f64());
+        self.prom.update_uptime();
         self.console.update_process_cpu(&self.prom);
     }
 

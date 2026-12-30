@@ -1,3 +1,1 @@
-import Root from './confirm-dialog.svelte'
-
-export { Root, Root as ConfirmDialog }
+export { default as ConfirmDialog } from './confirm-dialog.svelte'

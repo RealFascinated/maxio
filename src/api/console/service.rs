@@ -137,9 +137,10 @@ pub async fn folder_delete_stats(
     let mut count = 0usize;
     let mut size_bytes = 0u64;
     for prefix in prefixes {
-        let objects = list_objects_all(storage, bucket, prefix).await?;
-        count += objects.len();
-        size_bytes += objects.iter().map(|obj| obj.size).sum::<u64>();
+        let (prefix_count, prefix_bytes) =
+            storage.count_objects_under_prefix(bucket, prefix).await?;
+        count += prefix_count as usize;
+        size_bytes += prefix_bytes as u64;
     }
     Ok((count, size_bytes))
 }

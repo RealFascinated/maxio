@@ -11,11 +11,7 @@ use policy::PolicyCmd;
 use user::UserCmd;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "maxio",
-    about = "S3-compatible object storage server",
-    version = env!("CARGO_PKG_VERSION")
-)]
+#[command(about = "S3-compatible object storage server", version)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,

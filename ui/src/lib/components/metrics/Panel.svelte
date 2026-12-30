@@ -7,10 +7,9 @@
     actions?: Snippet
     children: Snippet
     class?: string
-    bodyClass?: string
   }
 
-  let { title, actions, children, class: className, bodyClass }: Props = $props()
+  let { title, actions, children, class: className }: Props = $props()
 </script>
 
 <section class={cn('min-w-0 rounded-surface border border-border bg-panel', className)}>
@@ -18,7 +17,7 @@
     <h2 class="text-sm">{title}</h2>
     {@render actions?.()}
   </header>
-  <div class={cn('p-3', bodyClass)}>
+  <div class="p-3">
     {@render children()}
   </div>
 </section>

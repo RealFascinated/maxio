@@ -16,11 +16,9 @@ mod versions;
 
 pub use session::{LoginRateLimiter, RevokedSessions};
 
-#[allow(unused_imports)]
 #[doc(hidden)]
 pub use types::{ObjectGetOp, ObjectGetQuery, sanitize_filename};
 
-#[allow(unused_imports)]
 #[doc(hidden)]
 pub use service::{
     folder_delete_stats, normalize_folder_prefix, normalize_presign_host,

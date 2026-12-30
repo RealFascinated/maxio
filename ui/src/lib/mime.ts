@@ -6,7 +6,6 @@ const OVERRIDES: Record<string, string> = {
   makefile: 'text/plain',
   '.gitignore': 'text/plain',
   '.dockerignore': 'text/plain',
-  '.env': 'text/plain',
   // mrmime mistypes these (e.g. .ts -> video/mp2t); force text
   ts: 'text/plain',
   tsx: 'text/plain',
@@ -28,8 +27,6 @@ const OVERRIDES: Record<string, string> = {
   scss: 'text/plain',
   less: 'text/plain',
   sql: 'text/plain',
-  ini: 'text/plain',
-  conf: 'text/plain',
   cfg: 'text/plain',
   env: 'text/plain',
   properties: 'text/plain',

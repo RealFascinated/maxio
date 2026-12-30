@@ -7,12 +7,17 @@ use diesel_async::RunQueryDsl;
 
 use crate::db::DbPool;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, diesel::QueryableByName)]
+#[serde(rename_all = "camelCase")]
 pub struct BucketStat {
+    #[diesel(sql_type = Text)]
     pub name: String,
+    #[diesel(sql_type = BigInt)]
     pub object_count: i64,
+    #[diesel(sql_type = BigInt)]
     pub size_bytes: i64,
     /// Bytes on disk after compression.
+    #[diesel(sql_type = BigInt)]
     pub stored_bytes: i64,
 }
 
@@ -68,21 +73,9 @@ impl BucketStatsCache {
     }
 }
 
-#[derive(diesel::QueryableByName)]
-struct StatRow {
-    #[diesel(sql_type = Text)]
-    name: String,
-    #[diesel(sql_type = BigInt)]
-    object_count: i64,
-    #[diesel(sql_type = BigInt)]
-    size_bytes: i64,
-    #[diesel(sql_type = BigInt)]
-    stored_bytes: i64,
-}
-
 async fn fetch_bucket_stats(pool: &DbPool) -> anyhow::Result<Vec<BucketStat>> {
     let mut conn = pool.get().await?;
-    let rows: Vec<StatRow> = sql_query(
+    Ok(sql_query(
         "SELECT b.name, \
          COUNT(o.id)::bigint AS object_count, \
          COALESCE(SUM(o.size), 0)::bigint AS size_bytes, \
@@ -96,15 +89,5 @@ async fn fetch_bucket_stats(pool: &DbPool) -> anyhow::Result<Vec<BucketStat>> {
          ORDER BY b.name",
     )
     .load(&mut conn)
-    .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| BucketStat {
-            name: r.name,
-            object_count: r.object_count,
-            size_bytes: r.size_bytes,
-            stored_bytes: r.stored_bytes,
-        })
-        .collect())
+    .await?)
 }
