@@ -17,37 +17,30 @@
 
   let { document = $bindable(), variant, accessibleBuckets = [], contextBucket, bucketsLoading = false, readonly = false, onchange }: Props = $props()
 
-  function emit() {
-    onchange?.(document)
-  }
-
   function addStatement() {
-    if (readonly) return
     document = {
       ...document,
       Statement: [...document.Statement, newStatement(variant, contextBucket)],
     }
-    emit()
+    onchange?.(document)
   }
 
   function updateStatement(index: number, stmt: (typeof document.Statement)[0]) {
     const statements = [...document.Statement]
     statements[index] = stmt
     document = { ...document, Statement: statements }
-    emit()
+    onchange?.(document)
   }
 
   function deleteStatement(index: number) {
-    if (readonly) return
     document = {
       ...document,
       Statement: document.Statement.filter((_, i) => i !== index),
     }
-    emit()
+    onchange?.(document)
   }
 
   function moveStatement(index: number, direction: -1 | 1) {
-    if (readonly) return
     const next = index + direction
     if (next < 0 || next >= document.Statement.length) return
     const statements = [...document.Statement]
@@ -55,7 +48,7 @@
     statements[index] = statements[next]
     statements[next] = tmp
     document = { ...document, Statement: statements }
-    emit()
+    onchange?.(document)
   }
 </script>
 

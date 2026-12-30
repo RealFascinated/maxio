@@ -3,7 +3,6 @@
  *
  * Combos are space-separated steps; a step is `key` or `mod+key` (mod = Ctrl or ⌘).
  *   register('mod+k', open)       single combo
- *   register(['g b', 'G'], go)    chord (press g, then b) plus an alternative
  * Plain-key shortcuts are ignored while typing in inputs or while a dialog is open;
  * `mod+` shortcuts always fire.
  */
@@ -31,7 +30,6 @@ const CHORD_TIMEOUT_MS = 1000
 const bindings = new Set<Binding>()
 let buffer: string[] = []
 let timer: ReturnType<typeof setTimeout> | undefined
-let listening = false
 
 function isTyping(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -86,35 +84,31 @@ function handleKeydown(event: KeyboardEvent) {
   timer = setTimeout(reset, CHORD_TIMEOUT_MS)
 }
 
-/** Registers one or more combos for a handler. Returns an unregister function. */
+/** Registers a combo for a handler. Returns an unregister function. */
 export function register(
-  combos: string | string[],
+  combo: string,
   handler: (event: KeyboardEvent) => void,
   options: ShortcutOptions = {},
 ): () => void {
-  const added = [combos].flat().map<Binding>((combo) => ({
+  const binding: Binding = {
     combo,
     sequence: combo.split(' ').map((step) => step.toLowerCase()),
     handler,
     description: options.description,
     group: options.group ?? 'General',
-  }))
-  added.forEach((binding) => bindings.add(binding))
-  if (!listening) {
-    window.addEventListener('keydown', handleKeydown)
-    listening = true
   }
+  bindings.add(binding)
+  window.addEventListener('keydown', handleKeydown)
   return () => {
-    added.forEach((binding) => bindings.delete(binding))
-    if (bindings.size === 0 && listening) {
+    bindings.delete(binding)
+    if (bindings.size === 0) {
       window.removeEventListener('keydown', handleKeydown)
-      listening = false
       reset()
     }
   }
 }
 
-/** Described shortcuts, for the help dialog. First combo of each handler only. */
+/** Described shortcuts, for the help dialog. */
 export function listShortcuts(): ShortcutInfo[] {
   return [...bindings]
     .filter((binding) => binding.description)

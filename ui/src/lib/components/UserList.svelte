@@ -1,15 +1,17 @@
 <script lang="ts">
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import { Button } from '$lib/components/ui/button'
   import { Badge } from '$lib/components/ui/badge'
   import { Callout } from '$lib/components/ui/callout'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import { Dialog } from '$lib/components/ui/dialog'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { EmptyState } from '$lib/components/ui/empty-state'
+  import { IconAction } from '$lib/components/ui/icon-action'
   import { Input } from '$lib/components/ui/input'
   import { Label } from '$lib/components/ui/label'
   import { PageHeader } from '$lib/components/ui/page-header'
@@ -18,7 +20,6 @@
   import { SlideOver } from '$lib/components/ui/slide-over'
   import { Tag } from '$lib/components/ui/tag'
   import { Toolbar } from '$lib/components/ui/toolbar'
-  import * as Tooltip from '$lib/components/ui/tooltip'
   import Plus from 'lucide-svelte/icons/plus'
   import Trash2 from 'lucide-svelte/icons/trash-2'
   import KeyRound from 'lucide-svelte/icons/key-round'
@@ -29,8 +30,7 @@
   import Download from 'lucide-svelte/icons/download'
   import MoreHorizontal from 'lucide-svelte/icons/ellipsis'
   import Copy from 'lucide-svelte/icons/copy'
-  import type { LucideIcon } from '$lib/lucide'
-  import { toast, toastApiError } from '$lib/toast'
+  import { copyText, toast, toastApiError } from '$lib/toast'
   import { userKeys, policyKeys } from '$lib/api/keys'
   import {
     attachUserPolicy,
@@ -68,10 +68,7 @@
   let attachPolicyUser = $state<IamUserSummary | null>(null)
   let selectedPolicyArn = $state('')
   let detachPolicyTarget = $state<{ username: string; policyArn: string; policyName: string } | null>(null)
-  let showKeySecretDialog = $state(false)
   let keySecretAcknowledged = $state(false)
-  let showPolicyDialog = $state(false)
-  let showAttachDialog = $state(false)
 
   $effect(() => {
     if (showCreate && createUserInput) {
@@ -87,7 +84,7 @@
   const policiesQuery = createQuery(() => ({
     queryKey: policyKeys.list(),
     queryFn: listPolicies,
-    enabled: showAttachDialog,
+    enabled: attachPolicyUser !== null,
   }))
 
   const attachablePolicies = $derived.by(() => {
@@ -144,13 +141,7 @@
     onSuccess: (data) => {
       toast.success(`User "${data.username}" created`)
       if (data.accessKey) {
-        newKeySecret = {
-          username: data.username,
-          accessKeyId: data.accessKey.accessKeyId,
-          secretAccessKey: data.accessKey.secretAccessKey,
-        }
-        keySecretAcknowledged = false
-        showKeySecretDialog = true
+        showNewKey(data.username, data.accessKey)
       }
       newUsername = ''
       showCreate = false
@@ -161,13 +152,7 @@
   const createKeyMutation = createMutation(() => ({
     mutationFn: ({ username }: { username: string }) => createUserKey(username),
     onSuccess: (data, { username }) => {
-      newKeySecret = {
-        username,
-        accessKeyId: data.accessKeyId,
-        secretAccessKey: data.secretAccessKey,
-      }
-      keySecretAcknowledged = false
-      showKeySecretDialog = true
+      showNewKey(username, data)
       queryClient.invalidateQueries({ queryKey: userKeys.list() })
     },
   }))
@@ -234,14 +219,9 @@
     },
   }))
 
-  async function copyText(text: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(text)
-      toast.success(`${label} copied`)
-    } catch (err) {
-      console.error('copyText failed:', err)
-      toast.error('Failed to copy')
-    }
+  function showNewKey(username: string, key: { accessKeyId: string; secretAccessKey: string }) {
+    newKeySecret = { username, accessKeyId: key.accessKeyId, secretAccessKey: key.secretAccessKey }
+    keySecretAcknowledged = false
   }
 
   function downloadKeyCsv(key: { username: string; accessKeyId: string; secretAccessKey: string }) {
@@ -277,7 +257,6 @@
         policyName,
         document: tryPrettyJson(raw) ?? raw,
       }
-      showPolicyDialog = true
     } catch (err) {
       console.error('getUserPolicy failed:', err)
       toastApiError(err, 'Failed to load policy')
@@ -286,7 +265,6 @@
 
   function closePolicyDialog() {
     policyEditor = null
-    showPolicyDialog = false
   }
 
   function openNewPolicyEditor(user: IamUserSummary) {
@@ -295,7 +273,6 @@
       policyName: 'inline-policy',
       document: defaultIdentityPolicy(),
     }
-    showPolicyDialog = true
   }
 
   function openPolicyEditorForUser(user: IamUserSummary) {
@@ -309,13 +286,11 @@
   function openAttachDialog(user: IamUserSummary) {
     attachPolicyUser = user
     selectedPolicyArn = ''
-    showAttachDialog = true
   }
 
   function closeAttachDialog() {
     attachPolicyUser = null
     selectedPolicyArn = ''
-    showAttachDialog = false
   }
 
   function managedPolicyName(arn: string): string {
@@ -356,26 +331,6 @@
     }
   }
 </script>
-
-{#snippet iconAction(label: string, Icon: LucideIcon, onclick: () => void, danger = false)}
-  <Tooltip.Root>
-    <Tooltip.Trigger>
-      {#snippet child({ props })}
-        <Button
-          {...props}
-          variant="ghost"
-          size="icon-xs"
-          class={danger ? 'hover:text-danger' : undefined}
-          aria-label={label}
-          {onclick}
-        >
-          <Icon />
-        </Button>
-      {/snippet}
-    </Tooltip.Trigger>
-    <Tooltip.Content>{label}</Tooltip.Content>
-  </Tooltip.Root>
-{/snippet}
 
 <div class="flex flex-col gap-3">
   <PageHeader title="Users">
@@ -422,19 +377,11 @@
       </div>
     {:else}
       <Table.Root>
-        <Table.Header>
-          {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-            <Table.Row class="hover:bg-transparent">
-              {#each headerGroup.headers as header (header.id)}
-                <Table.Head class={columnClass[header.column.id]}>
-                  {#if !header.isPlaceholder}
-                    <FlexRender header={header} />
-                  {/if}
-                </Table.Head>
-              {/each}
-            </Table.Row>
-          {/each}
-        </Table.Header>
+        <DataTableHeader
+          {table}
+          headClass={(columnId) => columnClass[columnId]}
+          rowClass="hover:bg-transparent"
+        />
         <Table.Body>
           {#if usersQuery.isPending}
             {#each Array(4) as _, index (index)}
@@ -448,8 +395,8 @@
             {/each}
           {:else}
             {#each table.getRowModel().rows as row (row.id)}
-              {@const user = row.original}
-              {@const names = policyNames(user)}
+              {const user = $derived(row.original)}
+              {const names = $derived(policyNames(user))}
               <Table.Row
                 class="cursor-pointer"
                 data-state={selectedUsername === user.username ? 'selected' : undefined}
@@ -524,13 +471,13 @@
   onClose={() => (selectedUsername = null)}
 >
   {#if selectedUser}
-    {@const user = selectedUser}
+    {const user = $derived(selectedUser)}
     <div class="flex flex-col gap-6">
       <dl class="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1">
         <dt class="text-muted-foreground">User ID</dt>
         <dd class="flex min-w-0 items-center gap-1">
           <span class="truncate font-mono text-xs">{user.userId}</span>
-          {@render iconAction('Copy user ID', Copy, () => copyText(user.userId, 'User ID'))}
+          <IconAction label="Copy user ID" icon={Copy} onclick={() => copyText(user.userId, 'User ID')} />
         </dd>
         <dt class="text-muted-foreground">Created</dt>
         <dd class="num">{formatDate(user.createdAt)}</dd>
@@ -554,13 +501,17 @@
                   variant={key.status === 'Active' ? 'success' : 'neutral'}
                   label={key.status}
                 />
-                {@render iconAction('Copy access key ID', Copy, () => copyText(key.accessKeyId, 'Access key ID'))}
-                {@render iconAction(
-                  'Delete access key',
-                  Trash2,
-                  () => (keyToDelete = { username: user.username, accessKeyId: key.accessKeyId }),
-                  true,
-                )}
+                <IconAction
+                  label="Copy access key ID"
+                  icon={Copy}
+                  onclick={() => copyText(key.accessKeyId, 'Access key ID')}
+                />
+                <IconAction
+                  label="Delete access key"
+                  icon={Trash2}
+                  onclick={() => (keyToDelete = { username: user.username, accessKeyId: key.accessKeyId })}
+                  danger
+                />
               </li>
             {/each}
           </ul>
@@ -587,24 +538,28 @@
               <li class="flex h-8 items-center gap-2 border-b border-border pr-1 pl-3 last:border-b-0">
                 <span class="min-w-0 flex-1 truncate font-mono text-xs">{policyName}</span>
                 <span class="text-xs text-muted-foreground">Inline</span>
-                {@render iconAction('Edit inline policy', Pencil, () => openPolicyEditor(user, policyName))}
+                <IconAction
+                  label="Edit inline policy"
+                  icon={Pencil}
+                  onclick={() => openPolicyEditor(user, policyName)}
+                />
               </li>
             {/each}
             {#each user.attachedPolicies as arn (arn)}
               <li class="flex h-8 items-center gap-2 border-b border-border pr-1 pl-3 last:border-b-0">
                 <span class="min-w-0 flex-1 truncate font-mono text-xs">{managedPolicyName(arn)}</span>
                 <span class="text-xs text-muted-foreground">Managed</span>
-                {@render iconAction(
-                  'Detach policy',
-                  Unlink,
-                  () =>
+                <IconAction
+                  label="Detach policy"
+                  icon={Unlink}
+                  onclick={() =>
                     (detachPolicyTarget = {
                       username: user.username,
                       policyArn: arn,
                       policyName: managedPolicyName(arn),
-                    }),
-                  true,
-                )}
+                    })}
+                  danger
+                />
               </li>
             {/each}
           </ul>
@@ -614,7 +569,7 @@
   {/if}
   {#snippet footer()}
     {#if selectedUser}
-      {@const user = selectedUser}
+      {const user = $derived(selectedUser)}
       <Button variant="destructive" class="mr-auto" onclick={() => (userToDelete = user.username)}>
         <Trash2 />Delete user
       </Button>
@@ -665,9 +620,9 @@
 </Dialog>
 
 <Dialog
-  bind:open={showKeySecretDialog}
+  open={newKeySecret !== null}
   title="New access key"
-  onClose={() => { newKeySecret = null; showKeySecretDialog = false }}
+  onClose={() => (newKeySecret = null)}
 >
   {#if newKeySecret}
     <div class="flex flex-col gap-3">
@@ -687,7 +642,7 @@
     {/if}
     <Button
       disabled={!keySecretAcknowledged}
-      onclick={() => { newKeySecret = null; showKeySecretDialog = false }}
+      onclick={() => (newKeySecret = null)}
     >
       Done
     </Button>
@@ -705,7 +660,7 @@
 {/snippet}
 
 <Dialog
-  bind:open={showPolicyDialog}
+  open={policyEditor !== null}
   title="Inline policy"
   size="lg"
   loading={savePolicyMutation.isPending}
@@ -834,7 +789,7 @@
 />
 
 <Dialog
-  bind:open={showAttachDialog}
+  open={attachPolicyUser !== null}
   title={attachPolicyUser ? `Attach policy to ${attachPolicyUser.username}` : 'Attach policy'}
   loading={attachPolicyMutation.isPending}
   onClose={closeAttachDialog}

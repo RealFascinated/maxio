@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import type { Bucket } from '$lib/api/buckets'
@@ -8,6 +8,7 @@
   import { Callout } from '$lib/components/ui/callout'
   import { Badge } from '$lib/components/ui/badge'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import { Dialog } from '$lib/components/ui/dialog'
   import * as DropdownMenu from '$lib/components/ui/dropdown-menu'
   import { EmptyState } from '$lib/components/ui/empty-state'
@@ -213,25 +214,12 @@
       </div>
     {:else}
       <Table.Root>
-        <Table.Header>
-          {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-            <Table.Row class="hover:bg-transparent">
-              {#each headerGroup.headers as header (header.id)}
-                <Table.Head
-                  class={header.column.id === 'actions'
-                    ? 'w-10'
-                    : rightAligned.has(header.column.id)
-                      ? 'text-right'
-                      : undefined}
-                >
-                  {#if !header.isPlaceholder}
-                    <FlexRender header={header} />
-                  {/if}
-                </Table.Head>
-              {/each}
-            </Table.Row>
-          {/each}
-        </Table.Header>
+        <DataTableHeader
+          {table}
+          headClass={(columnId) =>
+            columnId === 'actions' ? 'w-10' : rightAligned.has(columnId) ? 'text-right' : undefined}
+          rowClass="hover:bg-transparent"
+        />
         <Table.Body>
           {#if bucketsQuery.isPending}
             {#each Array(5) as _, index (index)}
@@ -248,8 +236,8 @@
             {/each}
           {:else}
             {#each table.getRowModel().rows as row (row.id)}
-              {@const bucket = row.original}
-              {@const saved = savedBytes(bucket)}
+              {const bucket = $derived(row.original)}
+              {const saved = $derived(savedBytes(bucket))}
               <Table.Row class="cursor-pointer" onclick={() => goto(routes.bucket(bucket.name))}>
                 <Table.Cell class="font-medium">
                   <a

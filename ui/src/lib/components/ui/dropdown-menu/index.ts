@@ -20,14 +20,4 @@ export {
 	Group,
 	Label,
 	Separator,
-	//
-	Root as DropdownMenu,
-	Trigger as DropdownMenuTrigger,
-	Content as DropdownMenuContent,
-	Item as DropdownMenuItem,
-	RadioGroup as DropdownMenuRadioGroup,
-	RadioItem as DropdownMenuRadioItem,
-	Group as DropdownMenuGroup,
-	Label as DropdownMenuLabel,
-	Separator as DropdownMenuSeparator,
 };

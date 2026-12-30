@@ -1,5 +1,5 @@
 import type { MetricsHistory, MetricsRange, SeriesKey } from '$lib/api/metrics'
-import { formatBytes, formatThroughput } from '$lib/format-bytes'
+import { formatThroughput } from '$lib/format-bytes'
 import { formatLatency } from '$lib/format'
 
 const chart = (slot: number) => `var(--chart-${slot})`
@@ -18,15 +18,6 @@ export const COLORS = {
   palette: [1, 2, 3, 4, 5, 6, 7, 8].map(chart),
 } as const
 
-export const RANGE_LABELS: Record<MetricsRange, string> = {
-  '15m': 'Last 15 minutes',
-  '1h': 'Last hour',
-  '6h': 'Last 6 hours',
-  '24h': 'Last 24 hours',
-  '7d': 'Last 7 days',
-  '30d': 'Last 30 days',
-}
-
 // ---------- value formatters (compact, for axes and tooltips) ----------
 
 export function formatCompact(value: number): string {
@@ -40,7 +31,6 @@ export function formatCompact(value: number): string {
 
 export const formatRate = (value: number) => `${formatCompact(value)}/s`
 export const formatPercent = (value: number) => `${parseFloat(value.toFixed(value < 10 ? 2 : 1))}%`
-export const formatRatio = (value: number) => formatPercent(value * 100)
 
 export function formatBytesPerSec(value: number): string {
   const { value: amount, unit } = formatThroughput(value)
@@ -53,14 +43,10 @@ export function formatSeconds(value: number): string {
   return unit ? `${amount} ${unit}` : amount
 }
 
-export const formatByteValue = formatBytes
-
 // ---------- axis helpers ----------
 
 /** Evenly spaced "nice" values covering [min, max], at most roughly `count` of them. */
 export function niceTicks(min: number, max: number, count = 4): number[] {
-  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1]
-  if (max <= min) max = min + 1
   const rawStep = (max - min) / count
   const magnitude = 10 ** Math.floor(Math.log10(rawStep))
   const residual = rawStep / magnitude
@@ -104,11 +90,8 @@ export function formatAxisTime(ms: number, range: MetricsRange): string {
   const date = new Date(ms)
   const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
   if (range === '15m') return `${clock}:${pad(date.getSeconds())}`
-  if (range === '7d' || range === '30d') {
-    if (date.getHours() === 0 && date.getMinutes() === 0) {
-      return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-    }
-    return clock
+  if ((range === '7d' || range === '30d') && date.getHours() === 0 && date.getMinutes() === 0) {
+    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   }
   return clock
 }
@@ -129,13 +112,30 @@ export function seriesOf(history: MetricsHistory | undefined, key: SeriesKey): (
   return history?.series[key] ?? []
 }
 
+/** Requests/s split by status class, shared by the overview and traffic charts. */
+export function statusSeriesOf(history: MetricsHistory | undefined) {
+  return [
+    { key: '2xx', label: '2xx', color: COLORS.s2xx, values: seriesOf(history, 'req2xx') },
+    { key: '3xx', label: '3xx', color: COLORS.s3xx, values: seriesOf(history, 'req3xx') },
+    { key: '4xx', label: '4xx', color: COLORS.s4xx, values: seriesOf(history, 'req4xx') },
+    { key: '5xx', label: '5xx', color: COLORS.s5xx, values: seriesOf(history, 'req5xx') },
+  ]
+}
+
+/** p50/p95/p99 latency for one request kind (`http`, `read` or `write`). */
+export function latencySeriesOf(history: MetricsHistory | undefined, kind: string) {
+  const valuesOf = (percentile: 'P50' | 'P95' | 'P99') =>
+    seriesOf(history, `${kind}Latency${percentile}` as SeriesKey)
+  return [
+    { key: 'p50', label: 'p50', color: COLORS.p50, values: valuesOf('P50') },
+    { key: 'p95', label: 'p95', color: COLORS.p95, values: valuesOf('P95') },
+    { key: 'p99', label: 'p99', color: COLORS.p99, values: valuesOf('P99') },
+  ]
+}
+
 export function lastValue(values: (number | null)[]): number | null {
   for (let i = values.length - 1; i >= 0; i--) if (values[i] !== null) return values[i]
   return null
-}
-
-export function firstValue(values: (number | null)[]): number | null {
-  return values.find((value) => value !== null) ?? null
 }
 
 export function maxValue(values: (number | null)[]): number {
@@ -146,7 +146,7 @@ export function maxValue(values: (number | null)[]): number {
 
 /** Percent change from the start of the range to its end; `null` when it cannot be computed. */
 export function deltaPercent(values: (number | null)[]): number | null {
-  const start = firstValue(values)
+  const start = values.find((value) => value !== null) ?? null
   const end = lastValue(values)
   if (start === null || end === null || start === 0) return null
   return ((end - start) / Math.abs(start)) * 100

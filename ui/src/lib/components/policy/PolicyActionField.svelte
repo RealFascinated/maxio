@@ -27,7 +27,6 @@
   }
 
   function toggle(action: string) {
-    if (readonly) return
     if (actions.includes(action)) {
       actions = actions.filter((a) => a !== action)
     } else {
@@ -37,14 +36,13 @@
   }
 
   function applyPreset(presetActions: string[]) {
-    if (readonly) return
     actions = [...presetActions]
     onchange?.(actions)
   }
 
   function addCustom() {
     const trimmed = customAction.trim()
-    if (!trimmed || readonly) return
+    if (!trimmed) return
     if (!actions.includes(trimmed)) {
       actions = [...actions, trimmed]
       onchange?.(actions)
@@ -53,7 +51,6 @@
   }
 
   function removeAction(action: string) {
-    if (readonly) return
     actions = actions.filter((a) => a !== action)
     onchange?.(actions)
   }

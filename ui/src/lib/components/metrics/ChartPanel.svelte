@@ -9,6 +9,7 @@
     view: MetricsView
     title: string
     actions?: Snippet
+    class?: string
   }
 
   let { view, title, actions, series, height = 180, class: className, ...chart }: Props = $props()
