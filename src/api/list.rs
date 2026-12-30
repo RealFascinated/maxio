@@ -8,7 +8,7 @@ use axum::{
 
 use super::multipart;
 use crate::api::authz::check_bucket_access;
-use crate::db::repos::{ConsoleListSort, SortOrder};
+use crate::db::repos::{ConsoleListSort, FOLDER_END, SortOrder};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
@@ -65,8 +65,43 @@ impl ListObjectsRequest {
     fn effective_start(&self) -> Option<String> {
         self.continuation_start
             .clone()
-            .or_else(|| self.marker.clone())
+            .or_else(|| {
+                self.marker
+                    .as_deref()
+                    .map(|marker| self.marker_start(marker))
+            })
             .or_else(|| self.start_after.clone())
+    }
+
+    /// Where a V1 marker resumes. A marker naming a folder (the NextMarker S3 hands out) resumes after
+    /// every key under it, the same position a V2 token carries.
+    fn marker_start(&self, marker: &str) -> String {
+        if self.is_folder_key(marker) {
+            format!("{marker}{FOLDER_END}")
+        } else {
+            marker.to_string()
+        }
+    }
+
+    /// The NextMarker a V1 client sees: a folder cursor is shown as the plain folder name.
+    fn v1_next_marker(&self, cursor: String) -> String {
+        if let Some(folder) = cursor
+            .strip_suffix(FOLDER_END)
+            .filter(|folder| self.is_folder_key(folder))
+        {
+            return folder.to_string();
+        }
+        cursor
+    }
+
+    /// True when `key` names a folder under the request prefix: a proper extension of the prefix that
+    /// ends with the grouping delimiter. Only meaningful for delimited listings.
+    fn is_folder_key(&self, key: &str) -> bool {
+        self.grouping_delimiter().is_some_and(|delimiter| {
+            key.len() > self.prefix.len()
+                && key.starts_with(&self.prefix)
+                && key.ends_with(delimiter)
+        })
     }
 
     /// The delimiter that groups keys into common prefixes; `None` for a flat listing.
@@ -308,7 +343,7 @@ fn list_page_to_xml_v1(
         contents,
         common_prefixes,
         is_truncated,
-        next_continuation: next_marker,
+        next_continuation,
     } = page;
 
     let delimiter = req.grouping_delimiter().map(str::to_string);
@@ -317,7 +352,7 @@ fn list_page_to_xml_v1(
         name: bucket.to_string(),
         prefix: req.prefix.clone(),
         marker: req.marker.clone().unwrap_or_default(),
-        next_marker,
+        next_marker: next_continuation.map(|cursor| req.v1_next_marker(cursor)),
         max_keys: req.max_keys as i32,
         is_truncated,
         contents,
