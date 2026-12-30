@@ -191,6 +191,7 @@
   const uploadMutation = createMutation(() => ({
     mutationFn: async (items: { item: UploadItem; file: File }[]) => {
       let uploaded = 0
+      let failed = 0
       for (const { item, file } of items) {
         if (item.status === 'cancelled') continue
         item.status = 'uploading'
@@ -205,17 +206,21 @@
             item.status = 'cancelled'
             continue
           }
+          // A failed file must not leave the rest of the queue stuck in "Queued".
+          console.error('uploadObject failed:', err)
           item.status = 'error'
-          throw err
+          failed++
+          continue
         }
         item.loaded = item.total
         item.status = 'done'
         uploaded++
       }
-      return uploaded
+      return { uploaded, failed }
     },
-    onSuccess: (count) => {
-      if (count > 0) toast.success(count === 1 ? 'File uploaded' : `${count} files uploaded`)
+    onSuccess: ({ uploaded, failed }) => {
+      if (uploaded > 0) toast.success(uploaded === 1 ? 'File uploaded' : `${uploaded} files uploaded`)
+      if (failed > 0) toast.error(failed === 1 ? 'Upload failed' : `${failed} uploads failed`)
       if (fileInput) fileInput.value = ''
       queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
