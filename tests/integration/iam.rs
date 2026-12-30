@@ -1,4 +1,6 @@
 use crate::common::*;
+use maxio::db::repos::IamRepo;
+use maxio::iam::types::{PolicyDocumentRaw, StatementRaw, managed_policy_arn};
 
 #[tokio::test]
 async fn test_iam_create_user_and_access_key() {
@@ -181,4 +183,73 @@ async fn test_iam_non_admin_denied() {
     )
     .await;
     assert_eq!(denied.status(), 403);
+}
+
+#[tokio::test]
+async fn test_list_users_matches_get_user_for_each_user() {
+    let (_postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let repo = IamRepo::new(pool);
+
+    let document = |effect: &str| PolicyDocumentRaw {
+        version: "2012-10-17".into(),
+        statement: vec![StatementRaw {
+            sid: None,
+            effect: effect.into(),
+            action: vec!["s3:GetObject".into()],
+            resource: vec!["*".into()],
+            principal: None,
+            condition: None,
+        }],
+    };
+
+    repo.create_user("zed-no-keys").await.unwrap();
+    repo.add_user_with_keys("mia-one-key", "AKIAONEKEY0000000001", "secret-one")
+        .await
+        .unwrap();
+    repo.create_user("ada-many").await.unwrap();
+    for _ in 0..3 {
+        repo.create_access_key("ada-many").await.unwrap();
+    }
+    repo.put_user_policy("ada-many", "inline-a", document("Allow"))
+        .await
+        .unwrap();
+    repo.put_user_policy("ada-many", "inline-b", document("Deny"))
+        .await
+        .unwrap();
+    repo.create_managed_policy("read-only", document("Allow"))
+        .await
+        .unwrap();
+    repo.create_managed_policy("write-only", document("Allow"))
+        .await
+        .unwrap();
+    repo.attach_user_policy("ada-many", &managed_policy_arn("read-only"))
+        .await
+        .unwrap();
+    repo.attach_user_policy("ada-many", &managed_policy_arn("write-only"))
+        .await
+        .unwrap();
+    repo.attach_user_policy("mia-one-key", &managed_policy_arn("write-only"))
+        .await
+        .unwrap();
+
+    let listed = repo.list_users().await.unwrap();
+    let listed_names: Vec<&str> = listed.iter().map(|user| user.username.as_str()).collect();
+    assert_eq!(listed_names, ["ada-many", "mia-one-key", "zed-no-keys"]);
+    assert_eq!(listed[0].access_keys.len(), 3);
+    assert_eq!(listed[0].inline_policies.len(), 2);
+    assert_eq!(listed[0].attached_policies.len(), 2);
+
+    for user in &listed {
+        let loaded = repo.get_user(&user.username).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(user).unwrap(),
+            serde_json::to_value(&loaded).unwrap(),
+            "list_users record differs from get_user for {}",
+            user.username
+        );
+    }
 }
