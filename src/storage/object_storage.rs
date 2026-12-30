@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 use tokio_util::task::TaskTracker;
 
 use super::blob::{
-    BlobStorage, TempPathGuard, publish_file_over_previous, validate_key, validate_upload_id,
+    BlobStorage, TempPathGuard, canonical_key, is_canonical_key, key_segments,
+    publish_file_over_previous, validate_key, validate_new_key, validate_upload_id,
     verify_folder_marker_body,
 };
 use super::checksum::DeclaredDigests;
@@ -56,11 +57,19 @@ impl KeyLocks {
         }
     }
 
+    /// Hashes the canonical segments of `key`, so every spelling of one file shares a stripe.
+    /// Walks the key without allocating.
     fn stripe(bucket: &str, key: &str) -> usize {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bucket.hash(&mut hasher);
-        key.hash(&mut hasher);
+        for segment in key_segments(key) {
+            hasher.write(b"/");
+            hasher.write(segment.as_bytes());
+        }
+        if key.ends_with('/') {
+            hasher.write(b"/");
+        }
         hasher.finish() as usize % Self::STRIPES
     }
 
@@ -359,11 +368,62 @@ impl ObjectStorage {
             .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
     }
 
+    /// Non-canonical keys among `keys` whose canonical spelling has an objects row. Such a key's
+    /// current file is that row's file, so removing the key must not unlink or overwrite it. Makes
+    /// one metadata query, and none when every key is canonical.
+    async fn keys_shadowed_by_canonical<'a>(
+        &self,
+        bucket: &str,
+        keys: impl Iterator<Item = &'a str>,
+    ) -> Result<HashSet<String>, StorageError> {
+        let (non_canonical_keys, canonical_keys): (Vec<&str>, Vec<String>) = keys
+            .filter(|key| !is_canonical_key(key))
+            .map(|key| (key, canonical_key(key)))
+            .unzip();
+        if canonical_keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let existing: HashSet<String> = self
+            .meta
+            .existing_object_keys(bucket, &canonical_keys)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(non_canonical_keys
+            .into_iter()
+            .zip(canonical_keys)
+            .filter(|(_, canonical)| existing.contains(canonical))
+            .map(|(key, _)| key.to_string())
+            .collect())
+    }
+
+    /// Unlinks the current file of `key`, unless a canonical key with a row owns that file.
+    async fn unlink_current_file(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        if self
+            .keys_shadowed_by_canonical(bucket, std::iter::once(key))
+            .await?
+            .is_empty()
+        {
+            self.blobs.unlink_object(bucket, key).await
+        } else {
+            Ok(())
+        }
+    }
+
     async fn sync_current_blobs_after_version_change(
         &self,
         bucket: &str,
         key: &str,
     ) -> Result<(), StorageError> {
+        // A shadowed key's file belongs to the canonical key; restoring or unlinking it here would
+        // overwrite the canonical object.
+        if !self
+            .keys_shadowed_by_canonical(bucket, std::iter::once(key))
+            .await?
+            .is_empty()
+        {
+            return Ok(());
+        }
         match self.meta.get_object_meta(bucket, key).await {
             Ok(meta) => {
                 if meta.is_delete_marker {
@@ -397,7 +457,7 @@ impl ObjectStorage {
         declared: &DeclaredDigests,
     ) -> Result<PutResult, StorageError> {
         validate_bucket_name(bucket)?;
-        validate_key(key)?;
+        validate_new_key(key)?;
 
         if key.ends_with('/') {
             verify_folder_marker_body(body, checksum, declared).await?;
@@ -529,7 +589,7 @@ impl ObjectStorage {
             };
             self.meta.insert_version(bucket, &marker).await?;
             self.meta.delete_object_meta(bucket, key).await?;
-            self.blobs.unlink_object(bucket, key).await?;
+            self.unlink_current_file(bucket, key).await?;
             return Ok(DeleteResult {
                 version_id: Some(version_id),
                 is_delete_marker: true,
@@ -538,7 +598,7 @@ impl ObjectStorage {
 
         let (meta_result, blob_result) = tokio::join!(
             self.meta.delete_object_meta(bucket, key),
-            self.blobs.unlink_object(bucket, key),
+            self.unlink_current_file(bucket, key),
         );
         meta_result?;
         blob_result?;
@@ -711,8 +771,15 @@ impl ObjectStorage {
         } else {
             let keys: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
             let deleted = self.meta.delete_objects_by_keys(bucket, &keys).await?;
+            let shadowed = self
+                .keys_shadowed_by_canonical(bucket, deleted.iter().map(String::as_str))
+                .await?;
             let deleted_set: HashSet<String> = deleted.into_iter().collect();
-            let to_unlink: Vec<String> = deleted_set.iter().cloned().collect();
+            let to_unlink: Vec<String> = deleted_set
+                .iter()
+                .filter(|key| !shadowed.contains(*key))
+                .cloned()
+                .collect();
             self.blobs
                 .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
                 .await?;
@@ -766,7 +833,7 @@ impl ObjectStorage {
             });
         }
         self.meta.remove_current_object_meta(bucket, key).await?;
-        self.blobs.unlink_object(bucket, key).await?;
+        self.unlink_current_file(bucket, key).await?;
         self.sync_current_blobs_after_version_change(bucket, key)
             .await?;
         Ok(DeleteResult {
@@ -1664,7 +1731,7 @@ impl Storage for ObjectStorage {
         let t = std::time::Instant::now();
         let result = async {
             validate_bucket_name(bucket)?;
-            validate_key(key)?;
+            validate_new_key(key)?;
             let upload_id = uuid::Uuid::new_v4().to_string();
             self.blobs.ensure_upload_dir(bucket, &upload_id).await?;
 
@@ -1980,6 +2047,29 @@ impl Storage for ObjectStorage {
             }
         }
         Ok((total, failed_rules))
+    }
+}
+
+#[cfg(test)]
+mod key_lock_stripe_tests {
+    use super::KeyLocks;
+
+    #[test]
+    fn non_canonical_spellings_share_a_stripe_with_their_canonical_key() {
+        for (spelling, canonical) in [
+            ("a//b", "a/b"),
+            ("a/./b", "a/b"),
+            ("./a/b", "a/b"),
+            ("a/b/.", "a/b"),
+            ("g//", "g/"),
+            ("g/./", "g/"),
+        ] {
+            assert_eq!(
+                KeyLocks::stripe("bucket", spelling),
+                KeyLocks::stripe("bucket", canonical),
+                "{spelling} should lock with {canonical}"
+            );
+        }
     }
 }
 

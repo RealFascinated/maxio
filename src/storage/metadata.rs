@@ -160,6 +160,12 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
     ) -> Result<ObjectMeta, StorageError>;
     async fn delete_object_meta(&self, bucket: &str, key: &str) -> Result<(), StorageError>;
+    /// The subset of `keys` that have a current objects row, read from the database itself.
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError>;
     async fn delete_objects_by_keys(
         &self,
         bucket: &str,
