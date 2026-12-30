@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 
-use crate::db::repos::MetaBlobSource;
+use crate::db::repos::{MetaBlobRef, MetaBlobSource};
 use crate::server::AppState;
 use crate::storage::blob::BlobStorage;
-use crate::storage::orphans::{self, OrphanMetaEntry};
+use crate::storage::orphans;
 
-fn orphan_to_json(entry: &OrphanMetaEntry) -> serde_json::Value {
+fn orphan_to_json(entry: &MetaBlobRef) -> serde_json::Value {
     match &entry.source {
         MetaBlobSource::Current => serde_json::json!({
             "bucket": entry.bucket,
@@ -21,7 +21,7 @@ fn orphan_to_json(entry: &OrphanMetaEntry) -> serde_json::Value {
     }
 }
 
-async fn scan_orphans(state: &AppState) -> Result<Vec<OrphanMetaEntry>, String> {
+async fn scan_orphans(state: &AppState) -> Result<Vec<MetaBlobRef>, String> {
     let blobs = BlobStorage::new(&state.config.data_dir)
         .await
         .map_err(|e| e.to_string())?;
