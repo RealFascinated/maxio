@@ -1,32 +1,14 @@
-import { serializePolicyDocument } from './document'
-import { IDENTITY_READ_WRITE_ACTIONS, objectArn } from './resources'
-import type { PolicyDocument } from './types'
+import { newStatement, serializePolicyDocument } from './document'
+import type { PolicyStatement } from './types'
+
+function wrap(statement: PolicyStatement): string {
+  return serializePolicyDocument({ Version: '2012-10-17', Statement: [statement] }, true)
+}
 
 export function defaultIdentityPolicy(): string {
-  const doc: PolicyDocument = {
-    Version: '2012-10-17',
-    Statement: [
-      {
-        Effect: 'Allow',
-        Action: [...IDENTITY_READ_WRITE_ACTIONS],
-        Resource: [],
-      },
-    ],
-  }
-  return serializePolicyDocument(doc, true)
+  return wrap(newStatement('identity'))
 }
 
 export function defaultBucketPolicy(bucket: string): string {
-  const doc: PolicyDocument = {
-    Version: '2012-10-17',
-    Statement: [
-      {
-        Effect: 'Allow',
-        Principal: '*',
-        Action: ['s3:GetObject'],
-        Resource: [objectArn(bucket)],
-      },
-    ],
-  }
-  return serializePolicyDocument(doc, true)
+  return wrap(newStatement('bucket', bucket))
 }

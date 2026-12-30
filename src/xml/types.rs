@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
-#[serde(rename = "ListAllMyBucketsResult")]
 pub struct ListAllMyBucketsResult {
     #[serde(rename = "Owner")]
     pub owner: Owner,
@@ -19,7 +18,7 @@ pub struct Owner {
 
 #[derive(Serialize)]
 pub struct Buckets {
-    #[serde(rename = "Bucket", default)]
+    #[serde(rename = "Bucket")]
     pub bucket: Vec<BucketEntry>,
 }
 
@@ -32,7 +31,6 @@ pub struct BucketEntry {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "ListBucketResult")]
 pub struct ListBucketResult {
     #[serde(rename = "Name")]
     pub name: String,
@@ -105,7 +103,6 @@ pub struct ListBucketResultV1 {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "InitiateMultipartUploadResult")]
 pub struct InitiateMultipartUploadResult {
     #[serde(rename = "Bucket")]
     pub bucket: String,
@@ -116,7 +113,6 @@ pub struct InitiateMultipartUploadResult {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "CompleteMultipartUploadResult")]
 pub struct CompleteMultipartUploadResult {
     #[serde(rename = "Location")]
     pub location: String,
@@ -141,7 +137,6 @@ pub struct PartEntry {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "ListPartsResult")]
 pub struct ListPartsResult {
     #[serde(rename = "Bucket")]
     pub bucket: String,
@@ -160,7 +155,7 @@ pub struct ListPartsResult {
     pub max_parts: Option<i32>,
     #[serde(rename = "IsTruncated")]
     pub is_truncated: bool,
-    #[serde(rename = "Part", default)]
+    #[serde(rename = "Part")]
     pub parts: Vec<PartEntry>,
 }
 
@@ -175,7 +170,6 @@ pub struct MultipartUploadEntry {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "ListMultipartUploadsResult")]
 pub struct ListMultipartUploadsResult {
     #[serde(rename = "Bucket")]
     pub bucket: String,
@@ -195,13 +189,12 @@ pub struct ListMultipartUploadsResult {
     pub max_uploads: Option<i32>,
     #[serde(rename = "IsTruncated")]
     pub is_truncated: bool,
-    #[serde(rename = "Upload", default)]
+    #[serde(rename = "Upload")]
     pub uploads: Vec<MultipartUploadEntry>,
 }
 
 /// Used both to render GetObjectTagging responses and to parse PutObjectTagging request bodies.
 #[derive(Serialize, Deserialize)]
-#[serde(rename = "Tagging")]
 pub struct Tagging {
     #[serde(rename = "TagSet")]
     pub tag_set: TagSet,
@@ -272,7 +265,6 @@ pub struct CompletePartEntry {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "CopyObjectResult")]
 pub struct CopyObjectResult {
     #[serde(rename = "ETag")]
     pub etag: String,
@@ -281,7 +273,6 @@ pub struct CopyObjectResult {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "CopyPartResult")]
 pub struct CopyPartResult {
     #[serde(rename = "ETag")]
     pub etag: String,
@@ -290,14 +281,12 @@ pub struct CopyPartResult {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "VersioningConfiguration")]
 pub struct VersioningConfiguration {
     #[serde(rename = "Status", skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }
 
 #[derive(Serialize)]
-#[serde(rename = "ListVersionsResult")]
 pub struct ListVersionsResult {
     #[serde(rename = "Name")]
     pub name: String,
@@ -384,7 +373,6 @@ pub struct CorsRuleXml {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(rename = "LifecycleConfiguration")]
 pub struct LifecycleConfiguration {
     #[serde(rename = "Rule", default)]
     pub rules: Vec<LifecycleRuleXml>,
@@ -435,7 +423,6 @@ pub struct NoncurrentVersionExpirationXml {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(rename = "AccessControlPolicy")]
 pub struct AccessControlPolicy {
     #[serde(rename = "Owner")]
     pub owner: OwnerXml,
@@ -478,7 +465,6 @@ pub struct GranteeXml {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-#[serde(rename = "PolicyStatus")]
 pub struct PolicyStatus {
     #[serde(rename = "IsPublic")]
     pub is_public: bool,

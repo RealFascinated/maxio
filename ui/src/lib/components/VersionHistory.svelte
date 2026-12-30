@@ -1,13 +1,14 @@
 <script lang="ts">
   import { createMutation, createQuery } from '@tanstack/svelte-query'
-  import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
+  import { createColumnHelper, createTable } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
   import type { Version } from '$lib/api/versions'
-  import { Button } from '$lib/components/ui/button'
   import { Callout } from '$lib/components/ui/callout'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
+  import { DataTableHeader } from '$lib/components/ui/data-table'
   import { EmptyState } from '$lib/components/ui/empty-state'
+  import { IconAction } from '$lib/components/ui/icon-action'
   import { Skeleton } from '$lib/components/ui/skeleton'
   import { Tag } from '$lib/components/ui/tag'
   import * as Tooltip from '$lib/components/ui/tooltip'
@@ -15,7 +16,8 @@
   import Trash2 from 'lucide-svelte/icons/trash-2'
   import { versionKeys } from '$lib/api/keys'
   import { deleteVersion as deleteVersionApi, listVersions } from '$lib/api/versions'
-  import { ApiError, encodeObjectKey } from '$lib/api/http'
+  import { downloadUrl } from '$lib/api/objects'
+  import { ApiError } from '$lib/api/http'
   import { isSessionExpiredError } from '$lib/api/session'
   import { queryClient } from '$lib/query/client'
   import { formatBytes } from '$lib/format-bytes'
@@ -77,10 +79,7 @@
   }
 
   function downloadVersion(versionId: string) {
-    window.open(
-      `/api/buckets/${encodeURIComponent(bucket)}/objects/${encodeObjectKey(objectKey)}?versionId=${encodeURIComponent(versionId)}&download=1`,
-      '_blank'
-    )
+    window.open(downloadUrl(bucket, objectKey, versionId), '_blank')
   }
 </script>
 
@@ -101,28 +100,14 @@
 {:else}
   <div class="[&_[data-slot=table-container]]:rounded-none [&_[data-slot=table-container]]:border-0 [&_[data-slot=table-container]]:bg-transparent">
   <Table.Root class="text-xs">
-    <Table.Header>
-      {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
-        <Table.Row>
-          {#each headerGroup.headers as header (header.id)}
-            <Table.Head
-              class={header.column.id === 'actions'
-                ? 'w-14 px-1'
-                : header.column.id === 'size'
-                  ? 'px-1.5 text-right'
-                  : 'px-1.5'}
-            >
-              {#if !header.isPlaceholder}
-                <FlexRender header={header} />
-              {/if}
-            </Table.Head>
-          {/each}
-        </Table.Row>
-      {/each}
-    </Table.Header>
+    <DataTableHeader
+      {table}
+      headClass={(columnId) =>
+        columnId === 'actions' ? 'w-14 px-1' : columnId === 'size' ? 'px-1.5 text-right' : 'px-1.5'}
+    />
     <Table.Body>
       {#each table.getRowModel().rows as row (row.id)}
-        {@const version = row.original}
+        {const version = $derived(row.original)}
         <Table.Row class={version.isDeleteMarker ? 'text-muted-foreground' : ''}>
           <Table.Cell class="px-1.5 font-mono">
             <span class="inline-flex items-center gap-1.5">
@@ -149,40 +134,18 @@
           <Table.Cell class="px-1">
             <div class="flex items-center justify-end">
               {#if !version.isDeleteMarker && version.versionId}
-                <Tooltip.Root>
-                  <Tooltip.Trigger>
-                    {#snippet child({ props })}
-                      <Button
-                        {...props}
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Download version"
-                        onclick={() => downloadVersion(version.versionId!)}
-                      >
-                        <Download />
-                      </Button>
-                    {/snippet}
-                  </Tooltip.Trigger>
-                  <Tooltip.Content>Download version</Tooltip.Content>
-                </Tooltip.Root>
+                <IconAction
+                  label="Download version"
+                  icon={Download}
+                  onclick={() => downloadVersion(version.versionId!)}
+                />
               {/if}
               {#if version.versionId}
-                <Tooltip.Root>
-                  <Tooltip.Trigger>
-                    {#snippet child({ props })}
-                      <Button
-                        {...props}
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Delete version"
-                        onclick={() => (versionToDelete = version.versionId)}
-                      >
-                        <Trash2 />
-                      </Button>
-                    {/snippet}
-                  </Tooltip.Trigger>
-                  <Tooltip.Content>Delete version</Tooltip.Content>
-                </Tooltip.Root>
+                <IconAction
+                  label="Delete version"
+                  icon={Trash2}
+                  onclick={() => (versionToDelete = version.versionId)}
+                />
               {/if}
             </div>
           </Table.Cell>

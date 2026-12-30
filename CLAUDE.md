@@ -139,8 +139,7 @@ cargo build --release
 
 **Prerequisites**: `libpq` dev package for building (`postgresql-libs` on Arch, `libpq-dev` on Debian).
 
-Environment variables: `MAXIO_DATABASE_URL` (required), `MAXIO_PORT`, `MAXIO_ADDRESS`, `MAXIO_DATA_DIR`, `MAXIO_ACCESS_KEY` (aliases: `MINIO_ROOT_USER`, `MINIO_ACCESS_KEY`), `MAXIO_SECRET_KEY` (aliases: `MINIO_ROOT_PASSWORD`, `MINIO_SECRET_KEY`), `MAXIO_REGION` (aliases: `MINIO_REGION_NAME`, `MINIO_REGION`)
-
+Environment variables: `MAXIO_DATABASE_URL` (required), `MAXIO_PORT`, `MAXIO_ADDRESS`, `MAXIO_DATA_DIR`, `MAXIO_ACCESS_KEY` (aliases: `MINIO_ROOT_USER`, `MINIO_ACCESS_KEY`), `MAXIO_SECRET_KEY` (aliases: `MINIO_ROOT_PASSWORD`, `MINIO_SECRET_KEY`)
 **Docker Compose** (Postgres + MaxIO): `docker compose up -d`
 
 ## Production Build

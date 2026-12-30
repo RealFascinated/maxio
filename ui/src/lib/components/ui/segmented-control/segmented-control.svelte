@@ -42,7 +42,7 @@
 	class={cn("inline-flex items-center gap-px rounded-control border border-border-strong bg-inset p-0.5", className)}
 >
 	{#each options as option (option.value)}
-		{@const Icon = option.icon}
+		{const Icon = $derived(option.icon)}
 		<button
 			type="button"
 			aria-pressed={option.value === value}

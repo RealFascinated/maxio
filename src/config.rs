@@ -16,10 +16,6 @@ fn default_secret_key() -> String {
         .unwrap_or_else(|| "maxioadmin".to_string())
 }
 
-fn default_default_buckets() -> Option<String> {
-    first_env_value(&["MINIO_DEFAULT_BUCKETS"])
-}
-
 #[derive(Args, Debug, Clone)]
 pub struct Config {
     /// Port to listen on
@@ -56,7 +52,7 @@ pub struct Config {
 
     /// Comma-separated list of bucket names to create on first boot
     /// (MAXIO_DEFAULT_BUCKETS, MINIO_DEFAULT_BUCKETS)
-    #[arg(long, env = "MAXIO_DEFAULT_BUCKETS", default_value_t = default_default_buckets().unwrap_or_default())]
+    #[arg(long, env = "MAXIO_DEFAULT_BUCKETS", default_value_t = first_env_value(&["MINIO_DEFAULT_BUCKETS"]).unwrap_or_default())]
     pub default_buckets: String,
 
     /// Max request body size for console JSON/form API routes, in bytes. Object uploads are streaming and not covered by this limit.

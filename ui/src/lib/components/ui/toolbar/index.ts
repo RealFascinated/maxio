@@ -1,3 +1,1 @@
-import Root from "./toolbar.svelte";
-
-export { Root, Root as Toolbar };
+export { default as Toolbar } from "./toolbar.svelte";
