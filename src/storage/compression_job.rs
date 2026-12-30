@@ -89,7 +89,7 @@ impl CompressionEstimate {
 use futures::StreamExt;
 use tokio::io::AsyncReadExt;
 
-use super::blob::BlobStorage;
+use super::blob::{BlobStorage, TempPathGuard, is_canonical_key};
 use super::compression;
 use super::object_storage::ObjectStorage;
 use super::{ObjectMeta, StorageError, validate_bucket_name};
@@ -99,59 +99,100 @@ const ESTIMATE_BYTES_PER_OBJECT: u64 = 1024 * 1024;
 const ESTIMATE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const ESTIMATE_CONCURRENCY: usize = 8;
 
+/// Rows with a non-canonical key (`a//b`, from before such keys were refused) are left alone: they
+/// share their file with the canonical key, whose writes neither change this row nor take its lock.
 fn is_rewritable(meta: &ObjectMeta) -> bool {
     !meta.is_delete_marker
+        && is_canonical_key(&meta.key)
         && meta.compressed_size.is_none()
         && meta.size >= MIN_REWRITE_SIZE as u64
         && !meta.key.ends_with('/')
         && !compression::is_already_compressed(&meta.key)
 }
 
+/// Keeps a metadata read only if the row can still be rewritten. A row that is gone or no longer
+/// rewritable reads as `None`, so the job skips it.
+fn rewritable_or_none(
+    read: Result<ObjectMeta, StorageError>,
+) -> Result<Option<ObjectMeta>, StorageError> {
+    match read {
+        Ok(meta) if is_rewritable(&meta) => Ok(Some(meta)),
+        Ok(_) | Err(StorageError::NotFound(_) | StorageError::VersionNotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `current` is still the row the job started from. Every write that changes the stored
+/// file also changes one of these fields.
+fn is_same_object(current: &ObjectMeta, original: &ObjectMeta) -> bool {
+    current.etag == original.etag
+        && current.last_modified == original.last_modified
+        && current.size == original.size
+        && current.version_id == original.version_id
+}
+
 impl ObjectStorage {
-    /// Compresses one current object in place. The key stays locked from the metadata read
-    /// to the file swap, so no writer can change the object in between.
+    /// Compresses one current object in place. The key lock covers only the metadata read and the
+    /// source open, and then the swap: the compression itself runs unlocked, so writers and bulk
+    /// deletes on the key never wait for it. The source stays readable through its open handle
+    /// even if the file is replaced meanwhile. The swap re-reads the row under the lock and skips
+    /// the rewrite if the object changed or went away.
     pub(super) async fn compress_object_inner(
         &self,
         bucket: &str,
         key: &str,
     ) -> Result<CompressOutcome, StorageError> {
-        let _key_guard = self.key_locks.lock(bucket, key).await;
-        let meta = match self.meta.get_object_meta(bucket, key).await {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound(_)) => return Ok(CompressOutcome::Skipped),
-            Err(e) => return Err(e),
+        let (meta, source) = {
+            let _key_guard = self.key_locks.lock(bucket, key).await;
+            let Some(meta) = rewritable_or_none(self.meta.get_object_meta(bucket, key).await)?
+            else {
+                return Ok(CompressOutcome::Skipped);
+            };
+            let versioned = self.bucket_is_versioned(bucket).await?;
+            let source = self
+                .blobs
+                .open_object(bucket, key, &meta, versioned)
+                .await?;
+            (meta, source)
         };
-        if !is_rewritable(&meta) {
-            return Ok(CompressOutcome::Skipped);
-        }
-
-        let versioned = self.bucket_is_versioned(bucket).await?;
-        let source = self
-            .blobs
-            .open_object(bucket, key, &meta, versioned)
-            .await?;
         let final_path = self.blobs.object_write_path(bucket, key)?;
-        let Some(temp) = self
+        let temp = match self
             .blobs
             .compress_to_temp(bucket, self.blobs.write_buckets_dir()?, source, meta.size)
-            .await?
-        else {
-            return Ok(CompressOutcome::Skipped);
+            .await
+        {
+            Ok(Some(temp)) => temp,
+            Ok(None) => return Ok(CompressOutcome::Skipped),
+            Err(error) => {
+                // A read can fail because the object was rewritten or deleted under it. Only a
+                // still-unchanged object reports the error.
+                let _key_guard = self.key_locks.lock(bucket, key).await;
+                let current = rewritable_or_none(self.meta.get_object_meta(bucket, key).await)?;
+                return match current {
+                    Some(current) if is_same_object(&current, &meta) => Err(error),
+                    _ => Ok(CompressOutcome::Skipped),
+                };
+            }
         };
+        // Removes the temp file on every return below, including when this task is cancelled
+        // while it waits for the key lock. Disarmed once the file has been published.
+        let mut temp_guard = TempPathGuard::new(temp.tmp_path.clone());
 
+        let _key_guard = self.key_locks.lock(bucket, key).await;
+        let current = rewritable_or_none(self.meta.get_object_meta(bucket, key).await)?;
+        if !current.is_some_and(|current| is_same_object(&current, &meta)) {
+            return Ok(CompressOutcome::Skipped);
+        }
         // The size is recorded first: until the swap lands, readers accept either file length.
         let recorded = self
             .meta
             .set_object_compressed_size(bucket, key, &meta.etag, temp.stored_size)
             .await;
         if !matches!(recorded, Ok(true)) {
-            let _ = BlobStorage::remove_published_payload(&temp.tmp_path).await;
             return recorded.map(|_| CompressOutcome::Skipped);
         }
-        if let Err(e) = BlobStorage::publish_temp_payload(&temp.tmp_path, &final_path).await {
-            let _ = BlobStorage::remove_published_payload(&temp.tmp_path).await;
-            return Err(e);
-        }
+        BlobStorage::publish_temp_payload(&temp.tmp_path, &final_path).await?;
+        temp_guard.disarm();
         self.blobs
             .complete_object_write(bucket, key, &final_path, temp.stored_size)
             .await;
@@ -161,59 +202,77 @@ impl ObjectStorage {
         })
     }
 
-    /// Compresses one stored version in place; see [`Self::compress_object`].
+    /// Compresses one stored version in place; the locking and the swap re-check follow
+    /// [`Self::compress_object_inner`].
     pub(super) async fn compress_version_inner(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
     ) -> Result<CompressOutcome, StorageError> {
-        let _key_guard = self.key_locks.lock(bucket, key).await;
-        let meta = match self
-            .meta
-            .get_object_version_meta(bucket, key, version_id)
-            .await
-        {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound(_) | StorageError::VersionNotFound(_)) => {
+        let (meta, source) = {
+            let _key_guard = self.key_locks.lock(bucket, key).await;
+            let Some(meta) = rewritable_or_none(
+                self.meta
+                    .get_object_version_meta(bucket, key, version_id)
+                    .await,
+            )?
+            else {
+                return Ok(CompressOutcome::Skipped);
+            };
+            // A null that is still the current object has no version file; the object phase owns it.
+            if meta.version_id.is_none() {
                 return Ok(CompressOutcome::Skipped);
             }
-            Err(e) => return Err(e),
+            let source = self
+                .blobs
+                .open_version(bucket, key, &meta.version_file_id(), &meta)
+                .await?;
+            (meta, source)
         };
-        // A null that is still the current object has no version file; the object phase owns it.
-        if meta.version_id.is_none() {
-            return Ok(CompressOutcome::Skipped);
-        }
-        if !is_rewritable(&meta) {
-            return Ok(CompressOutcome::Skipped);
-        }
-
-        let file_id = meta.version_file_id();
-        let source = self
+        let final_path = self
             .blobs
-            .open_version(bucket, key, &file_id, &meta)
-            .await?;
-        let final_path = self.blobs.version_data_path(bucket, key, &file_id);
-        let Some(temp) = self
+            .version_data_path(bucket, key, &meta.version_file_id());
+        let temp = match self
             .blobs
             .compress_to_temp(bucket, &self.blobs.buckets_dir, source, meta.size)
-            .await?
-        else {
-            return Ok(CompressOutcome::Skipped);
+            .await
+        {
+            Ok(Some(temp)) => temp,
+            Ok(None) => return Ok(CompressOutcome::Skipped),
+            Err(error) => {
+                let _key_guard = self.key_locks.lock(bucket, key).await;
+                let current = rewritable_or_none(
+                    self.meta
+                        .get_object_version_meta(bucket, key, version_id)
+                        .await,
+                )?;
+                return match current {
+                    Some(current) if is_same_object(&current, &meta) => Err(error),
+                    _ => Ok(CompressOutcome::Skipped),
+                };
+            }
         };
+        let mut temp_guard = TempPathGuard::new(temp.tmp_path.clone());
 
+        let _key_guard = self.key_locks.lock(bucket, key).await;
+        let current = rewritable_or_none(
+            self.meta
+                .get_object_version_meta(bucket, key, version_id)
+                .await,
+        )?;
+        if !current.is_some_and(|current| is_same_object(&current, &meta)) {
+            return Ok(CompressOutcome::Skipped);
+        }
         let recorded = self
             .meta
             .set_version_compressed_size(bucket, key, version_id, &meta.etag, temp.stored_size)
             .await;
         if !matches!(recorded, Ok(true)) {
-            let _ = BlobStorage::remove_published_payload(&temp.tmp_path).await;
             return recorded.map(|_| CompressOutcome::Skipped);
         }
-        if let Err(e) = BlobStorage::publish_temp_payload(&temp.tmp_path, &final_path).await {
-            let _ = BlobStorage::remove_published_payload(&temp.tmp_path).await;
-            return Err(e);
-        }
+        BlobStorage::publish_temp_payload(&temp.tmp_path, &final_path).await?;
+        temp_guard.disarm();
         Ok(CompressOutcome::Compressed {
             before: meta.size,
             after: temp.stored_size,

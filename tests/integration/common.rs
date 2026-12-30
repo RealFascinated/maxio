@@ -193,7 +193,7 @@ pub async fn start_server_with_metadata() -> (ServerHandle, Arc<dyn Storage>, Ar
     let state = test_app_state(Arc::clone(&storage), Arc::new(config)).await;
 
     let app = server::build_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = server::bind_nodelay_listener("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{}", addr);
 
