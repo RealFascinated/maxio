@@ -28,7 +28,7 @@ pub use versions::*;
 use crate::db::{BucketCache, CachedBucketEntry, DbPool};
 use crate::iam::Acl;
 use crate::iam::acl::{AclGrant, AclPermission, Grantee};
-use crate::storage::StorageError;
+use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::{DateTime, Utc};
 use diesel_async::AsyncPgConnection;
 use uuid::Uuid;
@@ -154,6 +154,35 @@ pub(crate) fn grants_to_acl(
         owner_display_name: owner_display_name.to_string(),
         grants,
     })
+}
+
+/// Fills an object's tags, ACL and checksum from the rows read alongside its `objects` row. `meta`
+/// must already hold that row's fields, since the ACL is built with its owner.
+pub(crate) fn apply_side_tables(
+    meta: &mut ObjectMeta,
+    tags: Vec<(String, String)>,
+    acl_rows: Vec<AclGrantRow>,
+    checksum: Option<(String, String)>,
+) -> Result<(), StorageError> {
+    meta.acl = if acl_rows.is_empty() {
+        None
+    } else {
+        Some(grants_to_acl(
+            &meta.owner_id,
+            &meta.owner_display_name,
+            &acl_rows,
+        )?)
+    };
+    meta.tags = if tags.is_empty() {
+        None
+    } else {
+        Some(tags.into_iter().collect())
+    };
+    (meta.checksum_algorithm, meta.checksum_value) = match checksum {
+        Some((algorithm, value)) => (ChecksumAlgorithm::from_header_str(&algorithm), Some(value)),
+        None => (None, None),
+    };
+    Ok(())
 }
 
 pub(crate) fn part_sizes_to_db(sizes: Option<&[u64]>) -> Option<Vec<i64>> {

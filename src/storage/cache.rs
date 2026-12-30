@@ -190,12 +190,10 @@ impl CacheLayer {
             // reconcile with the filesystem in the background so PUTs and writeback
             // flush are not blocked for minutes on large caches (596k+ entries).
             layer.index_saved_at = Some(saved_at);
-            layer.apply_index(entries, dirty).await;
+            layer.state.apply_bulk(&entries, &dirty);
             layer.index_loaded.store(true, Ordering::Release);
             layer.scan_complete.store(true, Ordering::Release);
-            layer.scan_ready.notify_waiters();
             layer.dirty_scan_complete.store(true, Ordering::Release);
-            layer.dirty_scan_ready.notify_waiters();
             tracing::info!(
                 entries = layer.state.entry_count(),
                 dirty = layer.state.dirty_count(),
@@ -236,10 +234,6 @@ impl CacheLayer {
                 Ok(None)
             }
         }
-    }
-
-    async fn apply_index(&self, entries: Vec<(String, String, u64)>, dirty: HashSet<ObjectKey>) {
-        self.state.apply_bulk(&entries, &dirty);
     }
 
     /// Saves the LRU index. Does nothing until the startup scan has found the unflushed files:
@@ -418,14 +412,6 @@ impl CacheLayer {
             tracing::warn!("cache: index save after merge: {e}");
         }
         self.merge_scan_complete.store(true, Ordering::Release);
-        // Index load already seeded the dirty set; per-object flush reconciles with
-        // the data directory. Re-scanning every key here blocks on hundreds of
-        // thousands of stat calls against a slow data volume.
-        if self.writeback && !self.index_loaded.load(Ordering::Acquire) {
-            self.scan_dirty_entries().await;
-        }
-        self.dirty_scan_complete.store(true, Ordering::Release);
-        self.dirty_scan_ready.notify_waiters();
     }
 
     /// Sets the row source for flush checks. Only the first call takes effect.
@@ -457,12 +443,7 @@ impl CacheLayer {
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
-        if key.ends_with('/') {
-            let dir = key.trim_end_matches('/');
-            self.buckets_dir.join(bucket).join(dir).join(".folder")
-        } else {
-            self.buckets_dir.join(bucket).join(key)
-        }
+        super::blob::object_path_in(&self.buckets_dir, bucket, key)
     }
 
     async fn scan_lru_entries(&self) -> Result<Vec<ScannedFile>, anyhow::Error> {
@@ -1070,21 +1051,17 @@ impl CacheLayer {
         }
 
         let elapsed = start.elapsed();
+        self.writeback_halted.store(had_failure, Ordering::Relaxed);
+        if let Some(m) = &self.metrics {
+            m.record_cache_flush(cache_name::OBJECT_DISK, !had_failure, flushed_bytes, elapsed);
+        }
         if had_failure {
-            self.writeback_halted.store(true, Ordering::Relaxed);
-            if let Some(m) = &self.metrics {
-                m.record_cache_flush(cache_name::OBJECT_DISK, false, flushed_bytes, elapsed);
-            }
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "writeback flush failed",
             )));
         }
 
-        self.writeback_halted.store(false, Ordering::Relaxed);
-        if let Some(m) = &self.metrics {
-            m.record_cache_flush(cache_name::OBJECT_DISK, true, flushed_bytes, elapsed);
-        }
         tracing::info!(
             flushed_objects,
             flushed_bytes,
@@ -1103,7 +1080,6 @@ impl CacheLayer {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            self.sync_gauges().await;
             loop {
                 ticker.tick().await;
                 self.sync_gauges().await;
@@ -1344,10 +1320,6 @@ fn scan_buckets_sync(buckets_dir: &Path) -> io::Result<Vec<ScannedFile>> {
         Err(e) => return Err(e),
     };
 
-    if bucket_dirs.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for bucket_dir in bucket_dirs {
@@ -1528,12 +1500,6 @@ fn read_string(data: &[u8], offset: &mut usize, max_len: usize) -> io::Result<St
         let bytes = read_bytes(data, offset, 4)?;
         u32::from_le_bytes(bytes.try_into().unwrap()) as usize
     };
-    if len > max_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cache index string length out of range",
-        ));
-    }
     let value = read_bytes(data, offset, len)?;
     String::from_utf8(value.to_vec()).map_err(|_| {
         io::Error::new(
