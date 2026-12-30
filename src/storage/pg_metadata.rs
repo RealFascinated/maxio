@@ -9,6 +9,7 @@ use crate::db::repos::{self, PutBucketContext};
 use crate::db::{DbContext, DbPool};
 use crate::metrics::MetricsRegistry;
 
+use super::VersioningState;
 use super::metadata::MetadataStore;
 use super::traits::ListPage;
 use super::{
@@ -690,6 +691,31 @@ impl MetadataStore for PgMetadataStore {
             self,
             "commit_key_write",
             repos::commit_key_write(&self.ctx, bucket, write).await
+        )
+    }
+
+    async fn get_replaced_entries_batch(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, repos::ReplacedEntries>, StorageError> {
+        meta_op!(
+            self,
+            "get_replaced_entries_batch",
+            repos::get_replaced_entries_batch(&self.ctx, bucket, keys).await
+        )
+    }
+
+    async fn commit_delete_markers(
+        &self,
+        bucket: &str,
+        markers: &[ObjectMeta],
+        versioning: VersioningState,
+    ) -> Result<(), StorageError> {
+        meta_op!(
+            self,
+            "commit_delete_markers",
+            repos::commit_delete_markers(&self.ctx, bucket, markers, versioning).await
         )
     }
 

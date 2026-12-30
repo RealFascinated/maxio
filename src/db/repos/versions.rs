@@ -5,7 +5,7 @@ use crate::db::schema::{
     object_version_acl_grants, object_version_checksums, object_version_tags, object_versions,
     objects,
 };
-use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
+use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError, VersioningState};
 use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
 use diesel::pg::Pg;
@@ -185,16 +185,16 @@ async fn insert_version_row(
     Ok(row_id)
 }
 
-/// Clears the current flag on the key's version rows. The `objects` row is not touched.
+/// Clears the current flag on the version rows of `keys`. The `objects` rows are not touched.
 async fn demote_current_entries(
     conn: &mut AsyncPgConnection,
     bucket_id: Uuid,
-    key: &str,
+    keys: Vec<&str>,
 ) -> Result<(), StorageError> {
     ExecuteDsl::execute(
         DemoteCurrentEntries {
             bucket_id,
-            key,
+            keys,
             noncurrent_since: Utc::now(),
         },
         conn,
@@ -210,7 +210,7 @@ async fn demote_current_entries(
 #[derive(diesel::QueryId)]
 struct DemoteCurrentEntries<'a> {
     bucket_id: Uuid,
-    key: &'a str,
+    keys: Vec<&'a str>,
     noncurrent_since: DateTime<Utc>,
 }
 
@@ -221,9 +221,9 @@ impl QueryFragment<Pg> for DemoteCurrentEntries<'_> {
         pass.push_bind_param::<Timestamptz, _>(&self.noncurrent_since)?;
         pass.push_sql(" WHERE bucket_id = ");
         pass.push_bind_param::<SqlUuid, _>(&self.bucket_id)?;
-        pass.push_sql(" AND key = ");
-        pass.push_bind_param::<Text, _>(&self.key)?;
-        pass.push_sql(" AND is_current = TRUE");
+        pass.push_sql(" AND key = ANY(");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(") AND is_current = TRUE");
         Ok(())
     }
 }
@@ -336,7 +336,7 @@ pub async fn commit_key_write(
                     if let Some(row) = current.filter(|row| row.version_id.is_none()) {
                         demote_null_object(conn, bucket_id, row).await?;
                     }
-                    demote_current_entries(conn, bucket_id, key).await?;
+                    demote_current_entries(conn, bucket_id, vec![key]).await?;
                     insert_version_row(conn, bucket_id, meta, version_id, true, None).await?;
                     if meta.is_delete_marker {
                         clear_object_row(conn, bucket_id, key).await?;
@@ -355,7 +355,7 @@ pub async fn commit_key_write(
                 KeyWrite::NullObject(meta) => {
                     let removed_null_version =
                         delete_null_version_row(conn, bucket_id, key).await?;
-                    demote_current_entries(conn, bucket_id, key).await?;
+                    demote_current_entries(conn, bucket_id, vec![key]).await?;
                     let last_modified = parse_ts(&meta.last_modified)?;
                     upsert_object_in_transaction(conn, bucket_id, meta, last_modified)
                         .await
@@ -368,7 +368,7 @@ pub async fn commit_key_write(
                 KeyWrite::NullDeleteMarker(meta) => {
                     let removed_null_version =
                         delete_null_version_row(conn, bucket_id, key).await?;
-                    demote_current_entries(conn, bucket_id, key).await?;
+                    demote_current_entries(conn, bucket_id, vec![key]).await?;
                     clear_object_row(conn, bucket_id, key).await?;
                     let last_modified = parse_ts(&meta.last_modified)?;
                     let null_order = null_order_for(last_modified);
@@ -386,6 +386,217 @@ pub async fn commit_key_write(
 
     apply_read_cache_updates(ctx, bucket_name, updates);
     Ok(outcome)
+}
+
+/// A delete marker row for `commit_delete_markers`.
+#[derive(Insertable)]
+#[diesel(table_name = object_versions)]
+struct NewDeleteMarker<'a> {
+    id: Uuid,
+    bucket_id: Uuid,
+    key: &'a str,
+    version_id: &'a str,
+    size: i64,
+    etag: &'static str,
+    content_type: &'static str,
+    last_modified: DateTime<Utc>,
+    owner_id: &'a str,
+    owner_display_name: &'a str,
+    is_delete_marker: bool,
+    is_folder_marker: bool,
+    is_current: bool,
+    null_order: Option<String>,
+}
+
+/// Writes one delete marker per key of a DeleteObjects batch, in one transaction: the batch form
+/// of the marker branches of `commit_key_write`. `markers` are sorted by key with unique keys, and
+/// each carries its version id and `last_modified`. Enabled buckets keep each key's null version,
+/// first moving a current null object to a `null` row. Suspended buckets replace each key's null
+/// version with the `null` marker. Callers pass a non-empty batch of an enabled or suspended bucket.
+pub async fn commit_delete_markers(
+    ctx: &DbContext,
+    bucket_name: &str,
+    markers: &[ObjectMeta],
+    versioning: VersioningState,
+) -> Result<(), StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    let mut rows = Vec::with_capacity(markers.len());
+    for marker in markers {
+        let version_id = marker
+            .version_id
+            .as_deref()
+            .ok_or_else(|| db_err("delete marker requires version_id"))?;
+        let last_modified = parse_ts(&marker.last_modified)?;
+        rows.push(NewDeleteMarker {
+            id: Uuid::new_v4(),
+            bucket_id,
+            key: &marker.key,
+            version_id,
+            size: 0,
+            etag: "",
+            content_type: "",
+            last_modified,
+            owner_id: &marker.owner_id,
+            owner_display_name: &marker.owner_display_name,
+            is_delete_marker: true,
+            is_folder_marker: marker.key.ends_with('/'),
+            is_current: true,
+            null_order: (version_id == "null").then(|| null_order_for(last_modified)),
+        });
+    }
+    let keys: Vec<&str> = markers.iter().map(|marker| marker.key.as_str()).collect();
+    let now = Utc::now();
+
+    conn.transaction::<_, StorageError, _>(async |conn| {
+        lock_keys(conn, bucket_id, keys.clone()).await?;
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .filter(objects::key.eq_any(&keys))
+            .order(objects::key.asc())
+            .for_update()
+            .select(objects::key)
+            .load::<String>(conn)
+            .await
+            .map_err(db_err)?;
+
+        match versioning {
+            VersioningState::Enabled => {
+                ExecuteDsl::execute(
+                    DropShadowedNullRows {
+                        bucket_id,
+                        keys: keys.clone(),
+                    },
+                    conn,
+                )
+                .await
+                .map_err(db_err)?;
+                ExecuteDsl::execute(
+                    DemoteCurrentNulls {
+                        bucket_id,
+                        keys: keys.clone(),
+                        noncurrent_since: now,
+                    },
+                    conn,
+                )
+                .await
+                .map_err(db_err)?;
+            }
+            VersioningState::Suspended => {
+                diesel::delete(
+                    object_versions::table
+                        .filter(object_versions::bucket_id.eq(bucket_id))
+                        .filter(object_versions::key.eq_any(&keys))
+                        .filter(object_versions::version_id.eq("null")),
+                )
+                .execute(conn)
+                .await
+                .map_err(db_err)?;
+            }
+            VersioningState::Unversioned => {
+                return Err(db_err("delete markers need a versioned bucket"));
+            }
+        }
+
+        demote_current_entries(conn, bucket_id, keys.clone()).await?;
+        diesel::insert_into(object_versions::table)
+            .values(&rows)
+            .execute(conn)
+            .await
+            .map_err(db_err)?;
+        diesel::delete(
+            objects::table
+                .filter(objects::bucket_id.eq(bucket_id))
+                .filter(objects::key.eq_any(&keys)),
+        )
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    })
+    .await?;
+
+    for marker in markers {
+        ctx.object_read_cache()
+            .mark_absent(bucket_name, &marker.key);
+    }
+    Ok(())
+}
+
+/// Drops the `null` row of each key whose current object is the null object, which the current
+/// object replaces. A typed fragment for the same reason as `DemoteCurrentEntries`: the join is
+/// written in SQL.
+#[derive(diesel::QueryId)]
+struct DropShadowedNullRows<'a> {
+    bucket_id: Uuid,
+    keys: Vec<&'a str>,
+}
+
+/// The SQL is split around its bind parameters, as in `DemoteCurrentEntries`.
+impl QueryFragment<Pg> for DropShadowedNullRows<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql("DELETE FROM object_versions v USING objects o WHERE o.bucket_id = ");
+        pass.push_bind_param::<SqlUuid, _>(&self.bucket_id)?;
+        pass.push_sql(" AND o.key = ANY(");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(
+            ") AND o.version_id IS NULL AND v.bucket_id = o.bucket_id AND v.key = o.key AND v.version_id = 'null'",
+        );
+        Ok(())
+    }
+}
+
+/// Moves the current null object of each key to a `null` row, with its tags, ACL and checksum,
+/// as `demote_null_object` does for one key. A typed fragment: one statement inserts into four
+/// tables through data-modifying CTEs.
+#[derive(diesel::QueryId)]
+struct DemoteCurrentNulls<'a> {
+    bucket_id: Uuid,
+    keys: Vec<&'a str>,
+    noncurrent_since: DateTime<Utc>,
+}
+
+/// The SQL is split around its bind parameters, in the order they appear in the text.
+impl QueryFragment<Pg> for DemoteCurrentNulls<'_> {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql(
+            "WITH source AS MATERIALIZED (SELECT o.id AS object_id, o.bucket_id, o.key, o.size, \
+             o.etag, o.content_type, o.last_modified, o.owner_id, o.owner_display_name, \
+             o.is_delete_marker, o.is_folder_marker, o.part_sizes, o.compressed_size, \
+             gen_random_uuid() AS version_row_id FROM objects o WHERE o.bucket_id = ",
+        );
+        pass.push_bind_param::<SqlUuid, _>(&self.bucket_id)?;
+        pass.push_sql(" AND o.key = ANY(");
+        pass.push_bind_param::<Array<Text>, _>(&self.keys)?;
+        pass.push_sql(
+            ") AND o.version_id IS NULL), \
+             inserted AS (INSERT INTO object_versions (id, bucket_id, key, version_id, size, etag, \
+             content_type, last_modified, owner_id, owner_display_name, is_delete_marker, \
+             is_folder_marker, part_sizes, compressed_size, is_current, noncurrent_since, null_order) \
+             SELECT version_row_id, bucket_id, key, 'null', size, etag, content_type, last_modified, \
+             owner_id, owner_display_name, is_delete_marker, is_folder_marker, part_sizes, \
+             compressed_size, FALSE, ",
+        );
+        pass.push_bind_param::<Timestamptz, _>(&self.noncurrent_since)?;
+        pass.push_sql(
+            ", lpad((extract(epoch FROM last_modified) * 1000000)::bigint::text, 16, '0') \
+             || '-00000000' FROM source), \
+             tags AS (INSERT INTO object_version_tags (object_version_id, tag_key, tag_value) \
+             SELECT s.version_row_id, t.tag_key, t.tag_value FROM source s \
+             JOIN object_tags t ON t.object_id = s.object_id), \
+             grants AS (INSERT INTO object_version_acl_grants (object_version_id, grantee_type, \
+             grantee_id, grantee_uri, grantee_display_name, permission) \
+             SELECT s.version_row_id, g.grantee_type, g.grantee_id, g.grantee_uri, \
+             g.grantee_display_name, g.permission FROM source s \
+             JOIN object_acl_grants g ON g.object_id = s.object_id), \
+             checksums AS (INSERT INTO object_version_checksums (object_version_id, algorithm, value) \
+             SELECT s.version_row_id, c.algorithm, c.value FROM source s \
+             JOIN object_checksums c ON c.object_id = s.object_id) \
+             SELECT 1",
+        );
+        Ok(())
+    }
 }
 
 pub async fn get_object_version_meta(
@@ -474,6 +685,69 @@ pub async fn get_replaced_entries(
         }
     };
     Ok(ReplacedEntries { current, null })
+}
+
+/// `get_replaced_entries` for many keys, in two queries. `keys` must be unique. Every key gets an
+/// entry, even when it has neither a current object nor a null version.
+pub async fn get_replaced_entries_batch(
+    ctx: &DbContext,
+    bucket_name: &str,
+    keys: &[String],
+) -> Result<HashMap<String, ReplacedEntries>, StorageError> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    let current_rows: Vec<ObjectRow> = objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq_any(keys))
+        .select(ObjectRow::as_select())
+        .load(&mut conn)
+        .await
+        .map_err(db_err)?;
+    let mut currents: HashMap<String, ObjectMeta> = current_rows
+        .into_iter()
+        .map(row_into_read_meta)
+        .map(|meta| (meta.key.clone(), meta))
+        .collect();
+
+    // A current null object is its own null version, so only the other keys need a `null` row.
+    let null_keys: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| !matches!(currents.get(*key), Some(current) if current.version_id.is_none()))
+        .collect();
+    let null_rows: Vec<VersionRow> = if null_keys.is_empty() {
+        Vec::new()
+    } else {
+        object_versions::table
+            .filter(object_versions::bucket_id.eq(bucket_id))
+            .filter(object_versions::key.eq_any(null_keys))
+            .filter(object_versions::version_id.eq("null"))
+            .select(VersionRow::as_select())
+            .load(&mut conn)
+            .await
+            .map_err(db_err)?
+    };
+    let mut nulls: HashMap<String, ObjectMeta> = null_rows
+        .into_iter()
+        .map(version_row_into_read_meta)
+        .map(|meta| (meta.key.clone(), meta))
+        .collect();
+
+    Ok(keys
+        .iter()
+        .map(|key| {
+            let current = currents.remove(key);
+            let null = match current.as_ref() {
+                Some(current) if current.version_id.is_none() => Some(current.clone()),
+                _ => nulls.remove(key),
+            };
+            (key.clone(), ReplacedEntries { current, null })
+        })
+        .collect())
 }
 
 pub async fn list_object_versions_page(

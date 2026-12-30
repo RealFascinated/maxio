@@ -1194,14 +1194,61 @@ impl BlobStorage {
         key: &str,
         current: &ObjectMeta,
     ) -> Result<(), StorageError> {
-        if key.ends_with('/') {
+        let Some((source, ver_data)) = self.pending_payload_keep(bucket, key, current).await?
+        else {
             return Ok(());
+        };
+        self.link_payload(bucket, &source, &ver_data).await
+    }
+
+    /// Hard-links the current payload of `current` under its version file name, without copying
+    /// bytes. Returns `Ok(true)` when the payload is kept (already kept, nothing to keep, or
+    /// linked now), and `Ok(false)` when it can only be kept by a copy, or the link fails. Callers
+    /// use `false` to take the slower path for that key.
+    pub async fn try_link_current_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<bool, StorageError> {
+        let Some((source, ver_data)) = self.pending_payload_keep(bucket, key, current).await?
+        else {
+            return Ok(true);
+        };
+        if !source.starts_with(&self.buckets_dir) {
+            return Ok(false);
+        }
+        let destination_dir = ver_data.parent().unwrap_or_else(|| Path::new("."));
+        match retry_after_creating_dir(destination_dir, Some(source.as_path()), || {
+            fs::hard_link(&source, &ver_data)
+        })
+        .await
+        {
+            Ok(()) => {
+                self.record_drive_write();
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// The source file and version file path that keeping `current`'s payload needs. `None` when
+    /// nothing is left to do: a folder key, a version file that already fits the row, or no file
+    /// that holds the bytes.
+    async fn pending_payload_keep(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Result<Option<(PathBuf, PathBuf)>, StorageError> {
+        if key.ends_with('/') {
+            return Ok(None);
         }
         let ver_data = self.version_data_path(bucket, key, &current.version_file_id());
         match fs::metadata(&ver_data).await {
             Ok(existing) => {
                 if current.accepts_stored_len(existing.len()) || !is_canonical_key(key) {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1213,9 +1260,9 @@ impl BlobStorage {
                 key,
                 "current payload is missing, no version file kept"
             );
-            return Ok(());
+            return Ok(None);
         };
-        self.link_payload(bucket, &source, &ver_data).await
+        Ok(Some((source, ver_data)))
     }
 
     /// The file holding the current object's bytes: its cache file in writeback mode, else the

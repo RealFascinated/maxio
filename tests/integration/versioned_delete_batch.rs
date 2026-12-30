@@ -200,6 +200,7 @@ async fn put_bytes(storage: &dyn Storage, bucket: &str, key: &str, payload: &[u8
             None,
             None,
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -754,4 +755,89 @@ async fn batch_markers_delete_600_keys_across_chunks() {
         !listing.contains("<Key>"),
         "no live object may remain: {listing}"
     );
+}
+
+/// Objects written before versioning are the only copies of their bytes. A batch marker delete in
+/// the versioned bucket must keep every one of them as its null version.
+#[tokio::test]
+async fn batch_delete_keeps_every_pre_versioning_null_version() {
+    let base_url = start_server().await;
+    let bucket = "batch-keeps-nulls";
+    create_bucket(&base_url, bucket).await;
+    let keys: Vec<String> = (0..40)
+        .map(|index| format!("null-{index:02}.txt"))
+        .collect();
+    for key in &keys {
+        put_object(&base_url, bucket, key, format!("bytes of {key}").as_bytes()).await;
+    }
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+
+    let request_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let deleted = delete_markers(&base_url, bucket, &request_refs).await;
+    assert_eq!(deleted.len(), keys.len());
+
+    for key in &keys {
+        assert_eq!(
+            get_version_bytes(&base_url, bucket, key, "null").await,
+            format!("bytes of {key}").as_bytes(),
+            "{key}"
+        );
+    }
+}
+
+/// When one key's payload cannot be kept, only that key fails. Its bytes stay readable, and every
+/// other key still gets its marker and keeps its null version.
+#[tokio::test]
+async fn batch_delete_fails_only_the_key_whose_payload_cannot_be_kept() {
+    let (server, _storage, meta) = start_server_with_metadata().await;
+    let bucket = "batch-keep-fails";
+    create_bucket(&server, bucket).await;
+    let keys: Vec<String> = (0..40)
+        .map(|index| format!("kept-{index:02}.txt"))
+        .collect();
+    for key in &keys {
+        put_object(&server, bucket, key, format!("bytes of {key}").as_bytes()).await;
+    }
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+
+    const FAILING_KEY: &str = "kept-07.txt";
+    let data_dir = server.data_dir().to_string();
+    let failing_file_id = meta
+        .get_object_version_meta(bucket, FAILING_KEY, "null")
+        .await
+        .unwrap()
+        .version_file_id();
+    // A directory where the payload file must go makes keeping it fail. Reads skip it, because its
+    // length is not the object's length.
+    std::fs::create_dir_all(version_file_path(
+        &data_dir,
+        bucket,
+        FAILING_KEY,
+        &failing_file_id,
+    ))
+    .unwrap();
+
+    let request_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let response = s3_request(
+        "POST",
+        &format!("{server}/{bucket}?delete"),
+        delete_request_body(&request_refs),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert_eq!(body.matches("<Error>").count(), 1, "{body}");
+    assert!(
+        body.contains(&format!("<Key>{FAILING_KEY}</Key>")),
+        "{body}"
+    );
+    assert_eq!(body.matches("<Deleted>").count(), keys.len() - 1, "{body}");
+
+    for key in &keys {
+        assert_eq!(
+            get_version_bytes(&server, bucket, key, "null").await,
+            format!("bytes of {key}").as_bytes(),
+            "{key}"
+        );
+    }
 }

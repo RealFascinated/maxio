@@ -690,6 +690,36 @@ impl MetadataStore for RacingMetadataStore {
         Ok(outcome)
     }
 
+    async fn get_replaced_entries_batch(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, maxio::db::repos::ReplacedEntries>, StorageError> {
+        self.inner.get_replaced_entries_batch(bucket, keys).await
+    }
+
+    async fn commit_delete_markers(
+        &self,
+        bucket: &str,
+        markers: &[ObjectMeta],
+        versioning: maxio::storage::VersioningState,
+    ) -> Result<(), StorageError> {
+        let failing_key = self.failing_commit_key.lock().unwrap().clone();
+        if markers
+            .iter()
+            .any(|marker| failing_key.as_deref() == Some(marker.key.as_str()))
+        {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected commit failure",
+            )));
+        }
+        self.inner
+            .commit_delete_markers(bucket, markers, versioning)
+            .await?;
+        Self::run_hook(&self.after_commit_key_write).await;
+        Ok(())
+    }
+
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
@@ -1714,6 +1744,55 @@ async fn sweep_counts_failed_versioned_current_delete_and_continues() {
             .is_err(),
         "a key in a later chunk still expires"
     );
+}
+
+/// A batched marker commit that fails for one key fails only that key; the other keys in the
+/// chunk each still get exactly one marker.
+#[tokio::test]
+async fn delete_objects_marker_commit_failure_fails_only_its_key() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-marker-fail", true).await;
+    for key in ["k-00", "k-01", "k-02"] {
+        harness.put("race-marker-fail", key, b"data").await;
+    }
+    *harness.racing.failing_commit_key.lock().unwrap() = Some("k-01".to_string());
+    let objects: Vec<maxio::storage::BatchDeleteObject> = ["k-00", "k-01", "k-02"]
+        .iter()
+        .map(|key| maxio::storage::BatchDeleteObject {
+            key: key.to_string(),
+            version_id: None,
+        })
+        .collect();
+
+    let results = harness
+        .storage
+        .delete_objects_batch("race-marker-fail", &objects)
+        .await
+        .unwrap();
+
+    let failed_keys: Vec<&str> = results
+        .iter()
+        .filter(|(_, result)| result.is_err())
+        .map(|(object, _)| object.key.as_str())
+        .collect();
+    assert_eq!(failed_keys, vec!["k-01"], "only the injected key fails");
+    let fresh = harness.fresh_storage().await;
+    assert!(
+        fresh.head_object("race-marker-fail", "k-01").await.is_ok(),
+        "the failed key is still current"
+    );
+    let listed = fresh
+        .list_object_versions_page("race-marker-fail", "", None, None, 100)
+        .await
+        .unwrap();
+    for key in ["k-00", "k-02"] {
+        let markers = listed
+            .items
+            .iter()
+            .filter(|item| item.meta.key == key && item.meta.is_delete_marker)
+            .count();
+        assert_eq!(markers, 1, "{key} gets exactly one marker");
+    }
 }
 
 /// Regression: an unversioned current-object page whose batch delete fails counts the rule as
