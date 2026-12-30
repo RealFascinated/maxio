@@ -570,3 +570,173 @@ async fn test_put_object_wrong_content_md5_with_writeback_cache_keeps_existing()
         "rejected upload left a temp payload in the write-back cache"
     );
 }
+
+/// Frames `data` as one signed aws-chunked chunk followed by the final zero-length chunk.
+fn single_signed_chunk_body(data: &[u8]) -> Vec<u8> {
+    let mut body = format!("{:x};chunk-signature=abc\r\n", data.len()).into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\r\n0;chunk-signature=abc\r\n\r\n");
+    body
+}
+
+/// Overwrites an existing object with a body whose framing is invalid, and asserts the request
+/// fails as `InternalError` (the invalid chunk size error) while the existing object is kept.
+async fn assert_invalid_chunk_overwrite_rejected(payload_hash: &str, framed_body: Vec<u8>) {
+    let (handle, _storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let original = b"original bytes";
+    let original_etag =
+        seed_existing_object(&base_url, "guard", "report.txt", original, false).await;
+
+    let rejected_put = s3_put_aws_chunked_raw(
+        &format!("{}/guard/report.txt", base_url),
+        payload_hash,
+        None,
+        5,
+        framed_body,
+    )
+    .await;
+    assert_eq!(rejected_put.status(), 500);
+    let body = rejected_put.text().await.unwrap();
+    assert!(body.contains("InternalError"), "{}", body);
+
+    let get = s3_request("GET", &format!("{}/guard/report.txt", base_url), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(get.headers().get("etag").unwrap(), original_etag.as_str());
+    assert_eq!(get.bytes().await.unwrap().as_ref(), original);
+}
+
+#[tokio::test]
+async fn test_put_object_chunk_size_u64_max_keeps_existing() {
+    assert_chunked_overwrite_rejected(
+        false,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        b"ffffffffffffffff;chunk-signature=abc\r\nhello\r\n".to_vec(),
+        "IncompleteBody",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_chunk_size_one_tib_keeps_existing() {
+    assert_chunked_overwrite_rejected(
+        false,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        b"10000000000;chunk-signature=abc\r\nhello\r\n".to_vec(),
+        "IncompleteBody",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_large_single_chunk_roundtrips() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/large", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let data: Vec<u8> = (0..32 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let put = s3_put_aws_chunked_raw(
+        &format!("{}/large/big.bin", base_url),
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        data.len(),
+        single_signed_chunk_body(&data),
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+    let get = s3_request("GET", &format!("{}/large/big.bin", base_url), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert!(get.bytes().await.unwrap().as_ref() == data.as_slice());
+}
+
+#[tokio::test]
+async fn test_put_object_endless_chunk_header_line_keeps_existing() {
+    let mut framed_body = b"5;".to_vec();
+    framed_body.resize(framed_body.len() + 1024 * 1024, b'a');
+    framed_body.extend_from_slice(b"\r\nhello\r\n0;chunk-signature=abc\r\n\r\n");
+    assert_invalid_chunk_overwrite_rejected("STREAMING-AWS4-HMAC-SHA256-PAYLOAD", framed_body)
+        .await;
+}
+
+#[tokio::test]
+async fn test_put_object_oversized_trailer_block_keeps_existing() {
+    let padding = "v".repeat(1000);
+    let mut framed_body = b"5\r\nhello\r\n0\r\n".to_vec();
+    for index in 0..100 {
+        framed_body.extend_from_slice(format!("x-amz-meta-{index}:{padding}\r\n").as_bytes());
+    }
+    framed_body.extend_from_slice(b"\r\n");
+    assert_invalid_chunk_overwrite_rejected("STREAMING-UNSIGNED-PAYLOAD-TRAILER", framed_body)
+        .await;
+}
+
+#[tokio::test]
+async fn test_put_object_signed_trailer_with_trailer_signature_accepted() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/signed-trailer", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let crc32 = checksum_b64(b"hello", ChecksumAlgorithm::CRC32);
+    let framed_body = format!(
+        "5;chunk-signature=abc\r\nhello\r\n0;chunk-signature=abc\r\nx-amz-checksum-crc32:{crc32}\r\nx-amz-trailer-signature:abc\r\n\r\n"
+    )
+    .into_bytes();
+    let put = s3_put_aws_chunked_raw(
+        &format!("{}/signed-trailer/hello.txt", base_url),
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+        Some("x-amz-checksum-crc32"),
+        5,
+        framed_body,
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+    let get = s3_request(
+        "GET",
+        &format!("{}/signed-trailer/hello.txt", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.bytes().await.unwrap().as_ref(), b"hello");
+}
+
+#[tokio::test]
+async fn test_put_object_uppercase_trailer_name_accepted() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/upper-trailer", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    let crc32 = checksum_b64(b"hello", ChecksumAlgorithm::CRC32);
+    let framed_body =
+        format!("5\r\nhello\r\n0\r\nX-Amz-Checksum-Crc32:{crc32}\r\n\r\n").into_bytes();
+    let put = s3_put_aws_chunked_raw(
+        &format!("{}/upper-trailer/hello.txt", base_url),
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        Some("x-amz-checksum-crc32"),
+        5,
+        framed_body,
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+    let get = s3_request(
+        "GET",
+        &format!("{}/upper-trailer/hello.txt", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.bytes().await.unwrap().as_ref(), b"hello");
+}
