@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use crate::error::S3Error;
 use crate::iam::Acl;
 use crate::iam::acl::{acl_allows, action_to_acl_permission};
 use crate::iam::policy::{AuthDecision, PolicyDocument, evaluate, parse_policy_json};
 use crate::iam::principal::Principal;
 use crate::server::AppState;
+use crate::storage::StorageError;
 
 pub fn bucket_arn(bucket: &str) -> String {
     format!("arn:aws:s3:::{bucket}")
@@ -31,12 +34,9 @@ pub async fn authorize(
         return authorize_anonymous(action, resource, bucket_policy_json, bucket_acl, object_acl);
     }
 
-    let identity_policies = if let Some(user) = state.user_store.get_user(&principal.username).await
-    {
-        state.user_store.effective_policies(&user).await
-    } else {
-        vec![]
-    };
+    let identity_policies = identity_policies(state, principal)
+        .await
+        .map_err(S3Error::internal)?;
 
     let bucket_policy = bucket_policy_json.and_then(|j| parse_policy_json(j).ok());
 
@@ -124,18 +124,16 @@ pub async fn filter_buckets_by_access(
     state: &AppState,
     principal: &Principal,
     buckets: Vec<crate::storage::BucketMeta>,
-) -> Vec<crate::storage::BucketMeta> {
+) -> Result<Vec<crate::storage::BucketMeta>, StorageError> {
     if principal.is_root {
-        return buckets;
+        return Ok(buckets);
     }
 
     // Load identity policies once for the whole list rather than once per authorize() call.
-    let identity_policies: Vec<PolicyDocument> = if principal.is_anonymous {
-        vec![]
-    } else if let Some(user) = state.user_store.get_user(&principal.username).await {
-        state.user_store.effective_policies(&user).await
+    let identity_policies = if principal.is_anonymous {
+        Arc::default()
     } else {
-        vec![]
+        identity_policies(state, principal).await?
     };
 
     let mut out = Vec::new();
@@ -161,7 +159,17 @@ pub async fn filter_buckets_by_access(
             out.push(b);
         }
     }
-    out
+    Ok(out)
+}
+
+async fn identity_policies(
+    state: &AppState,
+    principal: &Principal,
+) -> Result<Arc<Vec<PolicyDocument>>, StorageError> {
+    match state.user_store.get_user(&principal.username).await? {
+        Some(user) => state.user_store.effective_policies(&user).await,
+        None => Ok(Arc::default()),
+    }
 }
 
 /// Returns true if the principal is allowed `s3:ListBucket` or `s3:GetBucketLocation`

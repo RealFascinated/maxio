@@ -23,8 +23,11 @@ async fn visible_bucket_stats(
     let Ok(buckets) = state.storage.list_buckets().await else {
         return Vec::new();
     };
-    let visible =
-        crate::iam::authz::filter_buckets_by_access(state, &session.principal(), buckets).await;
+    let Ok(visible) =
+        crate::iam::authz::filter_buckets_by_access(state, &session.principal(), buckets).await
+    else {
+        return Vec::new();
+    };
     let visible_names: std::collections::HashSet<&str> =
         visible.iter().map(|b| b.name.as_str()).collect();
     all_stats
