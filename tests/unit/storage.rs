@@ -1521,3 +1521,98 @@ async fn publish_copies_previous_when_hard_links_fail() {
     tasks.wait().await;
     assert!(!backup_path.exists(), "committed backup should be removed");
 }
+
+#[tokio::test]
+async fn restore_over_a_hard_linked_current_file_keeps_the_version_bytes() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"version bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "p/a");
+    let version_path = blobs.version_data_path("bucket", "p/a", "v1");
+    tokio::fs::create_dir_all(version_path.parent().unwrap())
+        .await
+        .unwrap();
+    std::fs::hard_link(&object_path, &version_path).unwrap();
+
+    blobs
+        .restore_current_from_version("bucket", "p/a", "v1")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(&object_path).await.unwrap(),
+        b"version bytes"
+    );
+    assert_eq!(
+        tokio::fs::read(&version_path).await.unwrap(),
+        b"version bytes"
+    );
+}
+
+#[tokio::test]
+async fn unlinking_a_folder_key_version_keeps_the_sibling_object_versions() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "a/b", b"object bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "a/b");
+    blobs
+        .archive_version("bucket", "a/b", "v1", &object_path)
+        .await
+        .unwrap();
+    let version_path = blobs.version_data_path("bucket", "a/b", "v1");
+
+    blobs
+        .unlink_version_blobs("bucket", "a/b/", "v1")
+        .await
+        .unwrap();
+    assert!(version_path.exists(), "single unlink removed the sibling");
+
+    blobs
+        .unlink_version_blobs_batch("bucket", &[("a/b/".to_string(), "v1".to_string())], 4)
+        .await
+        .unwrap();
+    assert!(version_path.exists(), "batch unlink removed the sibling");
+}
+
+#[tokio::test]
+async fn restore_keeps_the_version_file() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"version bytes")
+        .await
+        .unwrap();
+    let object_path = blobs.object_path("bucket", "p/a");
+    blobs
+        .archive_version("bucket", "p/a", "v1", &object_path)
+        .await
+        .unwrap();
+    put_blob(&blobs, "bucket", "p/a", b"newer bytes")
+        .await
+        .unwrap();
+
+    blobs
+        .restore_current_from_version("bucket", "p/a", "v1")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tokio::fs::read(&object_path).await.unwrap(),
+        b"version bytes"
+    );
+    assert_eq!(
+        tokio::fs::read(blobs.version_data_path("bucket", "p/a", "v1"))
+            .await
+            .unwrap(),
+        b"version bytes"
+    );
+}

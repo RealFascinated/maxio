@@ -510,8 +510,16 @@ impl MetadataStore for FaultyMetadataStore {
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError> {
+    ) -> Result<Vec<maxio::db::repos::DeletedVersion>, StorageError> {
         self.inner.delete_object_versions_batch(bucket, pairs).await
+    }
+
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: maxio::db::repos::KeyWrite<'_>,
+    ) -> Result<maxio::db::repos::CommitOutcome, StorageError> {
+        self.inner.commit_key_write(bucket, write).await
     }
 
     async fn list_object_versions(

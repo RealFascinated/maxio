@@ -976,6 +976,74 @@ impl BlobStorage {
         format!("{:016}-{:08x}", micros, rand_suffix)
     }
 
+    /// Makes `destination` hold the same bytes as `source`, which stays in place. A buckets-dir
+    /// source is hard-linked, so afterwards both names share one inode and neither may be written
+    /// in place. Any other source (the cache dir, which `populate_from_data` rewrites in place) is
+    /// copied. The destination is replaced by a rename, so a failure leaves it as it was. `bucket`
+    /// names the directory the temp file lives in, where the temp sweep looks.
+    pub async fn link_payload(
+        &self,
+        bucket: &str,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<(), StorageError> {
+        let source_is_linkable = source.starts_with(&self.buckets_dir);
+        if source_is_linkable {
+            let destination_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+            match retry_after_creating_dir(destination_dir, Some(source), || {
+                fs::hard_link(source, destination)
+            })
+            .await
+            {
+                Ok(()) => {
+                    self.record_drive_write();
+                    return Ok(());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(StorageError::Io(error));
+                }
+                // The destination exists, or hard links are unsupported: replace it via a temp.
+                Err(_) => {}
+            }
+        }
+
+        // Dropped on any early return, and also after a successful rename: the path is gone then,
+        // or it is the destination's own inode, which rename leaves alone when both names match.
+        let temp = TempPathGuard::new(temp_payload_path(&self.buckets_dir, bucket));
+        let temp_dir = temp.path.parent().unwrap_or_else(|| Path::new("."));
+        let linked = source_is_linkable
+            && retry_after_creating_dir(temp_dir, Some(source), || {
+                fs::hard_link(source, &temp.path)
+            })
+            .await
+            .is_ok();
+        if linked {
+            // The temp shares the source's inode, whose mtime may be old enough for the temp
+            // sweep to remove it mid-publish. Stamp it as in use (a failure here is harmless).
+            if let Err(error) = std::fs::File::open(&temp.path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+            {
+                tracing::warn!(
+                    "failed to stamp {} as recent: {}",
+                    temp.path.display(),
+                    error
+                );
+            }
+        } else {
+            retry_after_creating_dir(temp_dir, Some(source), || fs::copy(source, &temp.path))
+                .await?;
+        }
+        let destination_dir = destination.parent().unwrap_or_else(|| Path::new("."));
+        retry_after_creating_dir(destination_dir, Some(&temp.path), || {
+            fs::rename(&temp.path, destination)
+        })
+        .await?;
+        self.record_drive_write();
+        Ok(())
+    }
+
+    /// Stores the current payload at `data_path` as the version's file. Folder keys have no
+    /// payload, and their version path is shared with the sibling object, so nothing is written.
     pub async fn archive_version(
         &self,
         bucket: &str,
@@ -983,20 +1051,24 @@ impl BlobStorage {
         version_id: &str,
         data_path: &Path,
     ) -> Result<(), StorageError> {
-        let ver_dir = self.versions_dir(bucket, key);
+        if key.ends_with('/') {
+            return Ok(());
+        }
         let ver_data = self.version_data_path(bucket, key, version_id);
-        retry_after_creating_dir(&ver_dir, Some(data_path), || fs::copy(data_path, &ver_data))
-            .await?;
-        self.record_drive_write();
-        Ok(())
+        self.link_payload(bucket, data_path, &ver_data).await
     }
 
+    /// Removes a version's payload file. A folder key is a no-op: its version path belongs to
+    /// the sibling object, so removing it would destroy that object's version.
     pub async fn unlink_version_blobs(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
     ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return Ok(());
+        }
         let _ = fs::remove_file(self.version_data_path(bucket, key, version_id)).await;
         let ver_dir = self.versions_dir(bucket, key);
         let _ = fs::remove_dir(&ver_dir).await;
@@ -1019,6 +1091,10 @@ impl BlobStorage {
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let mut handles = Vec::with_capacity(pairs.len());
         for (key, version_id) in pairs {
+            // Folder keys share their version path with the sibling object (see `unlink_version_blobs`).
+            if key.ends_with('/') {
+                continue;
+            }
             let permit = sem
                 .clone()
                 .acquire_owned()
@@ -1047,6 +1123,9 @@ impl BlobStorage {
         version_id: &str,
         meta: &ObjectMeta,
     ) -> Result<ByteStream, StorageError> {
+        if key.ends_with('/') {
+            return Ok(Box::pin(tokio::io::empty()));
+        }
         let ver_data_path = self.version_data_path(bucket, key, version_id);
         let len = fs::metadata(&ver_data_path)
             .await
@@ -1071,11 +1150,17 @@ impl BlobStorage {
         key: &str,
         version_id: &str,
     ) -> Result<(), StorageError> {
+        if key.ends_with('/') {
+            return self.write_folder_marker(bucket, key).await;
+        }
+        // Held until the cached copy is repopulated, so a publish cannot race the relink.
+        let _pin = self.pin_cached_object(bucket, key);
+        if let Some(cache) = &self.cache {
+            cache.discard_entry(bucket, key).await;
+        }
         let ver_data = self.version_data_path(bucket, key, version_id);
         let obj_path = self.object_path(bucket, key);
-        let obj_dir = obj_path.parent().unwrap_or_else(|| Path::new("."));
-        retry_after_creating_dir(obj_dir, Some(&ver_data), || fs::copy(&ver_data, &obj_path))
-            .await?;
+        self.link_payload(bucket, &ver_data, &obj_path).await?;
         if let Some(cache) = &self.cache {
             let size = fs::metadata(&obj_path)
                 .await
