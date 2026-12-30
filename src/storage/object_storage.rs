@@ -1980,14 +1980,27 @@ impl Storage for ObjectStorage {
 
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64) {
         let stale_before = chrono::Utc::now() - stale_after;
-        let uploads_removed = self
+        let stale_uploads = self
             .meta
-            .cleanup_stale_uploads(stale_before)
+            .list_stale_uploads(stale_before)
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("housekeeping: stale upload cleanup failed: {}", e);
-                0
+            .unwrap_or_else(|error| {
+                tracing::warn!("housekeeping: listing stale uploads failed: {error}");
+                Vec::new()
             });
+        let mut uploads_removed = 0;
+        for (bucket, upload_id) in stale_uploads {
+            match self.abort_multipart_upload(&bucket, &upload_id).await {
+                Ok(()) => uploads_removed += 1,
+                // Finished or removed since the listing; nothing left to do.
+                Err(StorageError::UploadNotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: removing stale upload {bucket}/{upload_id} failed: {error}"
+                    );
+                }
+            }
+        }
         let temp_removed = self.blobs.housekeeping_temp_sweep().await;
         (uploads_removed, temp_removed)
     }
