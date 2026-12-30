@@ -692,3 +692,269 @@ async fn version_order_queries_use_the_order_index_in_a_large_bucket() {
         );
     }
 }
+
+#[tokio::test]
+async fn real_id_delete_marker_hides_current_object() {
+    let h = harness().await;
+    let store = h.store.as_ref();
+    store
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let v1 = object("doc.txt", Some(&version_id(V_2024)), JAN_2024, "v1");
+    commit(store, KeyWrite::Version(&v1)).await;
+    let marker = delete_marker("doc.txt", &version_id(V_2025), JAN_2025);
+    commit(store, KeyWrite::Version(&marker)).await;
+    let got = store.get_object_meta(BUCKET, "doc.txt").await;
+    assert!(
+        matches!(got, Err(StorageError::NotFound(_))),
+        "deleted key still current: {got:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_writes_keep_one_current_and_one_null() {
+    let h = harness().await;
+    h.store
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    let (mut two_current, mut lost_null) = (0, 0);
+    for i in 0..200 {
+        let key = format!("vv{i}");
+        let a = object(&key, Some(&version_id(V_2024)), JAN_2024, "a");
+        let b = object(&key, Some(&version_id(V_2025)), JAN_2025, "b");
+        let (s1, s2) = (h.store.clone(), h.store.clone());
+        let t1 = tokio::spawn(async move {
+            s1.commit_key_write(BUCKET, KeyWrite::Version(&a))
+                .await
+                .unwrap()
+        });
+        let t2 = tokio::spawn(async move {
+            s2.commit_key_write(BUCKET, KeyWrite::Version(&b))
+                .await
+                .unwrap()
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        let key2 = format!("nv{i}");
+        let n = object(&key2, None, JAN_2023, "n");
+        let v = object(&key2, Some(&version_id(V_2024)), JAN_2024, "v");
+        let (s1, s2) = (h.store.clone(), h.store.clone());
+        let t1 = tokio::spawn(async move {
+            s1.commit_key_write(BUCKET, KeyWrite::NullObject(&n))
+                .await
+                .unwrap()
+        });
+        let t2 = tokio::spawn(async move {
+            s2.commit_key_write(BUCKET, KeyWrite::Version(&v))
+                .await
+                .unwrap()
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        let count: Vec<CountRow> = diesel::sql_query(format!(
+            "SELECT count(*) FILTER (WHERE key='{key}' AND is_current) AS a, count(*) FILTER (WHERE key='{key2}') + (SELECT count(*) FROM objects WHERE key='{key2}' AND version_id IS NULL) AS b FROM object_versions"
+        ))
+        .load(&mut conn)
+        .await
+        .unwrap();
+        if count[0].a > 1 {
+            two_current += 1;
+        }
+        if count[0].b < 2 {
+            lost_null += 1;
+        }
+    }
+    assert_eq!((two_current, lost_null), (0, 0));
+}
+
+#[derive(QueryableByName)]
+struct CountRow {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    a: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    b: i64,
+}
+
+#[tokio::test]
+async fn demote_over_existing_null_row_refreshes_its_order() {
+    let h = harness().await;
+    let store = h.store.as_ref();
+    store
+        .set_versioning_state(BUCKET, VersioningState::Suspended)
+        .await
+        .unwrap();
+    // A 'null' marker row, as the migration inserts it.
+    let marker = delete_marker("doc.txt", NULL_VERSION, JAN_2023);
+    commit(store, KeyWrite::NullDeleteMarker(&marker)).await;
+    // The suspended PUT of the storage layer as it is after this commit.
+    let null_object = object("doc.txt", None, JAN_2025, "new-null");
+    store
+        .upsert_object(BUCKET, &null_object, None)
+        .await
+        .unwrap();
+    store
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let v1 = object("doc.txt", Some(&version_id(V_2024)), JAN_2026, "v1");
+    commit(store, KeyWrite::Version(&v1)).await;
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    let rows: Vec<PlanLine> = diesel::sql_query(
+        "SELECT concat_ws(' ', etag, null_order, 'noncurrent_since=' || coalesce(noncurrent_since::text,'NULL'), 'marker=' || is_delete_marker) AS \"QUERY PLAN\" FROM object_versions WHERE version_id='null'",
+    )
+    .load(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        !rows[0].plan.contains("noncurrent_since=NULL"),
+        "{}",
+        rows[0].plan
+    );
+}
+
+#[tokio::test]
+async fn migration_records_one_null_marker_per_deleted_key() {
+    let h = harness().await;
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    conn.batch_execute(include_str!(
+        "../../src/db/migrations/20261230120000_null_versions/down.sql"
+    ))
+    .await
+    .unwrap();
+    conn.batch_execute(
+        "DELETE FROM __diesel_schema_migrations WHERE version = '20261230120000';
+         INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current)
+             SELECT id, 'two-current', '1672531200000000-00000001', 3, 'e', 't', now(), 'o', 'o', true FROM buckets WHERE name = 'null-versions';
+         INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current)
+             SELECT id, 'two-current', '1704067200000000-00000001', 3, 'e', 't', now(), 'o', 'o', true FROM buckets WHERE name = 'null-versions';
+         INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current, is_delete_marker)
+             SELECT id, 'marker-current', '1704067200000000-00000002', 0, '', '', now(), 'o', 'o', true, true FROM buckets WHERE name = 'null-versions';
+         INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current)
+             SELECT id, 'marker-current', '1672531200000000-00000001', 3, 'e', 't', now(), 'o', 'o', true FROM buckets WHERE name = 'null-versions';",
+    )
+    .await
+    .unwrap();
+
+    maxio::db::run_migrations(&h.database_url).await.unwrap();
+
+    let store = h.store.as_ref();
+    store
+        .set_versioning_state(BUCKET, VersioningState::Suspended)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_rows(store)
+            .await
+            .into_iter()
+            .filter(|(key, _, _)| key == "two-current")
+            .collect::<Vec<_>>(),
+        vec![
+            row("two-current", NULL_VERSION, true),
+            row("two-current", "1704067200000000-00000001", false),
+            row("two-current", "1672531200000000-00000001", false)
+        ]
+    );
+    assert_eq!(
+        all_rows(store)
+            .await
+            .into_iter()
+            .filter(|(key, _, _)| key == "marker-current")
+            .collect::<Vec<_>>(),
+        vec![
+            row("marker-current", "1704067200000000-00000002", true),
+            row("marker-current", "1672531200000000-00000001", false)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn migration_keeps_the_version_being_served_current() {
+    let h = harness().await;
+    let store = h.store.as_ref();
+    store
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let v1 = object("doc.txt", Some(&version_id(V_2024)), JAN_2024, "v1");
+    commit(store, KeyWrite::Version(&v1)).await;
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    // The state a suspended PUT left: the served version is noncurrent while objects still names it.
+    conn.batch_execute(include_str!(
+        "../../src/db/migrations/20261230120000_null_versions/down.sql"
+    ))
+    .await
+    .unwrap();
+    conn.batch_execute(
+        "DELETE FROM __diesel_schema_migrations WHERE version = '20261230120000';
+         UPDATE object_versions SET is_current = false, noncurrent_since = now() WHERE version_id = '1704067200000000-00000001';",
+    )
+    .await
+    .unwrap();
+
+    maxio::db::run_migrations(&h.database_url).await.unwrap();
+
+    assert_eq!(
+        all_rows(store).await,
+        vec![row("doc.txt", &version_id(V_2024), true)]
+    );
+}
+
+#[tokio::test]
+async fn deep_cursor_page_uses_the_order_index() {
+    let h = harness().await;
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    conn.batch_execute(
+        "INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current)
+             SELECT id, 'k' || lpad(g::text, 6, '0'), lpad(g::text, 16, '0') || '-00000001', 1, 'e', 't', now(), 'o', 'o', g = 1
+             FROM buckets, generate_series(1, 20000) AS g WHERE name = 'null-versions';
+         ANALYZE object_versions;",
+    )
+    .await
+    .unwrap();
+
+    let bucket_id: uuid::Uuid = maxio::db::schema::buckets::table
+        .filter(maxio::db::schema::buckets::name.eq(BUCKET))
+        .select(maxio::db::schema::buckets::id)
+        .first(&mut conn)
+        .await
+        .unwrap();
+    let order = r#"COALESCE(null_order, version_id COLLATE "C")"#;
+    let cursor = "k019000";
+    let cursor_order = "0000000000000000-00000002";
+    let page_query = format!(
+        "EXPLAIN SELECT key, version_id FROM object_versions WHERE bucket_id = '{bucket_id}' AND key >= '{cursor}' AND (key > '{cursor}' OR (key = '{cursor}' AND {order} < '{cursor_order}')) ORDER BY key ASC, {order} DESC LIMIT 101"
+    );
+    let plan: String = diesel::sql_query(page_query)
+        .load::<PlanLine>(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|line| line.plan)
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The range must start at the marker's key; otherwise the scan walks every row before it.
+    assert!(
+        plan.contains("key >= 'k019000'"),
+        "expected the index range to start at the marker:\n{plan}"
+    );
+}

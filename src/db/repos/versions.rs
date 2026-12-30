@@ -9,7 +9,7 @@ use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
 use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
 use diesel::prelude::*;
-use diesel::sql_types::Text;
+use diesel::sql_types::{Array, Text};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
@@ -203,7 +203,8 @@ async fn demote_current_entries(
 }
 
 /// Keeps the current null object as the key's `null` row before a versioned write replaces it.
-/// Its tags, ACL and checksum move with it. The caller overwrites the `objects` row.
+/// Its tags, ACL and checksum move with it. An older `null` row for the key is replaced, so the
+/// new row's order and `noncurrent_since` are its own. The caller overwrites the `objects` row.
 async fn demote_null_object(
     conn: &mut AsyncPgConnection,
     bucket_id: Uuid,
@@ -211,7 +212,28 @@ async fn demote_null_object(
 ) -> Result<(), StorageError> {
     let null_order = null_order_for(row.last_modified);
     let meta = row_into_meta(conn, row).await?;
+    delete_null_version_row(conn, bucket_id, &meta.key).await?;
     insert_version_row(conn, bucket_id, &meta, "null", false, Some(&null_order)).await?;
+    Ok(())
+}
+
+/// Takes the transaction-scoped advisory lock of each key, in the order given. Unlike the `objects`
+/// row lock, it also serializes writes to a key that has no `objects` row yet. Callers locking
+/// several keys pass them sorted, so two transactions cannot deadlock.
+async fn lock_keys(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    keys: &[&str],
+) -> Result<(), StorageError> {
+    diesel::sql_query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || '/' || key, 0)) \
+         FROM unnest($2) AS locked(key)",
+    )
+    .bind::<Text, _>(bucket_id.to_string())
+    .bind::<Array<Text>, _>(keys)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 
@@ -266,6 +288,7 @@ pub async fn commit_key_write(
     let (outcome, updates) = conn
         .transaction::<_, StorageError, _>(async |conn| {
             let mut updates = Vec::new();
+            lock_keys(conn, bucket_id, &[key]).await?;
             let current: Option<ObjectRow> = objects::table
                 .filter(objects::bucket_id.eq(bucket_id))
                 .filter(objects::key.eq(key))
@@ -286,10 +309,15 @@ pub async fn commit_key_write(
                         demote_null_object(conn, bucket_id, row).await?;
                     }
                     demote_current_entries(conn, bucket_id, key).await?;
-                    let last_modified = parse_ts(&meta.last_modified)?;
-                    do_upsert_object(conn, bucket_id, meta, last_modified).await?;
                     insert_version_row(conn, bucket_id, meta, version_id, true, None).await?;
-                    updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
+                    if meta.is_delete_marker {
+                        clear_object_row(conn, bucket_id, key).await?;
+                        updates.push(ReadCacheUpdate::Absent(key.to_string()));
+                    } else {
+                        let last_modified = parse_ts(&meta.last_modified)?;
+                        do_upsert_object(conn, bucket_id, meta, last_modified).await?;
+                        updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
+                    }
                     CommitOutcome {
                         removed_null_version: false,
                     }
@@ -450,11 +478,15 @@ pub async fn list_object_versions_page(
         version_query = match followers {
             KeyFollowers::Nothing => version_query.filter(object_versions::key.gt(marker)),
             KeyFollowers::All => version_query.filter(object_versions::key.ge(marker)),
-            KeyFollowers::Below(order) => version_query.filter(
-                object_versions::key.gt(marker).or(object_versions::key
-                    .eq(marker)
-                    .and(version_order_sql().lt(order))),
-            ),
+            // `key >= marker` is implied by the cursor filter; it lets the planner start the index
+            // range at the marker's key rather than at the bucket's first key.
+            KeyFollowers::Below(order) => version_query
+                .filter(object_versions::key.ge(marker))
+                .filter(
+                    object_versions::key.gt(marker).or(object_versions::key
+                        .eq(marker)
+                        .and(version_order_sql().lt(order))),
+                ),
         };
     }
 
@@ -650,16 +682,19 @@ pub async fn delete_object_versions_batch(
         .iter()
         .map(|(key, version_id)| (key.as_str(), version_id.as_str()))
         .collect();
+    // Sorted so concurrent batches take the key locks in one order and cannot deadlock.
     let keys: Vec<String> = pairs
         .iter()
         .map(|(key, _)| key.clone())
-        .collect::<HashSet<_>>()
+        .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
 
     let (removed, updates) = conn
         .transaction::<_, StorageError, _>(async |conn| {
             let mut updates = Vec::new();
+            let sorted_keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            lock_keys(conn, bucket_id, &sorted_keys).await?;
 
             // Pre-delete state of the affected keys decides which removed rows were current.
             let rows: Vec<(Uuid, String, String, bool)> = object_versions::table
