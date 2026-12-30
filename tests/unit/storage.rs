@@ -989,7 +989,7 @@ async fn blob_small_flat_write_uses_buffered_path() {
 }
 
 #[tokio::test]
-async fn assemble_multipart_single_part_renames_without_copy() {
+async fn assemble_multipart_single_part_links_and_keeps_part() {
     let data_root = TempDir::new().unwrap();
     let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
         .await
@@ -1032,7 +1032,8 @@ async fn assemble_multipart_single_part_renames_without_copy() {
         .unwrap();
 
     assert_eq!(written.size, payload.len() as u64);
-    assert!(!tokio::fs::try_exists(&part_path).await.unwrap());
+    // The part is kept until the upload's cleanup, so a failed row write can retry from it.
+    assert!(tokio::fs::try_exists(&part_path).await.unwrap());
     assert_eq!(
         written.tmp_path.parent(),
         Some(blobs.uploads_dir(bucket).as_path())

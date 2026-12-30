@@ -901,9 +901,17 @@ impl BlobStorage {
             let part = &parts[0];
             let part_path = self.part_path(bucket, upload_id, part.part_number);
             let source_path = part_path.as_path();
-            retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::rename(source_path, path))
-                .await
-                .map_err(StorageError::Io)?;
+            // The part stays in place, linked (or copied where links fail), so a failed row write
+            // can be retried from it. The upload's cleanup removes it once the object is recorded.
+            let linked = retry_after_creating_uploads_dir(&tmp_obj_path, |path| {
+                fs::hard_link(source_path, path)
+            })
+            .await;
+            if linked.is_err() {
+                retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::copy(source_path, path))
+                    .await
+                    .map_err(StorageError::Io)?;
+            }
             let raw_md5 = hex::decode(part.etag.trim_matches('"'))
                 .map_err(|_| StorageError::InvalidKey("invalid part etag".into()))?;
             let mut etag_hasher = EtagMd5::new();

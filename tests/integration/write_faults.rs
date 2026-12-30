@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
-use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
+use maxio::storage::{
+    MetadataStore, ObjectStorage, PgMetadataStore, Storage, StorageError, VersioningState,
+};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
@@ -217,7 +219,7 @@ async fn multipart_complete_row_failure_keeps_old_bytes() {
             .fail_next_object_write(WriteFault::FailBeforeWrite);
 
         let completed = storage
-            .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, part.etag.clone())])
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, part.etag.clone())])
             .await;
 
         assert!(completed.is_err());
@@ -249,7 +251,7 @@ async fn multipart_complete_lost_reply_serves_new_bytes() {
         fixture.plan.fail_next_object_write(WriteFault::LoseReply);
 
         storage
-            .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, part.etag.clone())])
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, part.etag.clone())])
             .await
             .unwrap();
 
@@ -300,7 +302,7 @@ async fn lost_part_reply_on_reupload_serves_new_part() {
         .await
         .unwrap();
     storage
-        .complete_multipart_upload(BUCKET, &upload_id, &[(1, new_part.etag)])
+        .complete_multipart_upload(BUCKET, KEY, &upload_id, &[(1, new_part.etag)])
         .await
         .unwrap();
 
@@ -328,7 +330,7 @@ async fn failed_part_row_write_keeps_previous_part() {
         .await;
     assert!(reupload.is_err());
     storage
-        .complete_multipart_upload(BUCKET, &upload_id, &[(1, old_etag)])
+        .complete_multipart_upload(BUCKET, KEY, &upload_id, &[(1, old_etag)])
         .await
         .unwrap();
 
@@ -417,7 +419,7 @@ async fn lost_reply_on_part_breaks_complete() {
     let second = part(b"bbbbbbbb").await.unwrap();
     let done = fixture
         .storage
-        .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, second.etag.clone())])
+        .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, second.etag.clone())])
         .await;
     assert!(done.is_ok(), "complete failed: {:?}", done.err());
 }
@@ -529,4 +531,182 @@ async fn part_uploaded_after_a_restart_keeps_earlier_parts_listed() {
         .unwrap();
     let numbers: Vec<u32> = parts.iter().map(|part| part.part_number).collect();
     assert_eq!(numbers, vec![1, 2]);
+}
+
+/// Uploads a single part of `bytes` and returns its etag.
+async fn upload_one_part(storage: &Arc<dyn Storage>, upload_id: &str, bytes: &[u8]) -> String {
+    storage
+        .upload_part(
+            BUCKET,
+            upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(bytes.to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .etag
+}
+
+/// Polls until `key` reads back as `expected`, for work that finishes after its request ended.
+async fn wait_for_bytes(storage: &Arc<dyn Storage>, key: &str, expected: &[u8]) {
+    for _ in 0..100 {
+        if let Ok((mut body, _meta)) = storage.get_object(BUCKET, key).await {
+            let mut bytes = Vec::new();
+            body.read_to_end(&mut bytes).await.unwrap();
+            if bytes == expected {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{key} never read back as {expected:?}");
+}
+
+/// Already-compressed keys skip compression, so a single part moves straight into the object.
+const PHOTO_KEY: &str = "photo.jpg";
+
+#[tokio::test]
+async fn multipart_single_part_row_failure_then_retry_completes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, PHOTO_KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        let failed = storage
+            .complete_multipart_upload(BUCKET, PHOTO_KEY, &upload.upload_id, &[(1, etag.clone())])
+            .await;
+        assert!(failed.is_err(), "writeback={writeback}");
+
+        storage
+            .complete_multipart_upload(BUCKET, PHOTO_KEY, &upload.upload_id, &[(1, etag)])
+            .await
+            .unwrap_or_else(|error| panic!("writeback={writeback}: retry failed: {error:?}"));
+        assert_eq!(
+            read(storage, PHOTO_KEY).await,
+            b"cccccccc",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_dropped_complete_still_finishes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
+
+        // A zero timeout drops the Complete future after its first poll, as a disconnect would.
+        let dropped = tokio::time::timeout(
+            Duration::ZERO,
+            storage.complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, etag)]),
+        )
+        .await;
+        assert!(dropped.is_err(), "writeback={writeback}");
+
+        wait_for_bytes(storage, KEY, b"cccccccc").await;
+    }
+}
+
+#[tokio::test]
+async fn multipart_repeated_complete_returns_same_result_without_new_version() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
+        let parts = [(1, etag)];
+
+        let first = storage
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &parts)
+            .await
+            .unwrap();
+        let second = storage
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &parts)
+            .await
+            .unwrap();
+
+        assert_eq!(second.etag, first.etag, "writeback={writeback}");
+        assert_eq!(second.version_id, first.version_id, "writeback={writeback}");
+        let versions = storage.list_object_versions(BUCKET, KEY).await.unwrap();
+        assert_eq!(versions.len(), 1, "writeback={writeback}");
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_with_other_parts_or_key_is_no_such_upload() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
+        storage
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, etag.clone())])
+            .await
+            .unwrap();
+
+        let other_parts = storage
+            .complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &[(1, "\"0000\"".into())])
+            .await;
+        assert!(
+            matches!(other_parts, Err(StorageError::UploadNotFound(_))),
+            "writeback={writeback}"
+        );
+        let other_key = storage
+            .complete_multipart_upload(BUCKET, "other.txt", &upload.upload_id, &[(1, etag)])
+            .await;
+        assert!(
+            matches!(other_key, Err(StorageError::UploadNotFound(_))),
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_abort_racing_complete_has_one_winner() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let etag = upload_one_part(storage, &upload.upload_id, b"cccccccc").await;
+        let parts = [(1, etag)];
+
+        let (completed, aborted) = tokio::join!(
+            storage.complete_multipart_upload(BUCKET, KEY, &upload.upload_id, &parts),
+            storage.abort_multipart_upload(BUCKET, &upload.upload_id),
+        );
+
+        assert!(
+            completed.is_ok() != aborted.is_ok(),
+            "writeback={writeback}: complete={:?} abort={:?}",
+            completed.err(),
+            aborted
+        );
+    }
 }

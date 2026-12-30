@@ -17,11 +17,13 @@ use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
 use super::metadata::{MetadataStore, PutBucketContext};
 use super::traits::{ListPage, Storage};
+use super::upload_locks::UploadLocks;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
     StorageError, normalize_object_meta, validate_bucket_name,
 };
+use crate::cache::MetricsLruCache;
 use crate::db::repos::{BucketLifecycleEntry, ExpiredVersionRef, LifecycleProbe, LifecycleTarget};
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
@@ -78,15 +80,6 @@ impl KeyLocks {
         key: &str,
     ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.stripes[Self::stripe(bucket, key)].write().await
-    }
-
-    /// Shared guard for the key's stripe; shared holders never wait on each other.
-    pub(super) async fn read(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
-        self.stripes[Self::stripe(bucket, key)].read().await
     }
 
     /// Locks every key's stripe in ascending order, so concurrent callers cannot deadlock.
@@ -208,6 +201,26 @@ fn copy_outcome(
     }
 }
 
+/// Completed uploads kept so a Complete whose reply was lost can be retried. Bounded, so the
+/// oldest results are forgotten first.
+const COMPLETED_UPLOAD_CAPACITY: usize = 1_000;
+/// Name of the completed-upload cache. Its hits and misses are not recorded, because
+/// `ObjectStorage` is built before the metrics registry exists.
+const COMPLETED_UPLOAD_CACHE_NAME: &str = "completed_upload";
+
+/// The outcome of a finished Complete, with the request it answered. A repeated Complete must
+/// match all of it to get the same result.
+#[derive(Clone)]
+struct CompletedUpload {
+    bucket: String,
+    key: String,
+    parts: Vec<(u32, String)>,
+    result: PutResult,
+}
+
+/// Cloning shares all state: the locks, caches and publish tracker are behind `Arc`s, so a clone
+/// can move into a publish task.
+#[derive(Clone)]
 pub struct ObjectStorage {
     pub(super) blobs: Arc<BlobStorage>,
     pub(super) meta: Arc<dyn MetadataStore>,
@@ -216,7 +229,9 @@ pub struct ObjectStorage {
     /// Keyed by upload id. UploadPart takes it shared; Complete and Abort take it exclusive, so a
     /// part's file and row are never seen apart by them. Kept separate from `key_locks` because
     /// Complete also takes a key lock.
-    upload_locks: Arc<KeyLocks>,
+    upload_locks: Arc<UploadLocks>,
+    /// Keyed by upload id. Holds the results of recently completed uploads for retries.
+    completed_uploads: Arc<MetricsLruCache<String, CompletedUpload>>,
     /// Keyed by upload id and part number. Serializes swaps of the same part, so two re-uploads of
     /// one part cannot interleave their file and row writes.
     part_locks: Arc<KeyLocks>,
@@ -232,7 +247,12 @@ impl ObjectStorage {
             blobs: Arc::new(blobs),
             meta,
             key_locks: Arc::new(KeyLocks::new()),
-            upload_locks: Arc::new(KeyLocks::new()),
+            upload_locks: Arc::new(UploadLocks::default()),
+            completed_uploads: Arc::new(MetricsLruCache::new(
+                None,
+                COMPLETED_UPLOAD_CACHE_NAME,
+                COMPLETED_UPLOAD_CAPACITY,
+            )),
             part_locks: Arc::new(KeyLocks::new()),
             publish_tasks: TaskTracker::new(),
             metrics: None,
@@ -871,7 +891,7 @@ impl ObjectStorage {
         // the row write.
         self.publish_tasks
             .spawn(async move {
-                let _upload_guard = upload_locks.read(&bucket_owned, &upload_id_owned).await;
+                let _upload_guard = upload_locks.read(&upload_id_owned).await;
                 let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
                 meta.get_multipart_upload(&upload_id_owned).await?;
                 let published =
@@ -909,6 +929,7 @@ impl ObjectStorage {
     async fn complete_multipart_upload_inner(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError> {
@@ -920,9 +941,20 @@ impl ObjectStorage {
             ));
         }
 
-        let _upload_guard = self.upload_locks.lock(bucket, upload_id).await;
+        let _upload_guard = self.upload_locks.write(upload_id).await;
+        // Checked under the lock, so a Complete that waited behind the first one finds its result.
+        if let Some(completed) = self.completed_uploads.lookup(upload_id) {
+            if completed.bucket != bucket
+                || completed.key != key
+                || completed.parts.as_slice() != parts
+            {
+                return Err(StorageError::UploadNotFound(upload_id.to_string()));
+            }
+            self.remove_completed_upload_rows(bucket, upload_id).await;
+            return Ok(completed.result);
+        }
         let (upload_meta, listed_parts) = self.meta.load_multipart_session(upload_id).await?;
-        if upload_meta.bucket != bucket {
+        if upload_meta.bucket != bucket || upload_meta.key != key {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
         }
 
@@ -1010,10 +1042,30 @@ impl ObjectStorage {
             )
             .await?;
 
-        self.meta.abort_multipart_upload(upload_id).await?;
-        self.blobs.remove_upload_dir(bucket, upload_id).await?;
+        self.completed_uploads.insert(
+            upload_id.to_string(),
+            CompletedUpload {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                parts: parts.to_vec(),
+                result: result.clone(),
+            },
+        );
+        self.remove_completed_upload_rows(bucket, upload_id).await;
 
         Ok(result)
+    }
+
+    /// Removes an upload's row and part files once its object is stored. A failure is logged, not
+    /// returned, since the object is already stored; a retry runs the removal again.
+    async fn remove_completed_upload_rows(&self, bucket: &str, upload_id: &str) {
+        match self.meta.abort_multipart_upload(upload_id).await {
+            Ok(()) | Err(StorageError::UploadNotFound(_)) => {}
+            Err(error) => tracing::warn!("complete: removing upload {upload_id} failed: {error}"),
+        }
+        if let Err(error) = self.blobs.remove_upload_dir(bucket, upload_id).await {
+            tracing::warn!("complete: removing upload directory {upload_id} failed: {error}");
+        }
     }
 
     /// Expires the current objects one rule matches, one keyset page at a time. The cursor
@@ -1720,13 +1772,35 @@ impl Storage for ObjectStorage {
     async fn complete_multipart_upload(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError> {
         let t = std::time::Instant::now();
-        let result = self
-            .complete_multipart_upload_inner(bucket, upload_id, parts)
-            .await;
+        // Runs in its own task so a dropped request cannot stop the object swap halfway, as
+        // UploadPart does.
+        let storage = self.clone();
+        let bucket_owned = bucket.to_string();
+        let key_owned = key.to_string();
+        let upload_id_owned = upload_id.to_string();
+        let parts_owned = parts.to_vec();
+        let result = match self
+            .publish_tasks
+            .spawn(async move {
+                storage
+                    .complete_multipart_upload_inner(
+                        &bucket_owned,
+                        &key_owned,
+                        &upload_id_owned,
+                        &parts_owned,
+                    )
+                    .await
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(StorageError::Io(std::io::Error::other(error))),
+        };
         let bytes = result.as_ref().map(|r| r.size).unwrap_or(0);
         self.record("complete_multipart_upload", t.elapsed(), bytes);
         result
@@ -1747,7 +1821,8 @@ impl Storage for ObjectStorage {
     ) -> Result<(), StorageError> {
         validate_bucket_name(bucket)?;
         validate_upload_id(upload_id)?;
-        let _upload_guard = self.upload_locks.lock(bucket, upload_id).await;
+        let _upload_guard = self.upload_locks.write(upload_id).await;
+        self.completed_uploads.remove(upload_id);
         let upload = self.meta.get_multipart_upload(upload_id).await?;
         if upload.bucket != bucket {
             return Err(StorageError::UploadNotFound(upload_id.to_string()));
