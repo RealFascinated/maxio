@@ -728,18 +728,6 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn remove_current_object_meta(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError> {
-        meta_op!(
-            self,
-            "remove_current_object_meta",
-            repos::remove_current_object(&self.ctx, bucket, key).await
-        )
-    }
-
     async fn create_multipart_upload(
         &self,
         meta: &MultipartUploadMeta,
