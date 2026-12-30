@@ -7,14 +7,20 @@ use std::time::{Duration, Instant};
 
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
+use maxio::storage::compression::Compression;
+use maxio::storage::compression_job::CompressOutcome;
 use maxio::storage::{
-    MetadataStore, ObjectStorage, PgMetadataStore, Storage, StorageError, VersioningState,
+    BatchDeleteObject, MetadataStore, ObjectStorage, PgMetadataStore, PutResult, Storage,
+    StorageError, VersioningState,
 };
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
+use tokio::task::JoinHandle;
 
 use crate::common::*;
-use crate::faulty_metadata::{FaultPlan, FaultyMetadataStore, WriteFault};
+use crate::faulty_metadata::{
+    COMPRESSION_JOB, FaultPlan, FaultyMetadataStore, HeldJobCall, WriteFault,
+};
 
 const BUCKET: &str = "fault-bucket";
 const KEY: &str = "obj.txt";
@@ -709,4 +715,377 @@ async fn multipart_abort_racing_complete_has_one_winner() {
             aborted
         );
     }
+}
+
+/// Size of the compressible objects; large enough that compressing one takes a while.
+const PAYLOAD_LEN: usize = 8 * 1024 * 1024;
+/// How long a competing task may stay blocked before the test calls it stuck behind the job.
+const STUCK_AFTER: Duration = Duration::from_secs(10);
+
+/// `PAYLOAD_LEN` bytes that compress well. `seed` changes the content, never the length.
+fn payload(seed: u8) -> Vec<u8> {
+    let line = format!("seed {seed:03} the quick brown fox jumps over the lazy dog\n");
+    line.repeat(PAYLOAD_LEN / line.len() + 1).into_bytes()[..PAYLOAD_LEN].to_vec()
+}
+
+/// Writes `bytes` to `KEY` and returns the write's result, so tests can compare etags and versions.
+async fn write_key(storage: Arc<dyn Storage>, bytes: Vec<u8>) -> Result<PutResult, StorageError> {
+    storage
+        .put_object(
+            BUCKET,
+            KEY,
+            "application/octet-stream",
+            Box::pin(std::io::Cursor::new(bytes)),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+}
+
+/// Stores an uncompressed `payload(seed)` under `KEY`, so the compression job has work to do.
+async fn raw_object(storage: &Arc<dyn Storage>, seed: u8) -> PutResult {
+    storage
+        .set_compression(BUCKET, Compression::None)
+        .await
+        .unwrap();
+    write_key(Arc::clone(storage), payload(seed)).await.unwrap()
+}
+
+/// Runs the compression job on `KEY`, or on `version_id` if given, as its own task. The task
+/// is scoped so the fault plan pauses only its metadata calls.
+fn spawn_compression(
+    storage: Arc<dyn Storage>,
+    version_id: Option<String>,
+) -> JoinHandle<Result<CompressOutcome, StorageError>> {
+    tokio::spawn(COMPRESSION_JOB.scope((), async move {
+        match version_id {
+            Some(version_id) => storage.compress_version(BUCKET, KEY, &version_id).await,
+            None => storage.compress_object(BUCKET, KEY).await,
+        }
+    }))
+}
+
+/// The job's held calls. The first read runs under the key lock. The second read is taken under
+/// the lock again, just before the swap. The size record is the last call before the swap.
+struct PausedJob {
+    first_read: HeldJobCall,
+    second_read: HeldJobCall,
+    size_record: HeldJobCall,
+}
+
+fn pause_job(fixture: &Fixture, version_id: Option<&str>) -> PausedJob {
+    let (read_method, record_method) = match version_id {
+        Some(_) => ("get_object_version_meta", "set_version_compressed_size"),
+        None => ("get_object_meta", "set_object_compressed_size"),
+    };
+    PausedJob {
+        first_read: fixture.plan.hold_job_call(read_method, 1),
+        second_read: fixture.plan.hold_job_call(read_method, 2),
+        size_record: fixture.plan.hold_job_call(record_method, 1),
+    }
+}
+
+/// Waits until the job has reached `step`, or fails the test.
+async fn reached(held: &HeldJobCall, step: &str) {
+    tokio::time::timeout(STUCK_AFTER, held.arrived())
+        .await
+        .unwrap_or_else(|_| panic!("compression job never reached {step}"));
+}
+
+/// Waits for a competing task to finish. A task still blocked behind the job's key lock fails.
+async fn finished<T>(task: JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(STUCK_AFTER, task)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{what} stayed blocked while the compression job held the key lock")
+        })
+        .expect("task panicked")
+}
+
+/// Polls until `condition` holds, failing the test after a deadline.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// A write writes its temp file before it waits for the key lock, so a temp file means it is
+/// queued behind the job.
+async fn wait_for_queued_write(fixture: &Fixture) {
+    wait_until("a competing write to queue behind the key lock", || {
+        count_leftover_temp_files(fixture._tmp.path()) > 0
+    })
+    .await;
+}
+
+/// Overwrites `KEY` while the job is paused before its second read. The job must skip the object.
+async fn overwrite_during_compression(writeback: bool) {
+    let fixture = fixture(writeback).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let overwrite = tokio::spawn(write_key(Arc::clone(&storage), payload(2)));
+    wait_for_queued_write(&fixture).await;
+    paused.first_read.release();
+    let written = finished(overwrite, "the overwrite").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped,
+        "writeback={writeback}"
+    );
+    let (mut body, meta) = storage.get_object(BUCKET, KEY).await.unwrap();
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, payload(2), "writeback={writeback}");
+    assert_eq!(meta.etag, written.etag, "writeback={writeback}");
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn compression_job_does_not_block_a_put_on_the_key() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let put = tokio::spawn(write_key(Arc::clone(&storage), payload(2)));
+    wait_for_queued_write(&fixture).await;
+    paused.first_read.release();
+    let written = finished(put, "the PUT").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    let (_, meta) = storage.get_object(BUCKET, KEY).await.unwrap();
+    assert_eq!(meta.etag, written.etag);
+    assert_eq!(read(&storage, KEY).await, payload(2));
+}
+
+#[tokio::test]
+async fn compression_job_does_not_block_a_delete_on_the_key() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let delete = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move { storage.delete_object(BUCKET, KEY).await }
+    });
+    paused.first_read.release();
+    finished(delete, "the DELETE").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    assert!(matches!(
+        storage.get_object(BUCKET, KEY).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn compression_job_does_not_block_a_bulk_delete_on_the_key() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let contexts_before = fixture.plan.put_context_calls();
+    let bulk = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move {
+            let object = BatchDeleteObject {
+                key: KEY.to_string(),
+                version_id: None,
+            };
+            storage.delete_objects_batch(BUCKET, &[object]).await
+        }
+    });
+    wait_until("the bulk delete to start", || {
+        fixture.plan.put_context_calls() > contexts_before
+    })
+    .await;
+    paused.first_read.release();
+    let results = finished(bulk, "the bulk delete").await.unwrap();
+    assert!(results.iter().all(|(_, outcome)| outcome.is_ok()));
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    assert!(matches!(
+        storage.get_object(BUCKET, KEY).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn compression_job_skips_an_overwrite_with_the_same_length() {
+    overwrite_during_compression(false).await;
+}
+
+#[tokio::test]
+async fn compression_job_skips_an_overwrite_with_write_back_cache() {
+    overwrite_during_compression(true).await;
+}
+
+#[tokio::test]
+async fn compression_job_does_not_resurrect_a_deleted_object() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let delete = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move { storage.delete_object(BUCKET, KEY).await }
+    });
+    paused.first_read.release();
+    finished(delete, "the DELETE").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    assert!(matches!(
+        storage.get_object(BUCKET, KEY).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn compression_job_skips_an_old_version_deleted_mid_compression() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    storage
+        .set_compression(BUCKET, Compression::None)
+        .await
+        .unwrap();
+    storage
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let old = write_key(Arc::clone(&storage), payload(1)).await.unwrap();
+    write_key(Arc::clone(&storage), payload(2)).await.unwrap();
+    let old_version = old.version_id.unwrap();
+    let paused = pause_job(&fixture, Some(&old_version));
+    let job = spawn_compression(Arc::clone(&storage), Some(old_version.clone()));
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let delete = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        let old_version = old_version.clone();
+        async move {
+            storage
+                .delete_object_version(BUCKET, KEY, &old_version)
+                .await
+        }
+    });
+    paused.first_read.release();
+    finished(delete, "the version DELETE").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    assert_eq!(read(&storage, KEY).await, payload(2));
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn compression_job_serves_the_promoted_version_after_current_is_deleted() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    storage
+        .set_compression(BUCKET, Compression::None)
+        .await
+        .unwrap();
+    storage
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    write_key(Arc::clone(&storage), payload(1)).await.unwrap();
+    let current = write_key(Arc::clone(&storage), payload(2)).await.unwrap();
+    let current_version = current.version_id.unwrap();
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+
+    let delete = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move {
+            storage
+                .delete_object_version(BUCKET, KEY, &current_version)
+                .await
+        }
+    });
+    paused.first_read.release();
+    finished(delete, "the version DELETE").await.unwrap();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    paused.second_read.release();
+    paused.size_record.release();
+    assert_eq!(
+        finished(job, "the compression job").await.unwrap(),
+        CompressOutcome::Skipped
+    );
+    assert_eq!(read(&storage, KEY).await, payload(1));
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn aborting_compression_at_its_second_read_removes_the_temp_file() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let paused = pause_job(&fixture, None);
+    let job = spawn_compression(Arc::clone(&storage), None);
+    reached(&paused.first_read, "its first metadata read").await;
+    paused.first_read.release();
+
+    reached(&paused.second_read, "its second metadata read").await;
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 1);
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    assert_eq!(count_leftover_temp_files(fixture._tmp.path()), 0);
 }

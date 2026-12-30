@@ -4,6 +4,7 @@
 //! generated from the trait.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use maxio::storage::{
     StorageError,
 };
 use std::collections::HashMap;
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 /// How the next scripted row write misbehaves. Each fault applies once.
@@ -31,12 +33,49 @@ pub enum WriteFault {
     Slow(Duration),
 }
 
-/// Faults waiting for the next object or part row write.
+tokio::task_local! {
+    /// Set around a compression job call. Only metadata calls made inside it can be held, so a
+    /// competing writer running in another task is never paused by mistake.
+    pub static COMPRESSION_JOB: ();
+}
+
+/// A held metadata call of the compression job. The job waits inside the call until released.
+struct JobCallHold {
+    method: &'static str,
+    /// 1-based: the `nth` job call to `method` is the one that waits.
+    nth: usize,
+    seen: usize,
+    arrived: Arc<Notify>,
+    open: watch::Receiver<bool>,
+}
+
+/// Test-side handle of a [`JobCallHold`].
+pub struct HeldJobCall {
+    arrived: Arc<Notify>,
+    open: watch::Sender<bool>,
+}
+
+impl HeldJobCall {
+    /// Resolves once the job has reached the held call and is waiting there.
+    pub async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// Lets the job continue past the held call.
+    pub fn release(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+/// Faults waiting for the next object or part row write, and pauses for the compression job.
 #[derive(Default)]
 pub struct FaultPlan {
     object_upsert: Mutex<Option<WriteFault>>,
     part_upsert: Mutex<Option<WriteFault>>,
     multipart_abort: Mutex<Option<WriteFault>>,
+    job_holds: Mutex<Vec<JobCallHold>>,
+    /// Calls to `fetch_put_bucket_context` from any task; the first step of every bulk delete.
+    put_context_calls: AtomicUsize,
 }
 
 impl FaultPlan {
@@ -50,6 +89,50 @@ impl FaultPlan {
 
     pub fn fail_next_abort(&self, fault: WriteFault) {
         *self.multipart_abort.lock().unwrap() = Some(fault);
+    }
+
+    /// Makes the `nth` (1-based) compression-job call to `method` wait until released.
+    pub fn hold_job_call(&self, method: &'static str, nth: usize) -> HeldJobCall {
+        let (open_sender, open_receiver) = watch::channel(false);
+        let arrived = Arc::new(Notify::new());
+        self.job_holds.lock().unwrap().push(JobCallHold {
+            method,
+            nth,
+            seen: 0,
+            arrived: Arc::clone(&arrived),
+            open: open_receiver,
+        });
+        HeldJobCall {
+            arrived,
+            open: open_sender,
+        }
+    }
+
+    /// Counts a metadata call and waits if it is a held compression-job call.
+    async fn pass_job_call(&self, method: &'static str) {
+        if COMPRESSION_JOB.try_with(|_| ()).is_err() {
+            return;
+        }
+        let open = {
+            let mut holds = self.job_holds.lock().unwrap();
+            let mut waiting_on = None;
+            for hold in holds.iter_mut().filter(|hold| hold.method == method) {
+                hold.seen += 1;
+                if hold.seen == hold.nth {
+                    hold.arrived.notify_one();
+                    waiting_on = Some(hold.open.clone());
+                }
+            }
+            waiting_on
+        };
+        if let Some(mut open) = open {
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+
+    /// Number of `fetch_put_bucket_context` calls so far.
+    pub fn put_context_calls(&self) -> usize {
+        self.put_context_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -320,6 +403,7 @@ impl MetadataStore for FaultyMetadataStore {
         etag: &str,
         compressed_size: u64,
     ) -> Result<bool, StorageError> {
+        self.plan.pass_job_call("set_object_compressed_size").await;
         self.inner
             .set_object_compressed_size(bucket, key, etag, compressed_size)
             .await
@@ -333,6 +417,7 @@ impl MetadataStore for FaultyMetadataStore {
         etag: &str,
         compressed_size: u64,
     ) -> Result<bool, StorageError> {
+        self.plan.pass_job_call("set_version_compressed_size").await;
         self.inner
             .set_version_compressed_size(bucket, key, version_id, etag, compressed_size)
             .await
@@ -352,6 +437,7 @@ impl MetadataStore for FaultyMetadataStore {
         &self,
         bucket: &str,
     ) -> Result<PutBucketContext, StorageError> {
+        self.plan.put_context_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.fetch_put_bucket_context(bucket).await
     }
 
@@ -371,6 +457,7 @@ impl MetadataStore for FaultyMetadataStore {
     }
 
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
+        self.plan.pass_job_call("get_object_meta").await;
         self.inner.get_object_meta(bucket, key).await
     }
 
@@ -496,6 +583,7 @@ impl MetadataStore for FaultyMetadataStore {
         key: &str,
         version_id: &str,
     ) -> Result<ObjectMeta, StorageError> {
+        self.plan.pass_job_call("get_object_version_meta").await;
         self.inner
             .get_object_version_meta(bucket, key, version_id)
             .await
