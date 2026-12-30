@@ -6,9 +6,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use tokio_util::io::ReaderStream;
 
 use crate::api::authz::check_object_access;
+use crate::api::body::stream_body;
 use crate::api::{acl, multipart};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
@@ -83,8 +83,7 @@ pub async fn get_object(
                 _ => S3Error::internal(e),
             })?;
 
-        let stream = ReaderStream::with_capacity(reader, 256 * 1024);
-        let body = Body::from_stream(stream);
+        let body = stream_body(reader, length);
         return Ok(Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header("Content-Type", &meta.content_type)
@@ -133,8 +132,7 @@ pub async fn get_object(
                         _ => S3Error::internal(e),
                     })?;
 
-                let stream = ReaderStream::with_capacity(reader, 256 * 1024);
-                let body = Body::from_stream(stream);
+                let body = stream_body(reader, length);
 
                 return Ok(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
@@ -191,8 +189,7 @@ pub async fn get_object(
         };
     }
 
-    let stream = ReaderStream::with_capacity(reader, 256 * 1024);
-    let body = Body::from_stream(stream);
+    let body = stream_body(reader, meta.size);
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
