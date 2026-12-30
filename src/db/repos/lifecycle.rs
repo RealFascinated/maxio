@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -155,7 +155,7 @@ pub async fn list_due_lifecycle_probes(
         .map(|probe| probe.target == LifecycleTarget::NoncurrentVersions)
         .collect();
 
-    let rows: Vec<DueProbeRow> = diesel::sql_query(DUE_PROBES_SQL)
+    let query = diesel::sql_query(DUE_PROBES_SQL)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Integer>, _>(indexes)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(bucket_ids)
         .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(lower_bounds)
@@ -163,8 +163,16 @@ pub async fn list_due_lifecycle_probes(
             upper_bounds,
         )
         .bind::<diesel::sql_types::Array<diesel::sql_types::Timestamptz>, _>(cutoffs)
-        .bind::<diesel::sql_types::Array<diesel::sql_types::Bool>, _>(noncurrent)
-        .load(&mut conn)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Bool>, _>(noncurrent);
+    // One plan serves every probe, and when a single bucket holds most rows the planner estimates
+    // that a full table scan is cheapest. Idle buckets would then each read the whole table.
+    let rows: Vec<DueProbeRow> = conn
+        .transaction::<_, diesel::result::Error, _>(async |conn| {
+            diesel::sql_query("SET LOCAL enable_seqscan = off")
+                .execute(conn)
+                .await?;
+            query.load(conn).await
+        })
         .await
         .map_err(db_err)?;
 
