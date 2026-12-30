@@ -495,6 +495,18 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        meta_op!(
+            self,
+            "existing_object_keys",
+            repos::existing_object_keys(&self.ctx, bucket, keys).await
+        )
+    }
+
     async fn delete_objects_by_keys(
         &self,
         bucket: &str,

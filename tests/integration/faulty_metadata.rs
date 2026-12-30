@@ -380,6 +380,14 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner.delete_object_meta(bucket, key).await
     }
 
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.existing_object_keys(bucket, keys).await
+    }
+
     async fn delete_objects_by_keys(
         &self,
         bucket: &str,

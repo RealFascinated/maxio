@@ -91,3 +91,6 @@ mod versioning;
 mod faulty_metadata;
 #[path = "integration/write_faults.rs"]
 mod write_faults;
+
+#[path = "integration/key_canonical.rs"]
+mod key_canonical;

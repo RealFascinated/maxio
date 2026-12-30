@@ -254,6 +254,14 @@ impl Harness {
 
 #[async_trait]
 impl MetadataStore for RacingMetadataStore {
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        self.inner.existing_object_keys(bucket, keys).await
+    }
+
     async fn create_bucket(&self, meta: &BucketMeta) -> Result<bool, StorageError> {
         self.inner.create_bucket(meta).await
     }
