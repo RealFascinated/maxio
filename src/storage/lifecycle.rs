@@ -22,8 +22,7 @@ pub fn rule_prefix(rule: &LifecycleRule) -> &str {
 }
 
 pub fn rule_matches_prefix(rule: &LifecycleRule, key: &str) -> bool {
-    let prefix = rule_prefix(rule);
-    prefix.is_empty() || key.starts_with(prefix)
+    key.starts_with(rule_prefix(rule))
 }
 
 pub fn action_cutoff(action: &LifecycleAction, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -167,6 +166,6 @@ mod tests {
     fn action_cutoff_subtracts_days() {
         let now = Utc::now();
         let cutoff = action_cutoff(&LifecycleAction::ExpireObjects { days: 30 }, now).unwrap();
-        assert!(cutoff < now);
+        assert_eq!(cutoff, now - Duration::days(30));
     }
 }
