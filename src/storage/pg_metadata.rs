@@ -189,17 +189,37 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn list_due_lifecycle_probes(
+        &self,
+        probes: &[repos::LifecycleProbe],
+    ) -> Result<Vec<usize>, StorageError> {
+        meta_op!(
+            self,
+            "list_due_lifecycle_probes",
+            repos::list_due_lifecycle_probes(&self.ctx, probes).await
+        )
+    }
+
     async fn list_expired_current_objects(
         &self,
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
         meta_op!(
             self,
             "list_expired_current_objects",
-            repos::list_expired_current_objects(&self.ctx, bucket_id, prefix, cutoff, limit).await
+            repos::list_expired_current_objects(
+                &self.ctx,
+                bucket_id,
+                prefix,
+                cutoff,
+                start_after,
+                limit
+            )
+            .await
         )
     }
 
@@ -208,12 +228,47 @@ impl MetadataStore for PgMetadataStore {
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&repos::ExpiredVersionRef>,
         limit: i64,
     ) -> Result<Vec<repos::ExpiredVersionRef>, StorageError> {
         meta_op!(
             self,
             "list_expired_noncurrent_versions",
-            repos::list_expired_noncurrent_versions(&self.ctx, bucket_id, prefix, cutoff, limit)
+            repos::list_expired_noncurrent_versions(
+                &self.ctx,
+                bucket_id,
+                prefix,
+                cutoff,
+                start_after,
+                limit
+            )
+            .await
+        )
+    }
+
+    async fn filter_still_due_current_objects(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keys: Vec<String>,
+    ) -> Result<Vec<String>, StorageError> {
+        meta_op!(
+            self,
+            "filter_still_due_current_objects",
+            repos::filter_still_due_current_objects(&self.ctx, bucket_id, cutoff, keys).await
+        )
+    }
+
+    async fn filter_still_due_noncurrent_versions(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        versions: Vec<repos::ExpiredVersionRef>,
+    ) -> Result<Vec<repos::ExpiredVersionRef>, StorageError> {
+        meta_op!(
+            self,
+            "filter_still_due_noncurrent_versions",
+            repos::filter_still_due_noncurrent_versions(&self.ctx, bucket_id, cutoff, versions)
                 .await
         )
     }
