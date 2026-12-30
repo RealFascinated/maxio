@@ -426,19 +426,6 @@ fn compressible(length: usize) -> Vec<u8> {
     (0..length).map(|index| ((index / 13) % 97) as u8).collect()
 }
 
-async fn enable_compression(base_url: &str, bucket: &str) {
-    let session = console_login(base_url).await;
-    let set = client()
-        .put(format!("{base_url}/api/buckets/{bucket}/compression"))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", base_url)
-        .json(&serde_json::json!({"enabled": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(set.status(), 200);
-}
-
 #[tokio::test]
 async fn test_removing_versions_keeps_compressed_current_readable() {
     let base_url = start_server().await;

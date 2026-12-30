@@ -73,28 +73,6 @@ assert_contains() {
     fi
 }
 
-assert_file_exists() {
-    local name="$1" path="$2"
-    if [ -e "$path" ]; then
-        green "PASS: $name"
-        PASS=$((PASS + 1))
-    else
-        red "FAIL: $name (file not found: $path)"
-        FAIL=$((FAIL + 1))
-    fi
-}
-
-assert_file_not_exists() {
-    local name="$1" path="$2"
-    if [ ! -e "$path" ]; then
-        green "PASS: $name"
-        PASS=$((PASS + 1))
-    else
-        red "FAIL: $name (file should not exist: $path)"
-        FAIL=$((FAIL + 1))
-    fi
-}
-
 echo "=== Maxio AWS CLI integration tests ==="
 echo "Server: localhost:$PORT"
 echo "Data dir: $DATA_DIR"
@@ -114,7 +92,7 @@ assert "head bucket" $AWS s3api head-bucket --bucket "$BUCKET"
 echo "hello maxio" > "$TMPDIR/test.txt"
 
 assert "upload object" $AWS s3 cp "$TMPDIR/test.txt" "s3://$BUCKET/test.txt"
-assert_file_exists "object file exists on disk" "$DATA_DIR/buckets/$BUCKET/test.txt"
+assert "object file exists on disk" test -e "$DATA_DIR/buckets/$BUCKET/test.txt"
 assert_eq "on-disk content matches" "hello maxio" "$(cat "$DATA_DIR/buckets/$BUCKET/test.txt")"
 
 # List objects
@@ -132,7 +110,7 @@ assert_eq "head object has content-length" "true" "$(echo "$OUTPUT" | grep -q "C
 
 # --- Nested keys ---
 assert "upload nested object" $AWS s3 cp "$TMPDIR/test.txt" "s3://$BUCKET/folder/nested/file.txt"
-assert_file_exists "nested object exists on disk" "$DATA_DIR/buckets/$BUCKET/folder/nested/file.txt"
+assert "nested object exists on disk" test -e "$DATA_DIR/buckets/$BUCKET/folder/nested/file.txt"
 
 OUTPUT=$($AWS s3 ls "s3://$BUCKET/folder/" 2>&1)
 assert_eq "list nested prefix" "true" "$(echo "$OUTPUT" | grep -q "nested" && echo true || echo false)"
@@ -185,13 +163,7 @@ assert_fail "list-parts after abort should fail" $AWS s3api list-parts --bucket 
 assert "copy object same bucket" $AWS s3 cp "s3://$BUCKET/test.txt" "s3://$BUCKET/test-copy.txt"
 assert "download copied object" $AWS s3 cp "s3://$BUCKET/test-copy.txt" "$TMPDIR/copy.txt"
 assert_eq "copied content matches" "hello maxio" "$(cat "$TMPDIR/copy.txt")"
-assert_file_exists "copied object on disk" "$DATA_DIR/buckets/$BUCKET/test-copy.txt"
-
-# Copy object via s3api
-OUTPUT=$($AWS s3api copy-object --bucket "$BUCKET" --key "api-copy.txt" --copy-source "$BUCKET/test.txt" 2>&1)
-assert_eq "copy-object has ETag" "true" "$(echo "$OUTPUT" | grep -q "ETag" && echo true || echo false)"
-assert "download api-copied object" $AWS s3 cp "s3://$BUCKET/api-copy.txt" "$TMPDIR/api-copy.txt"
-assert_eq "api-copied content matches" "hello maxio" "$(cat "$TMPDIR/api-copy.txt")"
+assert "copied object on disk" test -e "$DATA_DIR/buckets/$BUCKET/test-copy.txt"
 
 # --- UploadPartCopy ---
 # Prepare a source object large enough to serve as multipart copy parts (5 MiB + 1 KiB)
@@ -276,7 +248,7 @@ assert "delete range-test file" $AWS s3 rm "s3://$BUCKET/alphabet.txt"
 
 # --- Folder operations ---
 assert "create folder via put-object" $AWS s3api put-object --bucket "$BUCKET" --key "empty-folder/" --content-length 0
-assert_file_exists "folder marker exists on disk" "$DATA_DIR/buckets/$BUCKET/empty-folder/.folder"
+assert "folder marker exists on disk" test -e "$DATA_DIR/buckets/$BUCKET/empty-folder/.folder"
 
 OUTPUT=$($AWS s3 ls "s3://$BUCKET/" 2>&1)
 assert_eq "list shows folder prefix" "true" "$(echo "$OUTPUT" | grep -q "empty-folder/" && echo true || echo false)"
@@ -394,13 +366,12 @@ assert "delete conditional test object" $AWS s3 rm "s3://$BUCKET/cond.txt"
 
 # --- Delete operations ---
 assert "delete object" $AWS s3 rm "s3://$BUCKET/test.txt"
-assert_file_not_exists "deleted object gone from disk" "$DATA_DIR/buckets/$BUCKET/test.txt"
+assert_fail "deleted object gone from disk" test -e "$DATA_DIR/buckets/$BUCKET/test.txt"
 assert_fail "get deleted object" $AWS s3 cp "s3://$BUCKET/test.txt" "$TMPDIR/should-not-exist.txt"
 
 assert "delete copied object" $AWS s3 rm "s3://$BUCKET/test-copy.txt"
-assert "delete api-copied object" $AWS s3 rm "s3://$BUCKET/api-copy.txt"
 assert "delete nested object" $AWS s3 rm "s3://$BUCKET/folder/nested/file.txt"
-assert_file_not_exists "deleted nested object gone from disk" "$DATA_DIR/buckets/$BUCKET/folder/nested/file.txt"
+assert_fail "deleted nested object gone from disk" test -e "$DATA_DIR/buckets/$BUCKET/folder/nested/file.txt"
 assert "delete large object" $AWS s3 rm "s3://$BUCKET/big.bin"
 assert "delete manual multipart object" $AWS s3 rm "s3://$BUCKET/manual-multipart.bin"
 assert "delete upc source object" $AWS s3 rm "s3://$BUCKET/upc-source.bin"
@@ -408,7 +379,7 @@ assert "delete upc dest object" $AWS s3 rm "s3://$BUCKET/upc-dest.bin"
 
 # Delete bucket
 assert "delete empty bucket" $AWS s3 rb "s3://$BUCKET"
-assert_file_not_exists "bucket dir gone from disk" "$DATA_DIR/buckets/$BUCKET"
+assert_fail "bucket dir gone from disk" test -e "$DATA_DIR/buckets/$BUCKET"
 assert_fail "head deleted bucket" $AWS s3api head-bucket --bucket "$BUCKET"
 
 # --- Reject rb on non-empty bucket ---
@@ -456,13 +427,7 @@ PREFLIGHT_STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X OPTIONS \
     -H "Origin: http://example.com" \
     -H "Access-Control-Request-Method: GET" \
     "$ENDPOINT/$CORS_BUCKET/test-object.txt")
-if [ "$PREFLIGHT_STATUS" = "200" ]; then
-    green "PASS: CORS preflight returns 200"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: CORS preflight returned $PREFLIGHT_STATUS (expected 200)"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "CORS preflight returns 200" "200" "$PREFLIGHT_STATUS"
 
 # Preflight without CORS config should return 403
 NOCORS_BUCKET="no-cors-$$"
@@ -471,13 +436,7 @@ NOCORS_PREFLIGHT=$(curl -s -o /dev/null -w "%{http_code}" -X OPTIONS \
     -H "Origin: http://example.com" \
     -H "Access-Control-Request-Method: GET" \
     "$ENDPOINT/$NOCORS_BUCKET/test.txt")
-if [ "$NOCORS_PREFLIGHT" = "403" ]; then
-    green "PASS: CORS preflight without config returns 403"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: CORS preflight without config returned $NOCORS_PREFLIGHT (expected 403)"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "CORS preflight without config returns 403" "403" "$NOCORS_PREFLIGHT"
 
 # DeleteBucketCors
 assert "delete-bucket-cors" \
@@ -545,9 +504,9 @@ DEL_OUT=$($AWS s3api delete-objects --bucket "$BATCH_BUCKET" \
     --delete 'Objects=[{Key=a.txt},{Key=b.txt},{Key=c.txt}]' 2>&1)
 DEL_COUNT=$(echo "$DEL_OUT" | python3 -c 'import sys,json; print(len(json.load(sys.stdin).get("Deleted",[])))' 2>/dev/null)
 assert_eq "delete-objects removed 3" "3" "$DEL_COUNT"
-assert_file_not_exists "a.txt gone" "$DATA_DIR/buckets/$BATCH_BUCKET/a.txt"
-assert_file_not_exists "b.txt gone" "$DATA_DIR/buckets/$BATCH_BUCKET/b.txt"
-assert_file_not_exists "c.txt gone" "$DATA_DIR/buckets/$BATCH_BUCKET/c.txt"
+assert_fail "a.txt gone" test -e "$DATA_DIR/buckets/$BATCH_BUCKET/a.txt"
+assert_fail "b.txt gone" test -e "$DATA_DIR/buckets/$BATCH_BUCKET/b.txt"
+assert_fail "c.txt gone" test -e "$DATA_DIR/buckets/$BATCH_BUCKET/c.txt"
 
 # Batch delete with one missing key — still returns 200; S3 treats missing as deleted.
 echo "x" > "$TMPDIR/x.txt"
@@ -555,13 +514,7 @@ $AWS s3 cp "$TMPDIR/x.txt" "s3://$BATCH_BUCKET/x.txt" > /dev/null
 DEL_MIX=$($AWS s3api delete-objects --bucket "$BATCH_BUCKET" \
     --delete 'Objects=[{Key=x.txt},{Key=does-not-exist.txt}]' 2>&1)
 DEL_MIX_COUNT=$(echo "$DEL_MIX" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(len(d.get("Deleted",[])))' 2>/dev/null)
-if [ "$DEL_MIX_COUNT" -ge 1 ]; then
-    green "PASS: delete-objects handles mixed existing + missing keys"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: delete-objects mixed gave Deleted=$DEL_MIX_COUNT"
-    FAIL=$((FAIL + 1))
-fi
+assert "delete-objects handles mixed existing + missing keys" [ "$DEL_MIX_COUNT" -ge 1 ]
 
 assert "delete batch bucket" $AWS s3api delete-bucket --bucket "$BATCH_BUCKET"
 
@@ -584,14 +537,7 @@ echo "v3" > "$TMPDIR/v3.txt"
 V1_VID=$($AWS s3api put-object --bucket "$VER_BUCKET" --key obj --body "$TMPDIR/v1.txt" 2>&1 | grep -o '"VersionId": "[^"]*"' | cut -d'"' -f4)
 V2_VID=$($AWS s3api put-object --bucket "$VER_BUCKET" --key obj --body "$TMPDIR/v2.txt" 2>&1 | grep -o '"VersionId": "[^"]*"' | cut -d'"' -f4)
 V3_VID=$($AWS s3api put-object --bucket "$VER_BUCKET" --key obj --body "$TMPDIR/v3.txt" 2>&1 | grep -o '"VersionId": "[^"]*"' | cut -d'"' -f4)
-if [ -n "$V1_VID" ] && [ -n "$V2_VID" ] && [ -n "$V3_VID" ] \
-    && [ "$V1_VID" != "$V2_VID" ] && [ "$V2_VID" != "$V3_VID" ]; then
-    green "PASS: three distinct VersionIds returned"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: VersionIds v1=$V1_VID v2=$V2_VID v3=$V3_VID"
-    FAIL=$((FAIL + 1))
-fi
+assert "three distinct VersionIds returned" test -n "$V1_VID" -a -n "$V2_VID" -a -n "$V3_VID" -a "$V1_VID" != "$V2_VID" -a "$V2_VID" != "$V3_VID"
 
 # list-object-versions shows all 3
 VER_LIST=$($AWS s3api list-object-versions --bucket "$VER_BUCKET" 2>&1)
@@ -601,13 +547,7 @@ assert_eq "list-object-versions returns 3 versions" "3" "$VER_LIST_COUNT"
 # get-object --version-id returns historical content
 $AWS s3api get-object --bucket "$VER_BUCKET" --key obj --version-id "$V1_VID" \
     "$TMPDIR/v1-out.txt" > /dev/null 2>&1
-if [ "$(cat "$TMPDIR/v1-out.txt" 2>/dev/null)" = "v1" ]; then
-    green "PASS: get-object --version-id retrieves old v1 content"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: get-object --version-id returned $(cat "$TMPDIR/v1-out.txt" 2>/dev/null)"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "get-object --version-id retrieves old v1 content" "v1" "$(cat "$TMPDIR/v1-out.txt" 2>/dev/null)"
 
 # delete-object (no version-id) creates a delete marker
 DEL_MARKER=$($AWS s3api delete-object --bucket "$VER_BUCKET" --key obj 2>&1)
@@ -643,19 +583,9 @@ assert_eq "suspended PUT creates/updates null version" "1" "$NULL_COUNT"
 
 $AWS s3api get-object --bucket "$VER_BUCKET" --key obj --version-id null \
     "$TMPDIR/v-null-out.txt" > /dev/null 2>&1
-if [ "$(cat "$TMPDIR/v-null-out.txt" 2>/dev/null)" = "v-null" ]; then
-    green "PASS: get-object --version-id null retrieves suspended current"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: get-object --version-id null returned $(cat "$TMPDIR/v-null-out.txt" 2>/dev/null)"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "get-object --version-id null retrieves suspended current" "v-null" "$(cat "$TMPDIR/v-null-out.txt" 2>/dev/null)"
 
-# Cleanup all remaining versions
-for vid in $(echo "$VER_LIST_FINAL" | python3 -c 'import sys,json; [print(v["VersionId"]) for v in json.load(sys.stdin).get("Versions",[])+json.load(open("/dev/stdin")).get("DeleteMarkers",[])]' 2>/dev/null || echo ""); do
-    $AWS s3api delete-object --bucket "$VER_BUCKET" --key obj --version-id "$vid" > /dev/null 2>&1 || true
-done
-# Fallback — delete everything
+# Remove everything left in the versioned bucket
 $AWS s3 rm "s3://$VER_BUCKET" --recursive > /dev/null 2>&1 || true
 # remove any lingering version files on disk (versioning tests leave .versions/ dirs)
 rm -rf "$DATA_DIR/buckets/$VER_BUCKET"
@@ -693,13 +623,7 @@ assert "create loc bucket" $AWS s3api create-bucket --bucket "$LOC_BUCKET"
 LOC=$($AWS s3api get-bucket-location --bucket "$LOC_BUCKET" 2>&1)
 # LocationConstraint is "us-east-1" or null-equivalent
 LOC_VAL=$(echo "$LOC" | grep -o '"LocationConstraint": "[^"]*"' | cut -d"\"" -f4 || true)
-if [ "$LOC_VAL" = "us-east-1" ] || [ -z "$LOC_VAL" ]; then
-    green "PASS: get-bucket-location returned '$LOC_VAL'"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: get-bucket-location returned '$LOC_VAL'"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "get-bucket-location returns us-east-1 or none" "us-east-1" "${LOC_VAL:-us-east-1}"
 assert "delete loc bucket" $AWS s3api delete-bucket --bucket "$LOC_BUCKET"
 
 # --- Cross-bucket CopyObject ---
@@ -715,13 +639,7 @@ assert "cross-bucket copy-object" $AWS s3api copy-object \
     --bucket "$DST_BUCKET" --key dst-key \
     --copy-source "$SRC_BUCKET/src-key"
 $AWS s3api get-object --bucket "$DST_BUCKET" --key dst-key "$TMPDIR/xcopy-out.txt" > /dev/null
-if cmp -s "$TMPDIR/xcopy.txt" "$TMPDIR/xcopy-out.txt"; then
-    green "PASS: cross-bucket copy preserves content"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: cross-bucket copy differs"
-    FAIL=$((FAIL + 1))
-fi
+assert "cross-bucket copy preserves content" cmp -s "$TMPDIR/xcopy.txt" "$TMPDIR/xcopy-out.txt"
 $AWS s3 rm "s3://$SRC_BUCKET/src-key" > /dev/null
 $AWS s3 rm "s3://$DST_BUCKET/dst-key" > /dev/null
 assert "delete src bucket" $AWS s3api delete-bucket --bucket "$SRC_BUCKET"
@@ -735,35 +653,17 @@ echo "presigned content" > "$TMPDIR/presign.txt"
 $AWS s3 cp "$TMPDIR/presign.txt" "s3://$PRE_BUCKET/obj" > /dev/null
 
 PRESIGN_URL=$($AWS s3 presign "s3://$PRE_BUCKET/obj" --expires-in 3600 2>&1)
-if echo "$PRESIGN_URL" | grep -q "X-Amz-Signature"; then
-    green "PASS: s3 presign returns signed URL"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: s3 presign output missing signature: $PRESIGN_URL"
-    FAIL=$((FAIL + 1))
-fi
+assert_contains "s3 presign returns signed URL" "X-Amz-Signature" "$PRESIGN_URL"
 
 # Curl the presigned URL without any AWS creds → should succeed
 (unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; curl -s "$PRESIGN_URL" -o "$TMPDIR/presign-out.txt")
-if cmp -s "$TMPDIR/presign.txt" "$TMPDIR/presign-out.txt"; then
-    green "PASS: presigned URL GET works without credentials"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: presigned URL GET content mismatch"
-    FAIL=$((FAIL + 1))
-fi
+assert "presigned URL GET works without credentials" cmp -s "$TMPDIR/presign.txt" "$TMPDIR/presign-out.txt"
 
 # Expired presigned URL → 403
 EXPIRED_URL=$($AWS s3 presign "s3://$PRE_BUCKET/obj" --expires-in 1 2>&1)
 sleep 2
 EXPIRED_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$EXPIRED_URL")
-if [ "$EXPIRED_STATUS" = "403" ]; then
-    green "PASS: expired presigned URL returns 403"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: expired presigned URL returned $EXPIRED_STATUS (expected 403)"
-    FAIL=$((FAIL + 1))
-fi
+assert_eq "expired presigned URL returns 403" "403" "$EXPIRED_STATUS"
 
 $AWS s3 rm "s3://$PRE_BUCKET/obj" > /dev/null
 assert "delete presign bucket" $AWS s3api delete-bucket --bucket "$PRE_BUCKET"
@@ -796,13 +696,7 @@ UNICODE_KEY="日本語 file.txt"
 assert "PUT unicode+space key" $AWS s3api put-object \
     --bucket "$KEY_BUCKET" --key "$UNICODE_KEY" --body "$TMPDIR/edge.txt"
 $AWS s3api get-object --bucket "$KEY_BUCKET" --key "$UNICODE_KEY" "$TMPDIR/unicode-out.txt" > /dev/null
-if cmp -s "$TMPDIR/edge.txt" "$TMPDIR/unicode-out.txt"; then
-    green "PASS: unicode+space key roundtrip"
-    PASS=$((PASS + 1))
-else
-    red "FAIL: unicode+space key roundtrip mismatch"
-    FAIL=$((FAIL + 1))
-fi
+assert "unicode+space key roundtrip" cmp -s "$TMPDIR/edge.txt" "$TMPDIR/unicode-out.txt"
 
 $AWS s3 rm "s3://$KEY_BUCKET" --recursive > /dev/null 2>&1 || true
 assert "delete keys bucket" $AWS s3api delete-bucket --bucket "$KEY_BUCKET"

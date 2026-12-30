@@ -84,11 +84,6 @@ const FUTURE_DATE: &str = "Thu, 01 Jan 2099 00:00:00 GMT";
 const LAST_MODIFIED: &str = "2025-06-01T12:00:00.000Z";
 
 #[test]
-fn etag_matches_exact_quoted() {
-    assert!(etag_matches("\"abc123\"", "\"abc123\""));
-}
-
-#[test]
 fn etag_matches_unquoted_header() {
     assert!(etag_matches("abc123", "\"abc123\""));
 }

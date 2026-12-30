@@ -7,7 +7,6 @@ use crate::common::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use maxio::auth::signing_key_cache::SigningKeyCache;
 use maxio::iam::{CachingIamStore, IamStore, PgIamStore};
-use maxio::server;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -40,17 +39,7 @@ impl Server {
             100,
         )) as Arc<dyn IamStore>;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = server::build_router(state);
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        let url = serve(state).await;
 
         for (target, body) in [
             (format!("{url}/{BUCKET}"), vec![]),
@@ -152,9 +141,6 @@ impl Server {
             ))
             .await
             .unwrap();
-        let stalled = async {
-            self.get().await;
-        };
         let revoke_then_release = async {
             let mut observer = self.database().await;
             while diesel::sql_query(
@@ -171,7 +157,7 @@ impl Server {
             revoke.await;
             locker.batch_execute("COMMIT").await.unwrap();
         };
-        tokio::join!(stalled, revoke_then_release);
+        tokio::join!(self.get(), revoke_then_release);
     }
 
     async fn rename(&self, from: &str, to: &str) {

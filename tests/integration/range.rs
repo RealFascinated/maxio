@@ -1,85 +1,42 @@
 use crate::common::*;
 
-#[tokio::test]
-async fn test_get_object_range_first_bytes() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-bucket", base_url), vec![]).await;
-
-    let content: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-bucket/file.bin", base_url),
-        content.clone(),
-        vec![],
-    )
-    .await;
-
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-bucket/file.bin", base_url),
-        vec![],
-        vec![("range", "bytes=0-499")],
-    )
-    .await;
-
-    assert_eq!(resp.status(), 206);
-    assert_eq!(resp.headers()["content-length"], "500");
-    assert_eq!(resp.headers()["content-range"], "bytes 0-499/1000");
-    assert_eq!(resp.headers()["accept-ranges"], "bytes");
-    let body = resp.bytes().await.unwrap();
-    assert_eq!(body.as_ref(), &content[0..500]);
+/// Starts a fresh server holding `content` at `range-bucket/file.bin`. Returns the object URL
+/// and the server handle; the caller must keep the handle alive or the server's data dir and
+/// Postgres are dropped.
+async fn start_with_object(content: Vec<u8>, headers: Vec<(&str, &str)>) -> (ServerHandle, String) {
+    let server = start_server().await;
+    s3_request("PUT", &format!("{}/range-bucket", server), vec![]).await;
+    let object_url = format!("{}/range-bucket/file.bin", server);
+    s3_request_with_headers("PUT", &object_url, content, headers).await;
+    (server, object_url)
 }
 
 #[tokio::test]
-async fn test_get_object_range_middle_bytes() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-mid-bucket", base_url), vec![]).await;
+async fn test_get_object_range_first_bytes() {
+    let content: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
+    let (_server, object_url) = start_with_object(content.clone(), vec![]).await;
 
-    let content: Vec<u8> = (0..100).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-mid-bucket/file.bin", base_url),
-        content.clone(),
-        vec![],
-    )
-    .await;
-
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-mid-bucket/file.bin", base_url),
-        vec![],
-        vec![("range", "bytes=10-19")],
-    )
-    .await;
+    let resp =
+        s3_request_with_headers("GET", &object_url, vec![], vec![("range", "bytes=10-499")]).await;
 
     assert_eq!(resp.status(), 206);
-    assert_eq!(resp.headers()["content-length"], "10");
-    assert_eq!(resp.headers()["content-range"], "bytes 10-19/100");
+    assert_eq!(resp.headers()["content-length"], "490");
+    assert_eq!(resp.headers()["content-range"], "bytes 10-499/1000");
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    assert!(resp.headers().contains_key("etag"));
+    assert!(resp.headers().contains_key("last-modified"));
+    assert!(resp.headers().contains_key("content-type"));
     let body = resp.bytes().await.unwrap();
-    assert_eq!(body.as_ref(), &content[10..20]);
+    assert_eq!(body.as_ref(), &content[10..500]);
 }
 
 #[tokio::test]
 async fn test_get_object_range_suffix() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-sfx-bucket", base_url), vec![]).await;
-
     let content: Vec<u8> = (0u16..1000).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-sfx-bucket/file.bin", base_url),
-        content.clone(),
-        vec![],
-    )
-    .await;
+    let (_server, object_url) = start_with_object(content.clone(), vec![]).await;
 
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-sfx-bucket/file.bin", base_url),
-        vec![],
-        vec![("range", "bytes=-100")],
-    )
-    .await;
+    let resp =
+        s3_request_with_headers("GET", &object_url, vec![], vec![("range", "bytes=-100")]).await;
 
     assert_eq!(resp.status(), 206);
     assert_eq!(resp.headers()["content-length"], "100");
@@ -90,25 +47,11 @@ async fn test_get_object_range_suffix() {
 
 #[tokio::test]
 async fn test_get_object_range_open_end() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-open-bucket", base_url), vec![]).await;
-
     let content: Vec<u8> = (0u16..1000).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-open-bucket/file.bin", base_url),
-        content.clone(),
-        vec![],
-    )
-    .await;
+    let (_server, object_url) = start_with_object(content.clone(), vec![]).await;
 
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-open-bucket/file.bin", base_url),
-        vec![],
-        vec![("range", "bytes=500-")],
-    )
-    .await;
+    let resp =
+        s3_request_with_headers("GET", &object_url, vec![], vec![("range", "bytes=500-")]).await;
 
     assert_eq!(resp.status(), 206);
     assert_eq!(resp.headers()["content-length"], "500");
@@ -119,25 +62,11 @@ async fn test_get_object_range_open_end() {
 
 #[tokio::test]
 async fn test_get_object_range_clamp_beyond_end() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-clamp-bucket", base_url), vec![]).await;
-
     let content: Vec<u8> = (0..100).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-clamp-bucket/file.bin", base_url),
-        content.clone(),
-        vec![],
-    )
-    .await;
+    let (_server, object_url) = start_with_object(content.clone(), vec![]).await;
 
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-clamp-bucket/file.bin", base_url),
-        vec![],
-        vec![("range", "bytes=0-9999")],
-    )
-    .await;
+    let resp =
+        s3_request_with_headers("GET", &object_url, vec![], vec![("range", "bytes=0-9999")]).await;
 
     assert_eq!(resp.status(), 206);
     assert_eq!(resp.headers()["content-length"], "100");
@@ -148,21 +77,12 @@ async fn test_get_object_range_clamp_beyond_end() {
 
 #[tokio::test]
 async fn test_get_object_range_invalid_416() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-416-bucket", base_url), vec![]).await;
-
     let content: Vec<u8> = (0..100).map(|i| (i % 256) as u8).collect();
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-416-bucket/file.bin", base_url),
-        content,
-        vec![],
-    )
-    .await;
+    let (_server, object_url) = start_with_object(content, vec![]).await;
 
     let resp = s3_request_with_headers(
         "GET",
-        &format!("{}/range-416-bucket/file.bin", base_url),
+        &object_url,
         vec![],
         vec![("range", "bytes=5000-6000")],
     )
@@ -173,76 +93,19 @@ async fn test_get_object_range_invalid_416() {
 
 #[tokio::test]
 async fn test_get_object_no_range_has_accept_ranges() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-ar-bucket", base_url), vec![]).await;
+    let (_server, object_url) = start_with_object(b"hello".to_vec(), vec![]).await;
 
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-ar-bucket/file.txt", base_url),
-        b"hello".to_vec(),
-        vec![],
-    )
-    .await;
-
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-ar-bucket/file.txt", base_url),
-        vec![],
-        vec![],
-    )
-    .await;
+    let resp = s3_request_with_headers("GET", &object_url, vec![], vec![]).await;
 
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers()["accept-ranges"], "bytes");
 }
 
 #[tokio::test]
-async fn test_get_object_range_preserves_headers() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-hdr-bucket", base_url), vec![]).await;
-
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-hdr-bucket/file.txt", base_url),
-        b"hello world".to_vec(),
-        vec![("content-type", "text/plain")],
-    )
-    .await;
-
-    let resp = s3_request_with_headers(
-        "GET",
-        &format!("{}/range-hdr-bucket/file.txt", base_url),
-        vec![],
-        vec![("range", "bytes=0-4")],
-    )
-    .await;
-
-    assert_eq!(resp.status(), 206);
-    assert!(resp.headers().contains_key("etag"));
-    assert!(resp.headers().contains_key("last-modified"));
-    assert!(resp.headers().contains_key("content-type"));
-}
-
-#[tokio::test]
 async fn test_head_object_accept_ranges() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/range-head-bucket", base_url), vec![]).await;
+    let (_server, object_url) = start_with_object(b"hello".to_vec(), vec![]).await;
 
-    s3_request_with_headers(
-        "PUT",
-        &format!("{}/range-head-bucket/file.txt", base_url),
-        b"hello".to_vec(),
-        vec![],
-    )
-    .await;
-
-    let resp = s3_request_with_headers(
-        "HEAD",
-        &format!("{}/range-head-bucket/file.txt", base_url),
-        vec![],
-        vec![],
-    )
-    .await;
+    let resp = s3_request_with_headers("HEAD", &object_url, vec![], vec![]).await;
 
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers()["accept-ranges"], "bytes");

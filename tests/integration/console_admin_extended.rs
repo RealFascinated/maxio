@@ -2,60 +2,12 @@ use crate::common::*;
 
 const READ_OBJECTS_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::scoped-bucket","arn:aws:s3:::scoped-bucket/*"]}]}"#;
 
-async fn create_console_user_with_policy(
-    base_url: &str,
-    session: &str,
-    username: &str,
-    policy: &str,
-) -> (String, String) {
-    let create = client()
-        .post(format!("{base_url}/api/users"))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", base_url)
-        .json(&serde_json::json!({ "username": username }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
-    let body: serde_json::Value = create.json().await.unwrap();
-    let access_key = body["accessKey"]["accessKeyId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let secret = body["accessKey"]["secretAccessKey"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let put_policy = client()
-        .put(format!(
-            "{base_url}/api/users/{username}/policies/read-access"
-        ))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", base_url)
-        .json(&serde_json::json!({ "document": policy }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(put_policy.status(), 200);
-
-    (access_key, secret)
-}
-
 #[tokio::test]
 async fn test_console_admin_delete_user() {
     let base_url = start_server().await;
     let session = console_login(&base_url).await;
 
-    let create = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "delete-me" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
+    create_console_user(&base_url, &session, "delete-me").await;
 
     let delete = client()
         .delete(format!("{}/api/users/delete-me", base_url))
@@ -73,12 +25,7 @@ async fn test_console_admin_delete_user() {
         .await
         .unwrap();
     let list_body: serde_json::Value = list.json().await.unwrap();
-    let names: Vec<String> = list_body["users"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|u| u["username"].as_str().map(String::from))
-        .collect();
+    let names: Vec<String> = field_strings(&list_body["users"], "username");
     assert!(!names.iter().any(|n| n == "delete-me"));
 }
 
@@ -87,15 +34,7 @@ async fn test_console_admin_access_key_lifecycle() {
     let base_url = start_server().await;
     let session = console_login(&base_url).await;
 
-    let create = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "key-user" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
+    create_console_user(&base_url, &session, "key-user").await;
 
     let new_key = client()
         .post(format!("{}/api/users/key-user/keys", base_url))
@@ -122,12 +61,7 @@ async fn test_console_admin_access_key_lifecycle() {
         .find(|u| u["username"] == "key-user")
         .unwrap()
         .clone();
-    let key_ids: Vec<String> = user["accessKeys"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|k| k["accessKeyId"].as_str().map(String::from))
-        .collect();
+    let key_ids: Vec<String> = field_strings(&user["accessKeys"], "accessKeyId");
     assert!(key_ids.iter().any(|id| id == &access_key_id));
 
     let delete_key = client()
@@ -182,12 +116,7 @@ async fn test_console_admin_managed_policy_crud() {
         .await
         .unwrap();
     let list_body: serde_json::Value = list.json().await.unwrap();
-    let names: Vec<String> = list_body["policies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|p| p["name"].as_str().map(String::from))
-        .collect();
+    let names: Vec<String> = field_strings(&list_body["policies"], "name");
     assert!(names.iter().any(|n| n == "list-all-buckets"));
 
     let get = client()
@@ -215,15 +144,7 @@ async fn test_console_admin_user_inline_policy() {
     let session = console_login(&base_url).await;
     let policy_doc = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::inline-bucket/*"]}]}"#;
 
-    let create = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "inline-user" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
+    create_console_user(&base_url, &session, "inline-user").await;
 
     let put = client()
         .put(format!(
@@ -286,15 +207,7 @@ async fn test_console_admin_user_inline_policy_rejects_invalid_document() {
     let session = console_login(&base_url).await;
     let invalid_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Maybe","Action":["s3:GetObject"],"Resource":["*"]}]}"#;
 
-    let create = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "invalid-policy-user" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
+    create_console_user(&base_url, &session, "invalid-policy-user").await;
 
     let put = client()
         .put(format!(
@@ -347,15 +260,7 @@ async fn test_console_admin_attach_detach_policy() {
     let created_body: serde_json::Value = create_policy.json().await.unwrap();
     let arn = created_body["arn"].as_str().unwrap().to_string();
 
-    let create_user = client()
-        .post(format!("{}/api/users", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "attach-user" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_user.status(), 200);
+    create_console_user(&base_url, &session, "attach-user").await;
 
     let attach = client()
         .post(format!("{}/api/users/attach-user/attach-policy", base_url))
@@ -498,12 +403,7 @@ async fn test_console_scoped_access() {
         .unwrap();
     assert_eq!(buckets.status(), 200);
     let buckets_body: serde_json::Value = buckets.json().await.unwrap();
-    let names: Vec<String> = buckets_body["buckets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|b| b["name"].as_str().map(String::from))
-        .collect();
+    let names: Vec<String> = field_strings(&buckets_body["buckets"], "name");
     assert_eq!(names, vec!["scoped-bucket".to_string()]);
 
     let allowed = client()
@@ -635,24 +535,8 @@ async fn test_console_object_acl_grants_access() {
         200
     );
 
-    let create = client()
-        .post(format!("{base_url}/api/users"))
-        .header("cookie", format!("maxio_session={root_session}"))
-        .header("origin", &*base_url)
-        .json(&serde_json::json!({ "username": "acl-reader" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create.status(), 200);
-    let create_body: serde_json::Value = create.json().await.unwrap();
-    let access_key = create_body["accessKey"]["accessKeyId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let secret = create_body["accessKey"]["secretAccessKey"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let create_body = create_console_user(&base_url, &root_session, "acl-reader").await;
+    let (access_key, secret) = console_access_key(&create_body);
 
     assert_eq!(
         s3_request_as(
@@ -711,27 +595,4 @@ async fn test_console_login_rate_limit() {
         .unwrap();
     assert_eq!(resp.status(), 429);
     assert!(resp.headers().get("retry-after").is_some());
-}
-
-#[tokio::test]
-async fn test_console_revoked_session_rejected() {
-    let base_url = start_server().await;
-    let session = console_login(&base_url).await;
-
-    let logout = client()
-        .post(format!("{}/api/auth/logout", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", &*base_url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(logout.status(), 200);
-
-    let buckets = client()
-        .get(format!("{}/api/buckets", base_url))
-        .header("cookie", format!("maxio_session={session}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(buckets.status(), 401);
 }

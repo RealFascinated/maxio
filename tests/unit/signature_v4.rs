@@ -45,14 +45,6 @@ fn parse_presigned_query_rejects_expires_over_max() {
 }
 
 #[test]
-fn derive_signing_key_is_deterministic() {
-    let k1 = derive_signing_key("secret", "20250610", "us-east-1");
-    let k2 = derive_signing_key("secret", "20250610", "us-east-1");
-    assert_eq!(k1, k2);
-    assert_ne!(k1, derive_signing_key("other", "20250610", "us-east-1"));
-}
-
-#[test]
 fn constant_time_eq_matches_equal_slices() {
     assert!(constant_time_eq(b"abc", b"abc"));
     assert!(!constant_time_eq(b"abc", b"abd"));

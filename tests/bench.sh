@@ -92,6 +92,8 @@ detect_platform() {
 }
 
 PLATFORM=$(detect_platform)
+OS="${PLATFORM%-*}"
+ARCH="${PLATFORM#*-}"
 
 # --- Auto-download dependencies ---
 # Add cache dir to PATH so previously downloaded binaries are found
@@ -103,22 +105,12 @@ ensure_go() {
     if command -v go &>/dev/null; then return; fi
     mkdir -p "$BIN_DIR"
     bold "Downloading Go $GO_VERSION..."
-    local arch url
     case "$PLATFORM" in
-        linux-amd64)  arch="amd64" ;;
-        linux-arm64)  arch="arm64" ;;
-        darwin-amd64) arch="amd64" ;;
-        darwin-arm64) arch="arm64" ;;
+        linux-amd64|linux-arm64|darwin-amd64|darwin-arm64) ;;
         *) red "Unsupported platform: $PLATFORM"; exit 1 ;;
     esac
-    local os
-    case "$PLATFORM" in
-        linux-*)  os="linux" ;;
-        darwin-*) os="darwin" ;;
-    esac
-    url="https://go.dev/dl/go${GO_VERSION}.${os}-${arch}.tar.gz"
+    local url="https://go.dev/dl/go${GO_VERSION}.${OS}-${ARCH}.tar.gz"
     curl -fsSL "$url" | tar xz -C "$BIN_DIR" 2>/dev/null
-    export PATH="$BIN_DIR/go/bin:$PATH"
     export GOPATH="$BIN_DIR/gopath"
     green "  Go $GO_VERSION downloaded"
 }
@@ -140,15 +132,11 @@ ensure_minio() {
     if command -v minio &>/dev/null; then return; fi
     mkdir -p "$BIN_DIR"
     bold "Downloading minio..."
-    local os arch url
     case "$PLATFORM" in
-        linux-amd64)  os="linux";  arch="amd64" ;;
-        linux-arm64)  os="linux";  arch="arm64" ;;
-        darwin-amd64) os="darwin"; arch="amd64" ;;
-        darwin-arm64) os="darwin"; arch="arm64" ;;
+        linux-amd64|linux-arm64|darwin-amd64|darwin-arm64) ;;
         *) red "Unsupported platform: $PLATFORM"; exit 1 ;;
     esac
-    url="https://dl.min.io/server/minio/release/${os}-${arch}/minio"
+    local url="https://dl.min.io/server/minio/release/${OS}-${ARCH}/minio"
     curl -fsSL -o "$BIN_DIR/minio" "$url"
     chmod +x "$BIN_DIR/minio"
     green "  minio downloaded"
@@ -173,28 +161,21 @@ ensure_maxio() {
         # Always download latest release from GitHub (don't cache — version matters)
         mkdir -p "$BIN_DIR"
         bold "Downloading maxio (latest release)..."
-        local arch url
+        # MaxIO publishes no darwin-amd64 build
         case "$PLATFORM" in
-            linux-amd64)  arch="amd64" ;;
-            linux-arm64)  arch="arm64" ;;
-            darwin-arm64) arch="arm64" ;;
+            linux-amd64|linux-arm64|darwin-arm64) ;;
             *) red "No MaxIO release for $PLATFORM. Provide with: --maxio-bin=PATH"; exit 1 ;;
         esac
-        local os_name
-        case "$PLATFORM" in
-            linux-*)  os_name="linux" ;;
-            darwin-*) os_name="macos" ;;
-        esac
+        local os_name="${OS/darwin/macos}"
         # Get latest release tag via GitHub API
         local tag
         tag=$(curl -fsSL "https://api.github.com/repos/coollabsio/maxio/releases/latest" \
             | grep '"tag_name"' | cut -d'"' -f4)
         local version="${tag#v}"
-        url="https://github.com/coollabsio/maxio/releases/download/${tag}/maxio-${os_name}-${arch}-${version}.tar.gz"
+        local url="https://github.com/coollabsio/maxio/releases/download/${tag}/maxio-${os_name}-${ARCH}-${version}.tar.gz"
         curl -fsSL "$url" | tar xz -C "$BIN_DIR" 2>/dev/null
         chmod +x "$BIN_DIR/maxio"
         MAXIO_BIN="$BIN_DIR/maxio"
-        export PATH="$BIN_DIR:$PATH"
         green "  maxio $version downloaded"
     fi
 }
@@ -240,6 +221,7 @@ check_port() {
 # --- Wait for server health ---
 wait_for_health() {
     local url="$1" name="$2" log_file="${3:-}" pid="${4:-}" max_wait=20
+    local failure_message=" timeout after ${max_wait}s"
     printf "  Waiting for %s..." "$name"
     for i in $(seq 1 $max_wait); do
         if curl -sf "$url" &>/dev/null; then
@@ -247,15 +229,12 @@ wait_for_health() {
             return 0
         fi
         if [ -n "$pid" ] && [ -n "$log_file" ] && [ -f "$log_file" ] && ! kill -0 "$pid" 2>/dev/null; then
-            red " process exited"
-            echo
-            red "Last lines from $log_file:"
-            tail -30 "$log_file" >&2 || true
-            return 1
+            failure_message=" process exited"
+            break
         fi
         sleep 1
     done
-    red " timeout after ${max_wait}s"
+    red "$failure_message"
     if [ -n "$log_file" ] && [ -f "$log_file" ]; then
         echo
         red "Last lines from $log_file:"
@@ -269,12 +248,6 @@ start_maxio() {
     if [ -n "$MAXIO_HOST" ]; then
         yellow "Using external MaxIO: $MAXIO_HOST"
         return
-    fi
-    if [ -z "$MAXIO_DATABASE_URL" ]; then
-        red "MAXIO_DATABASE_URL is required (MaxIO stores metadata in Postgres)."
-        red "  export MAXIO_DATABASE_URL=postgres://maxio:maxio@127.0.0.1:5432/maxio"
-        red "  docker compose up postgres -d"
-        exit 1
     fi
     check_port "$MAXIO_PORT"
     mkdir -p "$MAXIO_DATA"
@@ -331,6 +304,22 @@ extract_throughput() {
     echo "${avg:-N/A}"
 }
 
+# Runs warp with the flags shared by both servers. Reads warp_cmd and name from
+# the calling run_bench scope; extra args after <file> are passed through.
+run_warp() {
+    local host="$1" benchdata_file="$2"
+    shift 2
+    warp "$warp_cmd" \
+        --host "$host" \
+        --access-key "$ACCESS_KEY" \
+        --secret-key "$SECRET_KEY" \
+        --benchdata "$benchdata_file" \
+        --duration "$DURATION" \
+        --bucket "warp-$name" \
+        --no-color \
+        "$@" 2>&1
+}
+
 run_bench() {
     local name="$1" label="$2"
     shift 2
@@ -350,29 +339,13 @@ run_bench() {
     # Run against MaxIO
     echo
     green "--- MaxIO ($(maxio_host)) ---"
-    maxio_output=$(warp "$warp_cmd" \
-        --host "$(maxio_host)" \
-        --access-key "$ACCESS_KEY" \
-        --secret-key "$SECRET_KEY" \
-        --benchdata "$maxio_file" \
-        --duration "$DURATION" \
-        --bucket "warp-$name" \
-        --no-color \
-        "$@" 2>&1) || true
+    maxio_output=$(run_warp "$(maxio_host)" "$maxio_file" "$@") || true
     echo "$maxio_output"
 
     # Run against MinIO
     echo
     green "--- MinIO ($(minio_host)) ---"
-    minio_output=$(warp "$warp_cmd" \
-        --host "$(minio_host)" \
-        --access-key "$ACCESS_KEY" \
-        --secret-key "$SECRET_KEY" \
-        --benchdata "$minio_file" \
-        --duration "$DURATION" \
-        --bucket "warp-$name" \
-        --no-color \
-        "$@" 2>&1) || true
+    minio_output=$(run_warp "$(minio_host)" "$minio_file" "$@") || true
     echo "$minio_output"
 
     # Compare (MinIO as baseline, MaxIO as "after")

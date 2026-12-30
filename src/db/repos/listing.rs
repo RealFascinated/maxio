@@ -18,6 +18,11 @@ pub use console_list_sort::{ConsoleListSort, SortOrder, is_file_cursor};
 
 pub(crate) const DELIMITED_SCAN_BATCH: usize = 200;
 
+/// Appended to a folder to form the cursor that resumes after every key the folder covers. U+10FFFF
+/// is the largest code point, so `folder + FOLDER_END` sorts after every `folder...` key in byte order.
+/// Keys added under the folder between two pages are then skipped instead of re-listing the folder.
+pub const FOLDER_END: char = '\u{10FFFF}';
+
 /// Where a key-ordered batch begins: strictly after a key (a continuation token) or at a key (a
 /// seek past a folder to the first key that follows it).
 pub(super) enum KeyStart {
@@ -114,30 +119,6 @@ pub(super) fn key_contains(
 ) -> Box<dyn BoxableExpression<objects::table, diesel::pg::Pg, SqlType = Bool>> {
     let pattern = format!("%{}%", super::escape_like(search));
     Box::new(sql::<Bool>("key COLLATE \"default\" ILIKE ").bind::<Text, _>(pattern))
-}
-
-/// Largest key under `key_prefix`, used as the continuation token when a page stops right after a
-/// folder: every key the folder covers is then at or before the token.
-pub async fn max_key_under_prefix(
-    ctx: &DbContext,
-    bucket_name: &str,
-    key_prefix: &str,
-) -> Result<Option<String>, StorageError> {
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-
-    filter_key_prefix(
-        objects::table
-            .filter(objects::bucket_id.eq(bucket_id))
-            .into_boxed(),
-        key_prefix,
-    )
-    .order(objects::key.desc())
-    .select(objects::key)
-    .first::<String>(&mut conn)
-    .await
-    .optional()
-    .map_err(db_err)
 }
 
 pub async fn list_objects_page(
@@ -395,11 +376,7 @@ async fn list_objects_delimited_page_key_scan(
                 },
             };
             let resume = match &open_folder {
-                Some(folder) => Some(
-                    max_key_under_prefix(ctx, bucket_name, folder)
-                        .await?
-                        .unwrap_or_else(|| folder.clone()),
-                ),
+                Some(folder) => Some(format!("{folder}{FOLDER_END}")),
                 None => handled,
             };
             // A pending entry proves more keys; otherwise the batch's truncation or a probe does.
