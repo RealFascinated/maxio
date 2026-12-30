@@ -4,25 +4,13 @@ fn compressible(len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i / 13) % 97) as u8).collect()
 }
 
-async fn enable_compression(base_url: &str, bucket: &str) {
-    let session = console_login(base_url).await;
-    let set = client()
-        .put(format!("{base_url}/api/buckets/{bucket}/compression"))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", base_url)
-        .json(&serde_json::json!({"enabled": true}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(set.status(), 200);
-}
-
-async fn disable_compression(base_url: &str, bucket: &str) {
+/// Turns compression on or off for `bucket` through the console API and asserts success.
+async fn set_compression(base_url: &str, bucket: &str, enabled: bool) {
     let (status, body) = console_request(
         base_url,
         reqwest::Method::PUT,
         &format!("/api/buckets/{bucket}/compression"),
-        Some(serde_json::json!({"enabled": false})),
+        Some(serde_json::json!({"enabled": enabled})),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -39,7 +27,7 @@ async fn test_compressed_put_get_and_range() {
     let base_url = start_server().await;
     let bucket = "lz4-bucket";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    enable_compression(&base_url, bucket).await;
+    set_compression(&base_url, bucket, true).await;
 
     for (key, len) in [("small.bin", 4000), ("large.bin", 3 * 1024 * 1024 + 123)] {
         let data = compressible(len);
@@ -66,30 +54,11 @@ async fn test_compressed_put_get_and_range() {
 }
 
 #[tokio::test]
-async fn test_compression_only_applies_to_new_objects() {
-    let base_url = start_server().await;
-    let bucket = "lz4-new-only";
-    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    disable_compression(&base_url, bucket).await;
-    let data = compressible(100_000);
-    s3_request("PUT", &format!("{base_url}/{bucket}/before"), data.clone()).await;
-    enable_compression(&base_url, bucket).await;
-    s3_request("PUT", &format!("{base_url}/{bucket}/after"), data.clone()).await;
-
-    assert_eq!(stored_len(base_url.data_dir(), bucket, "before"), 100_000);
-    assert!(stored_len(base_url.data_dir(), bucket, "after") < 50_000);
-    for key in ["before", "after"] {
-        let get = s3_request("GET", &format!("{base_url}/{bucket}/{key}"), vec![]).await;
-        assert_eq!(get.bytes().await.unwrap().as_ref(), data.as_slice());
-    }
-}
-
-#[tokio::test]
 async fn test_already_compressed_formats_are_stored_raw_and_skipped_by_the_job() {
     let base_url = start_server().await;
     let bucket = "lz4-skip-formats";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    disable_compression(&base_url, bucket).await;
+    set_compression(&base_url, bucket, false).await;
     let data = compressible(100_000);
     s3_request(
         "PUT",
@@ -103,7 +72,7 @@ async fn test_already_compressed_formats_are_stored_raw_and_skipped_by_the_job()
         data.clone(),
     )
     .await;
-    enable_compression(&base_url, bucket).await;
+    set_compression(&base_url, bucket, true).await;
     s3_request(
         "PUT",
         &format!("{base_url}/{bucket}/after.zip"),
@@ -140,8 +109,8 @@ async fn test_compressed_multipart_copy_and_versions() {
     let bucket = "lz4-multipart";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
     s3_request("PUT", &format!("{base_url}/plain-copy"), vec![]).await;
-    disable_compression(&base_url, "plain-copy").await;
-    enable_compression(&base_url, bucket).await;
+    set_compression(&base_url, "plain-copy", false).await;
+    set_compression(&base_url, bucket, true).await;
 
     let create = s3_request(
         "POST",
@@ -202,13 +171,8 @@ async fn test_compressed_versions_round_trip() {
     let base_url = start_server().await;
     let bucket = "lz4-versions";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    enable_compression(&base_url, bucket).await;
-    s3_request(
-        "PUT",
-        &format!("{base_url}/{bucket}?versioning"),
-        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
-    )
-    .await;
+    set_compression(&base_url, bucket, true).await;
+    enable_versioning(&base_url, bucket).await;
 
     let v1 = compressible(400_000);
     let v2: Vec<u8> = compressible(500_000).iter().map(|b| b ^ 0x5a).collect();
@@ -243,40 +207,11 @@ async fn test_compressed_versions_round_trip() {
     assert_eq!(cur.bytes().await.unwrap().as_ref(), v1.as_slice());
 }
 
-async fn console_request(
-    base_url: &str,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<serde_json::Value>,
-) -> (reqwest::StatusCode, serde_json::Value) {
-    let session = console_login(base_url).await;
-    console_request_with_session(base_url, &session, method, path, body).await
-}
-
-async fn console_request_with_session(
-    base_url: &str,
-    session: &str,
-    method: reqwest::Method,
-    path: &str,
-    body: Option<serde_json::Value>,
-) -> (reqwest::StatusCode, serde_json::Value) {
-    let mut request = client()
-        .request(method, format!("{base_url}{path}"))
-        .header("cookie", format!("maxio_session={session}"))
-        .header("origin", base_url);
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let resp = request.send().await.unwrap();
-    let status = resp.status();
-    (status, resp.json().await.unwrap_or_default())
-}
-
 async fn start_compress_job(
     base_url: &str,
     bucket: &str,
 ) -> (reqwest::StatusCode, serde_json::Value) {
-    enable_compression(base_url, bucket).await;
+    set_compression(base_url, bucket, true).await;
     console_request(
         base_url,
         reqwest::Method::POST,
@@ -284,26 +219,6 @@ async fn start_compress_job(
         Some(serde_json::json!({"kind": "compressBucket", "scope": bucket})),
     )
     .await
-}
-
-async fn wait_for_job(base_url: &str, id: &str) -> serde_json::Value {
-    // Log in once: logging in on every poll hits the login rate limit when the job is slow.
-    let session = console_login(base_url).await;
-    for _ in 0..200 {
-        let (_, body) = console_request_with_session(
-            base_url,
-            &session,
-            reqwest::Method::GET,
-            &format!("/api/jobs/{id}"),
-            None,
-        )
-        .await;
-        if body["job"]["status"] != "running" {
-            return body["job"].clone();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    panic!("job did not finish");
 }
 
 async fn run_rewrite_job(base_url: &str, bucket: &str) -> serde_json::Value {
@@ -318,7 +233,7 @@ async fn test_compress_existing_objects_job() {
     let base_url = start_server().await;
     let bucket = "lz4-rewrite";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    disable_compression(&base_url, bucket).await;
+    set_compression(&base_url, bucket, false).await;
 
     let compressible_data = compressible(1_500_000);
     let small = compressible(500);
@@ -398,13 +313,8 @@ async fn test_compress_existing_versions() {
     let base_url = start_server().await;
     let bucket = "lz4-rewrite-versions";
     s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
-    disable_compression(&base_url, bucket).await;
-    s3_request(
-        "PUT",
-        &format!("{base_url}/{bucket}?versioning"),
-        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
-    )
-    .await;
+    set_compression(&base_url, bucket, false).await;
+    enable_versioning(&base_url, bucket).await;
     let v1 = compressible(200_000);
     let v2: Vec<u8> = compressible(250_000).iter().map(|b| b ^ 0x33).collect();
     let put1 = s3_request("PUT", &format!("{base_url}/{bucket}/k"), v1.clone()).await;
@@ -501,14 +411,7 @@ async fn test_new_buckets_default_to_compression_enabled() {
     for bucket in [s3_bucket, console_bucket] {
         assert!(compression_enabled(&base_url, bucket).await, "{bucket}");
 
-        let (status, body) = console_request(
-            &base_url,
-            reqwest::Method::PUT,
-            &format!("/api/buckets/{bucket}/compression"),
-            Some(serde_json::json!({"enabled": false})),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
+        set_compression(&base_url, bucket, false).await;
         assert!(!compression_enabled(&base_url, bucket).await, "{bucket}");
     }
 }

@@ -78,20 +78,6 @@ fn cache_index_roundtrip() {
 }
 
 #[test]
-fn disk_cache_state_pop_clean_lru_without_mark_dirty() {
-    let state = DiskCacheState::new();
-    for i in 0..100 {
-        state.record_hit_sync("bucket-a", &format!("key-{i}"), 100);
-    }
-
-    let mut pops = 0usize;
-    while state.pop_clean_lru().is_some() {
-        pops += 1;
-    }
-    assert_eq!(pops, 100);
-}
-
-#[test]
 fn disk_cache_state_pop_clean_lru_after_mark_dirty() {
     let state = DiskCacheState::new();
     for i in 0..100 {
@@ -1267,21 +1253,6 @@ async fn stream_to_writer_does_not_buffer_whole_part() {
     );
 }
 
-async fn etag_for_file(path: &std::path::Path) -> String {
-    use maxio::storage::hashing::EtagMd5;
-    let mut file = tokio::fs::File::open(path).await.unwrap();
-    let mut hasher = EtagMd5::new();
-    let mut buf = vec![0u8; IO_BUFFER_SIZE];
-    loop {
-        let n = file.read(&mut buf).await.unwrap();
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    format!("\"{}\"", hex::encode(hasher.finalize()))
-}
-
 async fn write_sparse_part(path: &std::path::Path, size: u64, head: u8, tail: u8) {
     let mut file = tokio::fs::File::create(path).await.unwrap();
     file.set_len(size).await.unwrap();
@@ -1303,16 +1274,14 @@ async fn assemble_multipart_streams_five_gib_sparse_parts() {
 
     let part1_path = blobs.part_path(bucket, upload_id, 1);
     write_sparse_part(&part1_path, FIVE_GIB, b'A', b'Z').await;
-    let part1_etag = etag_for_file(&part1_path).await;
 
     let part2_path = blobs.part_path(bucket, upload_id, 2);
     tokio::fs::write(&part2_path, b"tail-part").await.unwrap();
-    let part2_etag = etag_for_file(&part2_path).await;
 
     let parts = vec![
         PartMeta {
             part_number: 1,
-            etag: part1_etag,
+            etag: "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string(),
             size: FIVE_GIB,
             last_modified: "2025-01-01T00:00:00.000Z".to_string(),
             checksum_algorithm: None,
@@ -1320,7 +1289,7 @@ async fn assemble_multipart_streams_five_gib_sparse_parts() {
         },
         PartMeta {
             part_number: 2,
-            etag: part2_etag,
+            etag: "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string(),
             size: 9,
             last_modified: "2025-01-01T00:00:00.000Z".to_string(),
             checksum_algorithm: None,

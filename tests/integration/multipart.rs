@@ -1,45 +1,75 @@
 use crate::common::*;
 
-#[tokio::test]
-async fn test_multipart_create_upload() {
-    let base_url = start_server().await;
-    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-
-    let resp = s3_request(
+/// Creates a multipart upload for `mybucket/{key}` and returns its UploadId.
+async fn create_upload(base_url: &str, key: &str) -> String {
+    let create = s3_request(
         "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
+        &format!("{}/mybucket/{}?uploads=", base_url, key),
         vec![],
     )
     .await;
+    extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap()
+}
+
+/// Uploads one part and returns its quoted ETag; asserts the part was accepted.
+async fn upload_part(
+    base_url: &str,
+    key: &str,
+    upload_id: &str,
+    part_number: u32,
+    body: Vec<u8>,
+) -> String {
+    let resp = s3_request(
+        "PUT",
+        &format!(
+            "{}/mybucket/{}?partNumber={}&uploadId={}",
+            base_url, key, part_number, upload_id
+        ),
+        body,
+    )
+    .await;
     assert_eq!(resp.status(), 200);
-    let body = resp.text().await.unwrap();
-    let upload_id = extract_xml_tag(&body, "UploadId").unwrap();
-    assert!(!upload_id.is_empty());
+    resp.headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Completes the upload with parts numbered 1..=etags.len() and returns the raw response.
+async fn complete_upload(
+    base_url: &str,
+    key: &str,
+    upload_id: &str,
+    etags: &[String],
+) -> reqwest::Response {
+    let parts: String = etags
+        .iter()
+        .enumerate()
+        .map(|(index, etag)| {
+            format!(
+                "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                index + 1,
+                etag
+            )
+        })
+        .collect();
+    s3_request(
+        "POST",
+        &format!("{}/mybucket/{}?uploadId={}", base_url, key, upload_id),
+        format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>").into_bytes(),
+    )
+    .await
 }
 
 #[tokio::test]
 async fn test_multipart_upload_part() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
-    let resp = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
-        b"part-one".to_vec(),
-    )
-    .await;
-    assert_eq!(resp.status(), 200);
-    let etag = resp.headers().get("etag").unwrap().to_str().unwrap();
+    let etag = upload_part(&base_url, "large.bin", &upload_id, 1, b"part-one".to_vec()).await;
     assert!(etag.starts_with('"') && etag.ends_with('"'));
 }
 
@@ -47,60 +77,19 @@ async fn test_multipart_upload_part() {
 async fn test_multipart_complete() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
     let p1 = vec![b'a'; 5 * 1024 * 1024];
     let p2 = b"tail".to_vec();
-    let r1 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
-        p1.clone(),
-    )
-    .await;
-    let e1 = r1
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let r2 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=2&uploadId={}",
-            base_url, upload_id
-        ),
-        p2.clone(),
-    )
-    .await;
-    let e2 = r2
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    let e1 = upload_part(&base_url, "large.bin", &upload_id, 1, p1.clone()).await;
+    let e2 = upload_part(&base_url, "large.bin", &upload_id, 2, p2.clone()).await;
 
-    let complete_xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
-        e1, e2
-    );
-    let complete = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploadId={}", base_url, upload_id),
-        complete_xml.into_bytes(),
-    )
-    .await;
+    let complete = complete_upload(&base_url, "large.bin", &upload_id, &[e1, e2]).await;
     assert_eq!(complete.status(), 200);
+    let body = complete.text().await.unwrap();
+    let etag = extract_xml_tag(&body, "ETag").unwrap();
+    assert!(etag.starts_with('"') && etag.ends_with('"'));
+    assert!(etag.contains("-2"));
 
     let get = s3_request("GET", &format!("{}/mybucket/large.bin", base_url), vec![]).await;
     assert_eq!(get.status(), 200);
@@ -114,59 +103,14 @@ async fn test_multipart_complete() {
 async fn test_multipart_get_part_number() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/parts.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "parts.bin").await;
 
     let p1 = vec![b'A'; 5 * 1024 * 1024];
     let p2 = vec![b'B'; 3 * 1024 * 1024];
-    let r1 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/parts.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
-        p1.clone(),
-    )
-    .await;
-    let e1 = r1
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let r2 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/parts.bin?partNumber=2&uploadId={}",
-            base_url, upload_id
-        ),
-        p2.clone(),
-    )
-    .await;
-    let e2 = r2
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    let e1 = upload_part(&base_url, "parts.bin", &upload_id, 1, p1).await;
+    let e2 = upload_part(&base_url, "parts.bin", &upload_id, 2, p2).await;
 
-    let complete_xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
-        e1, e2
-    );
-    let complete = s3_request(
-        "POST",
-        &format!("{}/mybucket/parts.bin?uploadId={}", base_url, upload_id),
-        complete_xml.into_bytes(),
-    )
-    .await;
+    let complete = complete_upload(&base_url, "parts.bin", &upload_id, &[e1, e2]).await;
     assert_eq!(complete.status(), 200);
 
     // GET partNumber=1 should return only part 1 data
@@ -221,57 +165,12 @@ async fn test_multipart_get_part_number() {
 async fn test_multipart_complete_part_too_small() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
-    let r1 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
-        b"tiny".to_vec(),
-    )
-    .await;
-    let e1 = r1
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let r2 = s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=2&uploadId={}",
-            base_url, upload_id
-        ),
-        b"tail".to_vec(),
-    )
-    .await;
-    let e2 = r2
-        .headers()
-        .get("etag")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
+    let e1 = upload_part(&base_url, "large.bin", &upload_id, 1, b"tiny".to_vec()).await;
+    let e2 = upload_part(&base_url, "large.bin", &upload_id, 2, b"tail".to_vec()).await;
 
-    let complete_xml = format!(
-        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
-        e1, e2
-    );
-    let complete = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploadId={}", base_url, upload_id),
-        complete_xml.into_bytes(),
-    )
-    .await;
+    let complete = complete_upload(&base_url, "large.bin", &upload_id, &[e1, e2]).await;
     assert_eq!(complete.status(), 400);
     let body = complete.text().await.unwrap();
     assert!(body.contains("<Code>EntityTooSmall</Code>"));
@@ -281,13 +180,7 @@ async fn test_multipart_complete_part_too_small() {
 async fn test_multipart_abort() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
     let abort = s3_request(
         "DELETE",
@@ -302,23 +195,9 @@ async fn test_multipart_abort() {
 async fn test_multipart_list_parts() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
-    s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/large.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
-        b"part-one".to_vec(),
-    )
-    .await;
+    upload_part(&base_url, "large.bin", &upload_id, 1, b"part-one".to_vec()).await;
 
     let list = s3_request(
         "GET",
@@ -335,13 +214,7 @@ async fn test_multipart_list_parts() {
 async fn test_multipart_list_uploads() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/large.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+    let upload_id = create_upload(&base_url, "large.bin").await;
 
     let list = s3_request("GET", &format!("{}/mybucket?uploads=", base_url), vec![]).await;
     assert_eq!(list.status(), 200);
@@ -370,19 +243,12 @@ async fn test_multipart_no_such_upload() {
 async fn test_multipart_excluded_from_list_objects() {
     let base_url = start_server().await;
     s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
-    let create = s3_request(
-        "POST",
-        &format!("{}/mybucket/in-progress.bin?uploads=", base_url),
-        vec![],
-    )
-    .await;
-    let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
-    s3_request(
-        "PUT",
-        &format!(
-            "{}/mybucket/in-progress.bin?partNumber=1&uploadId={}",
-            base_url, upload_id
-        ),
+    let upload_id = create_upload(&base_url, "in-progress.bin").await;
+    upload_part(
+        &base_url,
+        "in-progress.bin",
+        &upload_id,
+        1,
         b"partial".to_vec(),
     )
     .await;

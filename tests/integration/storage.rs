@@ -10,6 +10,17 @@ use tempfile::TempDir;
 
 use crate::faulty_metadata::{FaultPlan, FaultyMetadataStore, WriteFault};
 
+/// Creates a root-owned, private bucket, optionally with versioning enabled.
+async fn create_bucket(storage: &Arc<dyn Storage>, name: &str, versioning: bool) {
+    let mut meta = maxio::storage::BucketMeta::new_for_owner(
+        name.to_string(),
+        maxio::iam::ROOT_CANONICAL_ID.to_string(),
+        maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+    );
+    meta.versioning = versioning;
+    storage.create_bucket(&meta).await.unwrap();
+}
+
 #[tokio::test]
 async fn test_list_objects_page_db_pagination() {
     let tmp = TempDir::new().unwrap();
@@ -17,22 +28,7 @@ async fn test_list_objects_page_db_pagination() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "page-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "page-bucket", false).await;
 
     for key in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
         storage
@@ -92,22 +88,7 @@ async fn test_list_objects_delimited_page_skips_dense_folders() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "dense-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "dense-bucket", false).await;
 
     for key in ["a-file.txt", "z-file.txt"] {
         storage
@@ -193,22 +174,7 @@ async fn test_put_rollback_when_publish_fails() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "rollback-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "rollback-bucket", false).await;
 
     // Block publish by occupying the final object path with a directory.
     let blocked = tmp
@@ -246,22 +212,7 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "mp-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "mp-bucket", false).await;
 
     let upload = storage
         .create_multipart_upload("mp-bucket", "stale.txt", "text/plain", None)
@@ -470,22 +421,7 @@ async fn test_orphan_meta_scan_and_delete() {
     let database_url = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "orphan-bucket".to_string(),
-            created_at: "2026-06-08T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "orphan-bucket", false).await;
 
     let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"orphan test".to_vec()));
     storage
@@ -522,7 +458,7 @@ async fn test_orphan_meta_scan_and_delete() {
     assert_eq!(orphans[0].key, "missing.txt");
 
     let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
-        Arc::new(pool),
+        Arc::new(pool.clone()),
         maxio::config::MemoryCacheLimits::default(),
     ));
     let removed = maxio::storage::orphans::delete_orphaned_meta(meta.as_ref(), &orphans)
@@ -681,22 +617,7 @@ async fn test_lifecycle_sweep_expires_current_objects() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "lc-sweep-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: false,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "lc-sweep-bucket", false).await;
 
     storage
         .put_bucket_lifecycle(
@@ -753,22 +674,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
     let database_url = start_postgres().await;
     let storage = create_storage(data_dir, &database_url).await;
 
-    storage
-        .create_bucket(&maxio::storage::BucketMeta {
-            name: "lc-nc-bucket".to_string(),
-            created_at: "2026-06-07T00:00:00.000Z".to_string(),
-            versioning: true,
-            cors_rules: None,
-            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
-            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
-            acl: Some(maxio::iam::Acl::private(
-                maxio::iam::ROOT_CANONICAL_ID,
-                maxio::iam::ROOT_DISPLAY_NAME,
-            )),
-            policy: None,
-        })
-        .await
-        .unwrap();
+    create_bucket(&storage, "lc-nc-bucket", true).await;
 
     storage
         .put_bucket_lifecycle(

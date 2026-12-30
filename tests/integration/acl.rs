@@ -54,7 +54,7 @@ async fn test_object_acl_get_after_put() {
         "PUT",
         &format!("{}/{bucket}/file.txt?acl", base_url),
         vec![],
-        vec![("x-amz-acl", "private")],
+        vec![("x-amz-acl", "public-read")],
     )
     .await;
     assert_eq!(put_acl.status(), 200);
@@ -68,6 +68,7 @@ async fn test_object_acl_get_after_put() {
     assert_eq!(get_acl.status(), 200);
     let body = get_acl.text().await.unwrap();
     assert!(body.contains("Owner"));
+    assert!(body.contains("AllUsers"));
 }
 
 #[tokio::test]
