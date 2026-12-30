@@ -1,3 +1,4 @@
+use crate::storage::ObjectSideRows;
 use std::collections::HashMap;
 
 use axum::{
@@ -259,6 +260,7 @@ pub(super) async fn copy_object(
             checksum,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
         .map_err(|e| match e {

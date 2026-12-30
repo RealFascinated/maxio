@@ -8,17 +8,17 @@ use axum::{
 };
 
 use super::copy::{copy_object, upload_part_copy};
-use super::tagging::{parse_amz_tagging_header, put_object_tagging, put_object_tags};
+use super::tagging::{parse_amz_tagging_header, put_object_tagging};
 use crate::api::authz::check_object_access;
 use crate::api::{acl, multipart};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::StorageError;
 use crate::storage::checksum::{
     DeclaredDigests, decode_request_body, extract_upload_checksum, is_malformed_body,
     is_truncated_body,
 };
+use crate::storage::{ObjectSideRows, StorageError};
 
 pub async fn put_object(
     State(state): State<AppState>,
@@ -87,7 +87,25 @@ pub async fn put_object(
     let declared = DeclaredDigests::from_request(&headers, &decoded);
 
     let checksum = extract_upload_checksum(&headers);
-    let inline_tags = parse_amz_tagging_header(&headers)?;
+    let has_acl_header = headers.contains_key("x-amz-acl")
+        || headers
+            .keys()
+            .any(|k| k.as_str().starts_with("x-amz-grant-"));
+    let side_rows = ObjectSideRows {
+        tags: parse_amz_tagging_header(&headers)?,
+        acl: if has_acl_header {
+            acl::put_object_acl_from_headers(
+                &state,
+                &bucket,
+                &headers,
+                &principal.canonical_id,
+                &principal.display_name,
+            )
+            .await?
+        } else {
+            None
+        },
+    };
 
     let content_length = headers
         .get("content-length")
@@ -104,6 +122,7 @@ pub async fn put_object(
             checksum,
             content_length,
             declared,
+            side_rows,
         )
         .await
         .map_err(|e| match e {
@@ -117,26 +136,6 @@ pub async fn put_object(
             }
             _ => S3Error::internal(e),
         })?;
-
-    if let Some(tags) = inline_tags {
-        put_object_tags(&state, &bucket, &key, tags).await?;
-    }
-
-    let has_acl_header = headers.contains_key("x-amz-acl")
-        || headers
-            .keys()
-            .any(|k| k.as_str().starts_with("x-amz-grant-"));
-    if has_acl_header {
-        acl::apply_put_object_acl(
-            &state,
-            &bucket,
-            &key,
-            &headers,
-            &principal.canonical_id,
-            &principal.display_name,
-        )
-        .await?;
-    }
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)

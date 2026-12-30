@@ -1,3 +1,4 @@
+use maxio::storage::ObjectSideRows;
 use std::sync::Arc;
 
 use crate::common::*;
@@ -48,6 +49,7 @@ async fn store_keys(storage: &Arc<dyn Storage>, bucket: &str, keys: &[String]) {
                     None,
                     None,
                     Default::default(),
+                    ObjectSideRows::default(),
                 )
                 .await
                 .unwrap();
@@ -61,6 +63,7 @@ async fn store_keys(storage: &Arc<dyn Storage>, bucket: &str, keys: &[String]) {
                     None,
                     None,
                     Default::default(),
+                    ObjectSideRows::default(),
                 )
                 .await
                 .unwrap();

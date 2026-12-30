@@ -1,4 +1,5 @@
 use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
+use maxio::storage::ObjectSideRows;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
 use maxio::storage::checksum::ChecksumHasher;
@@ -207,6 +208,114 @@ async fn test_concurrent_checksum_puts_store_checksum_of_stored_body() {
     assert_eq!(stored_crc32, hasher.finalize_base64());
 }
 
+/// A compressed-size update changes no etag, so the object's tag rows survive it.
+#[tokio::test]
+async fn test_compressed_size_update_keeps_tags() {
+    let database_url = start_postgres().await;
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let data_dir_path = data_dir.path().to_str().unwrap();
+    let bucket = "compressed-size-tags";
+    let key = format!("{bucket}/obj.txt");
+
+    let base = start_server_on(&database_url, data_dir_path).await;
+    assert_eq!(
+        s3_request("PUT", &format!("{base}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    let first = s3_request_with_headers(
+        "PUT",
+        &format!("{base}/{key}"),
+        b"first".to_vec(),
+        vec![("x-amz-tagging", "env=prod")],
+    )
+    .await;
+    assert_eq!(first.status(), 200);
+
+    let mut connection = AsyncPgConnection::establish(&database_url).await.unwrap();
+    connection
+        .batch_execute("UPDATE objects SET compressed_size = 3 WHERE key = 'obj.txt'")
+        .await
+        .unwrap();
+
+    let restarted = start_server_on(&database_url, data_dir_path).await;
+    let tagging = s3_request("GET", &format!("{restarted}/{key}?tagging"), vec![]).await;
+    assert_eq!(tagging.status(), 200);
+    assert!(tagging.text().await.unwrap().contains("<Key>env</Key>"));
+}
+
+/// Overwrites of one key race, some carrying tags and a checksum and some carrying neither. The
+/// tags and checksum left behind must be those of the object that won, with no row of a loser.
+#[tokio::test]
+async fn test_concurrent_overwrites_leave_no_stale_side_rows() {
+    let database_url = start_postgres().await;
+    let data_dir = tempfile::TempDir::new().unwrap();
+    let data_dir_path = data_dir.path().to_str().unwrap();
+    let bucket = "concurrent-side-rows";
+    let key = format!("{bucket}/obj.txt");
+
+    let base = start_server_on(&database_url, data_dir_path).await;
+    assert_eq!(
+        s3_request("PUT", &format!("{base}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let writes: Vec<_> = (0..50)
+        .map(|index| {
+            let url = format!("{base}/{key}");
+            tokio::spawn(async move {
+                let body = format!("body-{index}").into_bytes();
+                let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::CRC32);
+                hasher.update(&body);
+                let crc32 = hasher.finalize_base64();
+                let tagging = format!("writer={index}");
+                let mut headers = Vec::new();
+                if index % 2 == 0 {
+                    headers.push(("x-amz-tagging", tagging.as_str()));
+                }
+                if index % 3 == 0 {
+                    headers.push(("x-amz-checksum-crc32", crc32.as_str()));
+                }
+                s3_request_with_headers("PUT", &url, body, headers)
+                    .await
+                    .status()
+            })
+        })
+        .collect();
+    for write in writes {
+        assert_eq!(write.await.unwrap(), 200);
+    }
+
+    let cold = start_server_on(&database_url, data_dir_path).await;
+    let stored = s3_request("GET", &format!("{cold}/{key}"), vec![]).await;
+    assert_eq!(stored.status(), 200);
+    let stored_crc32 = stored
+        .headers()
+        .get("x-amz-checksum-crc32")
+        .map(|value| value.to_str().unwrap().to_string());
+    let stored_body = String::from_utf8(stored.bytes().await.unwrap().to_vec()).unwrap();
+    let winner: usize = stored_body.strip_prefix("body-").unwrap().parse().unwrap();
+
+    let tagging = s3_request("GET", &format!("{cold}/{key}?tagging"), vec![]).await;
+    let tagging_xml = tagging.text().await.unwrap();
+    let expected_tag_count = usize::from(winner % 2 == 0);
+    assert_eq!(
+        tagging_xml.matches("<Key>writer</Key>").count(),
+        expected_tag_count
+    );
+    if winner % 2 == 0 {
+        assert!(tagging_xml.contains(&format!("<Value>{winner}</Value>")));
+    }
+
+    let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::CRC32);
+    hasher.update(stored_body.as_bytes());
+    let expected_crc32 = (winner % 3 == 0).then(|| hasher.finalize_base64());
+    assert_eq!(stored_crc32, expected_crc32);
+}
+
 /// A PUT whose row write is slow keeps its cache file: the publish pins the key, so an eviction
 /// running meanwhile skips it. The PUT succeeds and a GET afterwards reads the new bytes.
 #[tokio::test]
@@ -267,6 +376,7 @@ async fn overwrite_survives_eviction_during_slow_row_write() {
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .unwrap();
@@ -296,6 +406,7 @@ async fn overwrite_survives_eviction_during_slow_row_write() {
                 None,
                 None,
                 Default::default(),
+                ObjectSideRows::default(),
             )
             .await
     });

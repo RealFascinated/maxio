@@ -1,6 +1,7 @@
 //! End-to-end overwrite tests with scripted row-write faults. Each test runs against a writeback
 //! cache and a write-through cache where the scenario applies to both.
 
+use maxio::storage::ObjectSideRows;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -114,6 +115,7 @@ async fn put(storage: &Arc<dyn Storage>, key: &str, bytes: &[u8]) -> Result<(), 
             None,
             None,
             Default::default(),
+            ObjectSideRows::default(),
         )
         .await
         .map(|_| ())

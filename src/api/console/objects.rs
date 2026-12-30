@@ -1,3 +1,4 @@
+use crate::storage::ObjectSideRows;
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -154,6 +155,7 @@ pub async fn upload_object(
             None,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
     {
@@ -347,6 +349,7 @@ pub async fn create_folder(
             None,
             None,
             DeclaredDigests::default(),
+            ObjectSideRows::default(),
         )
         .await
     {
