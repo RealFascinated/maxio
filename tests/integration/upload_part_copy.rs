@@ -161,3 +161,86 @@ async fn test_upload_part_copy_range() {
     assert_eq!(get.status(), 200);
     assert_eq!(get.bytes().await.unwrap().as_ref(), src_data.as_slice());
 }
+
+#[tokio::test]
+async fn test_upload_part_copy_from_old_version_whole_and_range() {
+    let base = start_server().await;
+    s3_request("PUT", &format!("{}/src-upc-versions", base), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{}/src-upc-versions?versioning", base),
+        b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>".to_vec(),
+    )
+    .await;
+    let old_data = vec![b'o'; 5 * 1024 * 1024];
+    let old_put = s3_request(
+        "PUT",
+        &format!("{}/src-upc-versions/source.bin", base),
+        old_data.clone(),
+    )
+    .await;
+    let old_version = old_put.headers()["x-amz-version-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    s3_request(
+        "PUT",
+        &format!("{}/src-upc-versions/source.bin", base),
+        vec![b'n'; 5 * 1024 * 1024],
+    )
+    .await;
+    s3_request("PUT", &format!("{}/dst-upc-versions", base), vec![]).await;
+
+    let cases: [(&str, Option<&str>, Vec<u8>); 2] = [
+        ("whole.bin", None, old_data.clone()),
+        ("range.bin", Some("bytes=0-1023"), old_data[..1024].to_vec()),
+    ];
+    for (destination_key, copy_range, expected) in cases {
+        let create = s3_request(
+            "POST",
+            &format!("{}/dst-upc-versions/{}?uploads=", base, destination_key),
+            vec![],
+        )
+        .await;
+        let upload_id = extract_xml_tag(&create.text().await.unwrap(), "UploadId").unwrap();
+
+        let copy_source = format!("/src-upc-versions/source.bin?versionId={old_version}");
+        let mut headers = vec![("x-amz-copy-source", copy_source.as_str())];
+        if let Some(range) = copy_range {
+            headers.push(("x-amz-copy-source-range", range));
+        }
+        let part = s3_request_with_headers(
+            "PUT",
+            &format!(
+                "{}/dst-upc-versions/{}?partNumber=1&uploadId={}",
+                base, destination_key, upload_id
+            ),
+            vec![],
+            headers,
+        )
+        .await;
+        assert_eq!(part.status(), 200);
+        assert_eq!(part.headers()["x-amz-copy-source-version-id"], old_version);
+        let etag = extract_xml_tag(&part.text().await.unwrap(), "ETag").unwrap();
+
+        let complete = s3_request(
+            "POST",
+            &format!("{}/dst-upc-versions/{}?uploadId={}", base, destination_key, upload_id),
+            format!(
+                "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
+                etag
+            )
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(complete.status(), 200);
+
+        let get = s3_request(
+            "GET",
+            &format!("{}/dst-upc-versions/{}", base, destination_key),
+            vec![],
+        )
+        .await;
+        assert_eq!(get.bytes().await.unwrap().as_ref(), expected.as_slice());
+    }
+}

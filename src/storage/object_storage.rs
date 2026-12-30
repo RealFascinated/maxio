@@ -2080,6 +2080,25 @@ impl Storage for ObjectStorage {
         Ok((stream, meta))
     }
 
+    async fn open_version_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteStream, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        // A current null has no version id, so its bytes are the current object's.
+        if meta.version_id.is_none() {
+            return self.open_range(bucket, key, meta, offset, length).await;
+        }
+        self.blobs
+            .open_version_range(bucket, key, &meta.version_file_id(), meta, offset, length)
+            .await
+    }
+
     async fn head_object_version(
         &self,
         bucket: &str,
