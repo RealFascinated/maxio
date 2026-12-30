@@ -12,6 +12,7 @@ categories = ["web-programming::http-server", "filesystem"]
 [dependencies]
 # HTTP server
 axum = "0.8"
+socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 http = "1"
 bytes = "1"

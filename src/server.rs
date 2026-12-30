@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::routing::get;
 use axum::routing::post;
 use std::sync::Arc;
+use tokio::net::TcpListener;
 
 use crate::api::console::{LoginRateLimiter, RevokedSessions, console_router};
 use crate::api::cors::cors_middleware;
@@ -77,6 +78,20 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(axum::middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+/// Binds `address` for `axum::serve` with TCP_NODELAY on the listening socket.
+///
+/// Without it, Nagle's algorithm holds a response body written after its headers until the
+/// client ACKs the headers, and delayed ACKs stall that on kept-alive connections by ~40 ms.
+/// If setting the option fails, the listener is still returned, just without the fix.
+pub async fn bind_nodelay_listener(address: &str) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(address).await?;
+    // Accepted connections inherit the option on Linux.
+    if let Err(error) = socket2::SockRef::from(&listener).set_tcp_nodelay(true) {
+        tracing::warn!("failed to set TCP_NODELAY on listening socket: {error}");
+    }
+    Ok(listener)
 }
 
 async fn healthz() -> StatusCode {
