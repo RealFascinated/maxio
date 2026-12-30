@@ -9,6 +9,7 @@ use super::compression_job::{CompressionCandidate, CompressionState};
 use super::traits::{DelimitedListPage, ListPage};
 use super::{
     BucketMeta, CorsRule, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, StorageError,
+    VersioningState,
 };
 use crate::jobs::{Job, JobKind, JobStatus};
 use uuid::Uuid;
@@ -248,6 +249,19 @@ pub trait MetadataStore: Send + Sync {
         bucket: &str,
         write: crate::db::repos::KeyWrite<'_>,
     ) -> Result<crate::db::repos::CommitOutcome, StorageError>;
+    /// `get_replaced_entries` for many keys, read in two queries. `keys` must be unique.
+    async fn get_replaced_entries_batch(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, ReplacedEntries>, StorageError>;
+    /// Writes one delete marker per key in one transaction. `markers` are sorted by key and unique.
+    async fn commit_delete_markers(
+        &self,
+        bucket: &str,
+        markers: &[ObjectMeta],
+        versioning: VersioningState,
+    ) -> Result<(), StorageError>;
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,

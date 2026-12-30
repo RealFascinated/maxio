@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio_util::task::TaskTracker;
 
 use super::ObjectSideRows;
@@ -27,7 +29,7 @@ use super::{
 use crate::cache::MetricsLruCache;
 use crate::db::repos::{
     BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, KeyWrite, LifecycleProbe,
-    LifecycleTarget,
+    LifecycleTarget, ReplacedEntries,
 };
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
@@ -40,6 +42,9 @@ const LOST_REPLY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const LIFECYCLE_VERSIONED_CHUNK: usize = 16;
 /// Keys per lock hold when a DeleteObjects batch deletes explicit version ids.
 const DELETE_OBJECTS_KEY_CHUNK: usize = 16;
+/// Keys per lock hold when a DeleteObjects batch writes delete markers. Each hold costs one
+/// marker commit for the whole chunk, so it is larger than the version-id chunk.
+const DELETE_MARKERS_KEY_CHUNK: usize = 256;
 use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
@@ -852,18 +857,31 @@ impl ObjectStorage {
             }
         }
 
-        // Marker deletes lock one key at a time, so a batch never holds other writers' keys. A key
-        // repeated in the batch gets one marker, which every one of its entries reports.
-        let mut marker_keys: Vec<&str> = marker_objects
+        // Marker deletes lock one chunk of keys at a time, so a batch never holds more than a chunk
+        // of other writers' keys. A key repeated in the batch gets one marker, which every one of
+        // its entries reports. Keys the chunk could not settle are deleted one at a time after the
+        // chunk's locks are released, each under its own lock, so one failure stays on its key.
+        let mut marker_keys: Vec<String> = marker_objects
             .iter()
-            .map(|object| object.key.as_str())
+            .map(|object| object.key.clone())
             .collect();
         marker_keys.sort_unstable();
         marker_keys.dedup();
-        for key in marker_keys {
-            let _key_guard = self.key_locks.lock(bucket, key).await;
-            let outcome = self.delete_object_locked(bucket, key).await;
-            results.insert((key.to_string(), None), outcome);
+        for key_chunk in marker_keys.chunks(DELETE_MARKERS_KEY_CHUNK) {
+            let key_guards = self
+                .key_locks
+                .lock_many(bucket, key_chunk.iter().map(String::as_str))
+                .await;
+            let (outcomes, deferred_keys) = self.delete_marker_keys_locked(bucket, key_chunk).await;
+            drop(key_guards);
+            for (key, outcome) in outcomes {
+                results.insert((key, None), outcome);
+            }
+            for key in deferred_keys {
+                let _key_guard = self.key_locks.lock(bucket, &key).await;
+                let outcome = self.delete_object_locked(bucket, &key).await;
+                results.insert((key, None), outcome);
+            }
         }
 
         Ok(batch_reply(objects, results))
@@ -926,44 +944,358 @@ impl ObjectStorage {
                 }
             }
 
-            for key in marker_keys {
+            let (outcomes, deferred_keys) =
+                self.delete_marker_keys_locked(bucket, &marker_keys).await;
+            for (key, outcome) in outcomes {
+                results.insert((key, None), outcome);
+            }
+            // The caller holds these keys' locks, so each one is deleted without taking another.
+            for key in deferred_keys {
                 let outcome = self.delete_object_locked(bucket, &key).await;
-                results.insert((key.clone(), None), outcome);
+                results.insert((key, None), outcome);
             }
         } else {
             let keys: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
-            let deleted = self.meta.delete_objects_by_keys(bucket, &keys).await?;
-            let shadowed = self
-                .keys_shadowed_by_canonical(bucket, deleted.iter().map(String::as_str))
-                .await?;
-            let deleted_set: HashSet<String> = deleted.into_iter().collect();
-            let to_unlink: Vec<String> = deleted_set
-                .iter()
-                .filter(|key| !shadowed.contains(*key))
-                .cloned()
-                .collect();
-            self.blobs
-                .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
-                .await?;
-
+            self.delete_unversioned_keys_locked(bucket, &keys).await?;
             for obj in objects {
-                let existed = deleted_set.contains(&obj.key);
-                let outcome = if existed {
+                results.insert(
+                    (obj.key.clone(), obj.version_id.clone()),
                     Ok(DeleteResult {
                         version_id: None,
                         is_delete_marker: false,
-                    })
-                } else {
-                    Ok(DeleteResult {
-                        version_id: None,
-                        is_delete_marker: false,
-                    })
-                };
-                results.insert((obj.key.clone(), obj.version_id.clone()), outcome);
+                    }),
+                );
             }
         }
 
         Ok(batch_reply(objects, results))
+    }
+
+    /// Removes `keys` from an unversioned bucket: their rows, then their files, except a file that
+    /// a canonical key's row still owns. Callers hold the key locks.
+    async fn delete_unversioned_keys_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<(), StorageError> {
+        let deleted = self.meta.delete_objects_by_keys(bucket, keys).await?;
+        let shadowed = self
+            .keys_shadowed_by_canonical(bucket, deleted.iter().map(String::as_str))
+            .await?;
+        let to_unlink: Vec<String> = deleted
+            .into_iter()
+            .filter(|key| !shadowed.contains(key))
+            .collect();
+        self.blobs
+            .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
+            .await
+    }
+
+    /// Deletes `keys` (sorted, unique) that were named without a version id, for a caller that
+    /// holds their stripes. The versioning state is read here, under those stripes, so a bucket
+    /// versioned while the batch waited takes the marker path. Returns each settled key's outcome
+    /// and the keys left undone, which the caller deletes one at a time. When the state cannot be
+    /// read or the unversioned delete fails, every key is left undone.
+    async fn delete_marker_keys_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> (
+        Vec<(String, Result<DeleteResult, StorageError>)>,
+        Vec<String>,
+    ) {
+        let versioning = match self.meta.get_versioning_state(bucket).await {
+            Ok(versioning) => versioning,
+            Err(error) => {
+                tracing::warn!(
+                    "delete markers: reading versioning state failed, deferring keys: {error}"
+                );
+                return (Vec::new(), keys.to_vec());
+            }
+        };
+        match versioning {
+            VersioningState::Unversioned => {
+                if let Err(error) = self.delete_unversioned_keys_locked(bucket, keys).await {
+                    tracing::warn!(
+                        "delete markers: unversioned delete failed, deferring keys: {error}"
+                    );
+                    return (Vec::new(), keys.to_vec());
+                }
+                let outcomes = keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            key.clone(),
+                            Ok(DeleteResult {
+                                version_id: None,
+                                is_delete_marker: false,
+                            }),
+                        )
+                    })
+                    .collect();
+                (outcomes, Vec::new())
+            }
+            versioning => self.delete_markers_locked(bucket, keys, versioning).await,
+        }
+    }
+
+    /// Writes one delete marker per key of `keys` (sorted, unique) in one commit, for a caller that
+    /// holds their stripes. Each key gets its own outcome, so one key that fails does not fail the
+    /// others. Payloads are linked before the commit and files are removed after it. A key whose
+    /// payload could not be linked, or whose marker did not land, gets no marker and no unlink here:
+    /// it is returned in the second value for the caller to delete on its own.
+    async fn delete_markers_locked(
+        &self,
+        bucket: &str,
+        keys: &[String],
+        versioning: VersioningState,
+    ) -> (
+        Vec<(String, Result<DeleteResult, StorageError>)>,
+        Vec<String>,
+    ) {
+        let (owner, mut replaced) = match tokio::join!(
+            self.bucket_owner(bucket),
+            self.meta.get_replaced_entries_batch(bucket, keys)
+        ) {
+            (Ok(owner), Ok(replaced)) => (owner, replaced),
+            (Err(error), _) | (_, Err(error)) => {
+                tracing::warn!("delete markers: reading entries failed, deferring keys: {error}");
+                return (Vec::new(), keys.to_vec());
+            }
+        };
+        let (owner_id, owner_name) = owner;
+
+        let entries_by_key: Vec<(String, ReplacedEntries)> = keys
+            .iter()
+            .map(|key| {
+                let entries = replaced.remove(key).unwrap_or(ReplacedEntries {
+                    current: None,
+                    null: None,
+                });
+                (key.clone(), entries)
+            })
+            .collect();
+        // A current object's payload is kept before the marker hides it: every current object in an
+        // enabled bucket, and every real-id object otherwise (a suspended null is replaced, not kept).
+        let payloads: Vec<(&str, &ObjectMeta)> = entries_by_key
+            .iter()
+            .filter_map(|(key, entries)| {
+                let current = entries.current.as_ref()?;
+                (versioning == VersioningState::Enabled || current.version_id.is_some())
+                    .then_some((key.as_str(), current))
+            })
+            .collect();
+        let deferred_payloads = self.link_batch_payloads(bucket, &payloads).await;
+
+        let mut outcomes = Vec::with_capacity(keys.len());
+        let mut deferred_keys: Vec<String> = Vec::new();
+        let mut markers: Vec<ObjectMeta> = Vec::with_capacity(keys.len());
+        let mut replaced_nulls: Vec<Option<ObjectMeta>> = Vec::with_capacity(keys.len());
+        for (key, entries) in entries_by_key {
+            if deferred_payloads.contains(&key) {
+                deferred_keys.push(key);
+                continue;
+            }
+            // Only a suspended delete replaces the null version. An enabled delete leaves it alone,
+            // so its marker keeps its own timestamp.
+            let replaced_null = match versioning {
+                VersioningState::Suspended => entries.null,
+                _ => None,
+            };
+            let version_id = match versioning {
+                VersioningState::Suspended => "null".to_string(),
+                _ => BlobStorage::generate_version_id(),
+            };
+            markers.push(ObjectMeta {
+                key,
+                size: 0,
+                etag: String::new(),
+                content_type: String::new(),
+                last_modified: versioned_last_modified(replaced_null.as_ref()),
+                owner_id: owner_id.clone(),
+                owner_display_name: owner_name.clone(),
+                acl: None,
+                version_id: Some(version_id),
+                is_delete_marker: true,
+                checksum_algorithm: None,
+                checksum_value: None,
+                tags: None,
+                part_sizes: None,
+                compressed_size: None,
+            });
+            replaced_nulls.push(replaced_null);
+        }
+        if markers.is_empty() {
+            return (outcomes, deferred_keys);
+        }
+
+        let landed: Vec<bool> = match self
+            .meta
+            .commit_delete_markers(bucket, &markers, versioning)
+            .await
+        {
+            Ok(()) => vec![true; markers.len()],
+            Err(error) => {
+                tracing::warn!("delete markers: batch commit failed, settling each key: {error}");
+                let mut landed = Vec::with_capacity(markers.len());
+                for marker in &markers {
+                    // The row may have been written before the error, so the cache is stale.
+                    self.meta.invalidate_object(bucket, &marker.key).await;
+                    match self.marker_landed(bucket, marker).await {
+                        Ok(true) => landed.push(true),
+                        Ok(false) => {
+                            landed.push(false);
+                            deferred_keys.push(marker.key.clone());
+                        }
+                        Err(read_error) => {
+                            landed.push(false);
+                            outcomes.push((marker.key.clone(), Err(read_error)));
+                        }
+                    }
+                }
+                landed
+            }
+        };
+
+        let mut committed_keys: Vec<&str> = Vec::new();
+        let mut replaced_null_files: Vec<(String, String)> = Vec::new();
+        for ((marker, landed), replaced_null) in markers.iter().zip(landed).zip(&replaced_nulls) {
+            if !landed {
+                continue;
+            }
+            outcomes.push((
+                marker.key.clone(),
+                Ok(DeleteResult {
+                    version_id: marker.version_id.clone(),
+                    is_delete_marker: true,
+                }),
+            ));
+            committed_keys.push(&marker.key);
+            if let Some(old_null) = replaced_null
+                && is_canonical_key(&marker.key)
+            {
+                replaced_null_files.push((marker.key.clone(), old_null.version_file_id()));
+            }
+        }
+        self.unlink_committed_markers(bucket, &committed_keys, &replaced_null_files)
+            .await;
+        (outcomes, deferred_keys)
+    }
+
+    /// Hard-links the current payload of each `(key, current)` before a marker commit. Returns the
+    /// keys whose payload was not linked, which the caller must leave alone. Canonical keys link
+    /// concurrently; a non-canonical key shares its version directory with a canonical one, so it
+    /// links alone. Every future is drained, so no link is abandoned half-way.
+    async fn link_batch_payloads(
+        &self,
+        bucket: &str,
+        payloads: &[(&str, &ObjectMeta)],
+    ) -> HashSet<String> {
+        let (canonical, non_canonical): (Vec<_>, Vec<_>) = payloads
+            .iter()
+            .copied()
+            .partition(|(key, _)| is_canonical_key(key));
+        let mut deferred = HashSet::new();
+        let mut links = FuturesUnordered::new();
+        for (key, current) in canonical {
+            if links.len() == DELETE_BLOB_CONCURRENCY
+                && let Some(outcome) = links.next().await
+            {
+                deferred.extend(outcome);
+            }
+            links.push(self.link_payload_or_defer(bucket, key, current));
+        }
+        while let Some(outcome) = links.next().await {
+            deferred.extend(outcome);
+        }
+        for (key, current) in non_canonical {
+            deferred.extend(self.link_payload_or_defer(bucket, key, current).await);
+        }
+        deferred
+    }
+
+    /// Links one payload, returning the key when it was not linked. A link error is logged, and
+    /// the key is deferred to the per-key delete, which reports the failure on that key.
+    async fn link_payload_or_defer(
+        &self,
+        bucket: &str,
+        key: &str,
+        current: &ObjectMeta,
+    ) -> Option<String> {
+        match self
+            .blobs
+            .try_link_current_payload(bucket, key, current)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(key.to_string()),
+            Err(error) => {
+                tracing::warn!(
+                    bucket,
+                    key,
+                    "payload link failed, deleting key on its own: {error}"
+                );
+                Some(key.to_string())
+            }
+        }
+    }
+
+    /// Whether the row now stored for `marker`'s key is that marker, which means a batch commit
+    /// that reported an error did land (a lost reply). Never writes.
+    async fn marker_landed(&self, bucket: &str, marker: &ObjectMeta) -> Result<bool, StorageError> {
+        let version_id = marker
+            .version_id
+            .as_deref()
+            .expect("delete markers always carry a version id");
+        match self
+            .meta
+            .get_object_version_meta(bucket, &marker.key, version_id)
+            .await
+        {
+            Err(StorageError::VersionNotFound(_)) => Ok(false),
+            read => is_same_write(read, marker),
+        }
+    }
+
+    /// File work after a marker batch committed: unlinks the flat files the markers hide, and the
+    /// null payloads they replaced. A failure here is logged, not returned, because the deletes are
+    /// already committed; it can only leave files behind. Shadowed keys keep their file.
+    async fn unlink_committed_markers(
+        &self,
+        bucket: &str,
+        keys: &[&str],
+        replaced_null_files: &[(String, String)],
+    ) {
+        match self
+            .keys_shadowed_by_canonical(bucket, keys.iter().copied())
+            .await
+        {
+            Ok(shadowed) => {
+                let to_unlink: Vec<String> = keys
+                    .iter()
+                    .filter(|key| !shadowed.contains(**key))
+                    .map(|key| key.to_string())
+                    .collect();
+                if let Err(error) = self
+                    .blobs
+                    .unlink_objects_batch(bucket, &to_unlink, DELETE_BLOB_CONCURRENCY)
+                    .await
+                {
+                    tracing::warn!("delete markers: unlinking hidden files failed: {error}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!("delete markers: skipped unlinking hidden files: {error}");
+            }
+        }
+        if !replaced_null_files.is_empty()
+            && let Err(error) = self
+                .blobs
+                .unlink_version_blobs_batch(bucket, replaced_null_files, DELETE_BLOB_CONCURRENCY)
+                .await
+        {
+            tracing::warn!("delete markers: unlinking replaced null files failed: {error}");
+        }
     }
 
     /// Deletes explicit version pairs for a caller that holds their key locks. A `null` pair names

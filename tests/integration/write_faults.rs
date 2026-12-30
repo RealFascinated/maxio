@@ -166,6 +166,137 @@ async fn lost_commit_reply_with_different_size_serves_new_bytes() {
     }
 }
 
+/// A lost reply on the batched marker commit must still report every key as deleted, with one
+/// marker per key rather than a second marker from a retry.
+#[tokio::test]
+async fn lost_batch_marker_reply_writes_one_marker_per_key() {
+    const VERSIONED_BUCKET: &str = "fault-versioned";
+    const KEYS: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        fixture
+            .storage
+            .create_bucket(&maxio::storage::BucketMeta {
+                name: VERSIONED_BUCKET.to_string(),
+                created_at: "2026-06-07T00:00:00.000Z".to_string(),
+                versioning: true,
+                cors_rules: None,
+                owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+                owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+                acl: Some(maxio::iam::Acl::private(
+                    maxio::iam::ROOT_CANONICAL_ID,
+                    maxio::iam::ROOT_DISPLAY_NAME,
+                )),
+                policy: None,
+            })
+            .await
+            .unwrap();
+        for key in KEYS {
+            fixture
+                .storage
+                .put_object(
+                    VERSIONED_BUCKET,
+                    key,
+                    "text/plain",
+                    Box::pin(std::io::Cursor::new(b"data".to_vec())),
+                    None,
+                    None,
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+        let objects: Vec<maxio::storage::BatchDeleteObject> = KEYS
+            .iter()
+            .map(|key| maxio::storage::BatchDeleteObject {
+                key: key.to_string(),
+                version_id: None,
+            })
+            .collect();
+
+        let results = fixture
+            .storage
+            .delete_objects_batch(VERSIONED_BUCKET, &objects)
+            .await
+            .unwrap();
+
+        for (object, result) in &results {
+            let deleted = result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{}: {error:?}", object.key));
+            assert!(
+                deleted.is_delete_marker,
+                "{} writeback={writeback}",
+                object.key
+            );
+        }
+        let listed = fixture
+            .storage
+            .list_object_versions_page(VERSIONED_BUCKET, "", None, None, 100)
+            .await
+            .unwrap();
+        for key in KEYS {
+            let markers = listed
+                .items
+                .iter()
+                .filter(|item| item.meta.key == key && item.meta.is_delete_marker)
+                .count();
+            assert_eq!(markers, 1, "{key} writeback={writeback}");
+        }
+    }
+}
+
+/// Objects written before versioning are the only copies of their bytes. A batch marker delete
+/// after versioning is enabled must keep each one as its null version, with a writeback cache.
+#[tokio::test]
+async fn batch_delete_keeps_every_pre_versioning_null_with_writeback_cache() {
+    let fixture = fixture(true).await;
+    let keys: Vec<String> = (0..10)
+        .map(|index| format!("cached-{index:02}.txt"))
+        .collect();
+    for key in &keys {
+        put(&fixture.storage, key, format!("bytes of {key}").as_bytes())
+            .await
+            .unwrap();
+    }
+    fixture
+        .storage
+        .set_versioning_state(BUCKET, maxio::storage::VersioningState::Enabled)
+        .await
+        .unwrap();
+    let objects: Vec<maxio::storage::BatchDeleteObject> = keys
+        .iter()
+        .map(|key| maxio::storage::BatchDeleteObject {
+            key: key.clone(),
+            version_id: None,
+        })
+        .collect();
+
+    let results = fixture
+        .storage
+        .delete_objects_batch(BUCKET, &objects)
+        .await
+        .unwrap();
+
+    for (object, result) in &results {
+        result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{}: {error:?}", object.key));
+    }
+    for key in &keys {
+        let (mut body, _meta) = fixture
+            .storage
+            .get_object_version(BUCKET, key, "null")
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, format!("bytes of {key}").as_bytes(), "{key}");
+    }
+}
+
 #[tokio::test]
 async fn failed_row_write_keeps_old_bytes() {
     for writeback in MODES {

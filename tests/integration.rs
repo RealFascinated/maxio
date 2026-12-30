@@ -106,3 +106,6 @@ mod write_faults;
 
 #[path = "integration/key_canonical.rs"]
 mod key_canonical;
+
+#[path = "integration/versioned_delete_batch.rs"]
+mod versioned_delete_batch;

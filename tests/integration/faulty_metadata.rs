@@ -626,6 +626,32 @@ impl MetadataStore for FaultyMetadataStore {
         apply_write_fault(fault, || target.commit_key_write(bucket, write)).await
     }
 
+    async fn get_replaced_entries_batch(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<HashMap<String, maxio::db::repos::ReplacedEntries>, StorageError> {
+        self.inner.get_replaced_entries_batch(bucket, keys).await
+    }
+
+    async fn commit_delete_markers(
+        &self,
+        bucket: &str,
+        markers: &[ObjectMeta],
+        versioning: maxio::storage::VersioningState,
+    ) -> Result<(), StorageError> {
+        let fault = self.plan.object_upsert.lock().unwrap().take();
+        let target = if matches!(fault, Some(WriteFault::LoseReply)) {
+            &self.writer
+        } else {
+            &self.inner
+        };
+        apply_write_fault(fault, || {
+            target.commit_delete_markers(bucket, markers, versioning)
+        })
+        .await
+    }
+
     async fn list_object_versions_page(
         &self,
         bucket: &str,
