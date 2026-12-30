@@ -643,13 +643,6 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        meta_op!(self, "insert_version", {
-            repos::insert_version(&self.ctx, bucket, meta, true).await?;
-            Ok(())
-        })
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,

@@ -220,7 +220,6 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<HashMap<String, String>, StorageError>;
     async fn delete_object_tags(&self, bucket: &str, key: &str) -> Result<(), StorageError>;
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError>;
     async fn get_object_version_meta(
         &self,
         bucket: &str,

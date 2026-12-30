@@ -480,10 +480,6 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner.delete_object_tags(bucket, key).await
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        self.inner.insert_version(bucket, meta).await
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,

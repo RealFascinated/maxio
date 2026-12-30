@@ -255,25 +255,6 @@ async fn delete_null_version_row(
     Ok(deleted > 0)
 }
 
-pub async fn insert_version(
-    ctx: &DbContext,
-    bucket_name: &str,
-    meta: &ObjectMeta,
-    is_current: bool,
-) -> Result<Uuid, StorageError> {
-    let version_id = meta
-        .version_id
-        .as_deref()
-        .ok_or_else(|| db_err("version insert requires version_id"))?;
-
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    if is_current {
-        demote_current_entries(&mut conn, bucket_id, &meta.key).await?;
-    }
-    insert_version_row(&mut conn, bucket_id, meta, version_id, is_current, None).await
-}
-
 /// Applies one write to a key in one transaction. The `objects` row is locked first, so the
 /// current entry read here is the one the write replaces.
 pub async fn commit_key_write(

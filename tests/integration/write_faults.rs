@@ -920,3 +920,29 @@ async fn multipart_complete_keeps_the_null_version() {
         );
     }
 }
+
+#[tokio::test]
+async fn failed_delete_marker_commit_keeps_the_object() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        put(storage, KEY, b"aaaa").await.unwrap();
+        let files_before = version_file_names(&fixture);
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(storage.delete_object(BUCKET, KEY).await.is_err());
+
+        assert_eq!(read(storage, KEY).await, b"aaaa", "writeback={writeback}");
+        assert_eq!(
+            version_file_names(&fixture),
+            files_before,
+            "writeback={writeback}"
+        );
+    }
+}

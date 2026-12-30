@@ -40,16 +40,16 @@ use uuid::Uuid;
 type ListingHook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
 /// Forwards every metadata call to Postgres, plus race hooks: one-shot actions that run right
-/// after a lifecycle listing, a lifecycle recheck, or a version insert return, and injected
+/// after a lifecycle listing, a lifecycle recheck, or a key write commit returns, and injected
 /// failures for one version's delete, one listing prefix, and the versioning lookup.
 struct RacingMetadataStore {
     inner: PgMetadataStore,
     after_listing: StdMutex<Option<ListingHook>>,
     after_recheck: StdMutex<Option<ListingHook>>,
-    after_insert_version: StdMutex<Option<ListingHook>>,
+    after_commit_key_write: StdMutex<Option<ListingHook>>,
     after_version_batch: StdMutex<Option<ListingHook>>,
     failing_version_id: StdMutex<Option<String>>,
-    failing_insert_key: StdMutex<Option<String>>,
+    failing_commit_key: StdMutex<Option<String>>,
     failing_batch_delete: AtomicBool,
     failing_listing_prefix: StdMutex<Option<String>>,
     failing_versioning_lookup: AtomicBool,
@@ -62,10 +62,10 @@ impl RacingMetadataStore {
             inner,
             after_listing: StdMutex::new(None),
             after_recheck: StdMutex::new(None),
-            after_insert_version: StdMutex::new(None),
+            after_commit_key_write: StdMutex::new(None),
             after_version_batch: StdMutex::new(None),
             failing_version_id: StdMutex::new(None),
-            failing_insert_key: StdMutex::new(None),
+            failing_commit_key: StdMutex::new(None),
             failing_batch_delete: AtomicBool::new(false),
             failing_listing_prefix: StdMutex::new(None),
             failing_versioning_lookup: AtomicBool::new(false),
@@ -237,11 +237,11 @@ impl Harness {
         *self.racing.after_recheck.lock().unwrap() = Some(Box::new(hook));
     }
 
-    fn after_next_insert_version(
+    fn after_next_commit_key_write(
         &self,
         hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
     ) {
-        *self.racing.after_insert_version.lock().unwrap() = Some(Box::new(hook));
+        *self.racing.after_commit_key_write.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn after_next_version_batch(
@@ -632,17 +632,6 @@ impl MetadataStore for RacingMetadataStore {
         self.inner.delete_object_tags(bucket, key).await
     }
 
-    async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        if self.failing_insert_key.lock().unwrap().as_deref() == Some(meta.key.as_str()) {
-            return Err(StorageError::Io(std::io::Error::other(
-                "injected insert failure",
-            )));
-        }
-        self.inner.insert_version(bucket, meta).await?;
-        Self::run_hook(&self.after_insert_version).await;
-        Ok(())
-    }
-
     async fn get_object_version_meta(
         &self,
         bucket: &str,
@@ -659,7 +648,19 @@ impl MetadataStore for RacingMetadataStore {
         bucket: &str,
         write: maxio::db::repos::KeyWrite<'_>,
     ) -> Result<maxio::db::repos::CommitOutcome, StorageError> {
-        self.inner.commit_key_write(bucket, write).await
+        let key = match write {
+            maxio::db::repos::KeyWrite::Version(meta)
+            | maxio::db::repos::KeyWrite::NullObject(meta)
+            | maxio::db::repos::KeyWrite::NullDeleteMarker(meta) => meta.key.as_str(),
+        };
+        if self.failing_commit_key.lock().unwrap().as_deref() == Some(key) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected commit failure",
+            )));
+        }
+        let outcome = self.inner.commit_key_write(bucket, write).await?;
+        Self::run_hook(&self.after_commit_key_write).await;
+        Ok(outcome)
     }
 
     async fn delete_object_versions_batch(
@@ -1261,7 +1262,7 @@ async fn delete_objects_leaves_version_keys_unlocked_while_markers_delete() {
     let overwrite_slot = overwrite.clone();
     let finished_during_batch = Arc::new(AtomicBool::new(false));
     let finished_flag = finished_during_batch.clone();
-    harness.after_next_insert_version(move || {
+    harness.after_next_commit_key_write(move || {
         Box::pin(async move {
             let done = writer_done.clone();
             *overwrite_slot.lock().unwrap() = Some(tokio::spawn(async move {
@@ -1315,7 +1316,7 @@ async fn delete_objects_leaves_version_keys_unlocked_while_markers_delete() {
         .lock()
         .unwrap()
         .take()
-        .expect("the insert hook ran");
+        .expect("the commit hook ran");
     handle.await.unwrap();
 }
 
@@ -1593,7 +1594,7 @@ async fn sweep_counts_failed_versioned_current_delete_and_continues() {
             LifecycleAction::ExpireObjects { days: 1 },
         )
         .await;
-    *harness.racing.failing_insert_key.lock().unwrap() = Some("k-05".to_string());
+    *harness.racing.failing_commit_key.lock().unwrap() = Some("k-05".to_string());
 
     let (expired, failed_rules) = harness.storage.lifecycle_sweep().await.unwrap();
 
@@ -1728,4 +1729,47 @@ async fn sweep_skips_rule_with_cutoff_out_of_postgres_range() {
         "the other bucket's due object still expires"
     );
     assert!(fresh.head_object("race-far-past", "k").await.is_ok());
+}
+
+#[tokio::test]
+async fn lifecycle_expiry_in_suspended_bucket_writes_null_marker() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-null-expiry", false).await;
+    harness.put("race-null-expiry", "old", b"old").await;
+    harness
+        .storage
+        .set_versioning_state("race-null-expiry", VersioningState::Suspended)
+        .await
+        .unwrap();
+    harness.age_current_object("race-null-expiry", "old").await;
+    harness
+        .set_lifecycle_action(
+            "race-null-expiry",
+            LifecycleAction::ExpireObjects { days: 1 },
+        )
+        .await;
+
+    let (expired, failed_rules) = harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!((expired, failed_rules), (1, 0));
+    assert!(
+        harness
+            .fresh_storage()
+            .await
+            .head_object("race-null-expiry", "old")
+            .await
+            .is_err(),
+        "the expired object is hidden"
+    );
+    assert_eq!(
+        harness
+            .count_rows(
+                "SELECT COUNT(*) AS count FROM object_versions \
+                 WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-null-expiry') \
+                 AND version_id = 'null' AND is_delete_marker AND is_current"
+            )
+            .await,
+        1,
+        "the expiry leaves a null delete marker"
+    );
 }

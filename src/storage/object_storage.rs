@@ -155,6 +155,33 @@ fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
     }
 }
 
+/// The current row of `key`, or `None` when the key has no object.
+async fn find_current_row(
+    meta: &dyn MetadataStore,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<ObjectMeta>, StorageError> {
+    match meta.get_object_meta(bucket, key).await {
+        Ok(current) => Ok(Some(current)),
+        Err(StorageError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The `null` version of `key`: the current null object, or the noncurrent null version. `None`
+/// when the key has no null version.
+async fn find_null_version(
+    meta: &dyn MetadataStore,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<ObjectMeta>, StorageError> {
+    match meta.get_object_version_meta(bucket, key, "null").await {
+        Ok(null) => Ok(Some(null)),
+        Err(StorageError::VersionNotFound(_) | StorageError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Removes the version file a write created for `object_meta`, when it has one. Called only for
 /// a write that did not commit, so the file is unreferenced; a failed removal only leaks it.
 async fn discard_uncommitted_version(
@@ -356,19 +383,10 @@ impl ObjectStorage {
                 let (existing_null, current) = if versioning == VersioningState::Unversioned {
                     (None, None)
                 } else {
-                    let existing_null = match meta
-                        .get_object_version_meta(&bucket_owned, &key_owned, "null")
-                        .await
-                    {
-                        Ok(null) => Some(null),
-                        Err(StorageError::VersionNotFound(_) | StorageError::NotFound(_)) => None,
-                        Err(error) => return Err(error),
-                    };
-                    let current = match meta.get_object_meta(&bucket_owned, &key_owned).await {
-                        Ok(current) => Some(current),
-                        Err(StorageError::NotFound(_)) => None,
-                        Err(error) => return Err(error),
-                    };
+                    let existing_null =
+                        find_null_version(meta.as_ref(), &bucket_owned, &key_owned).await?;
+                    let current =
+                        find_current_row(meta.as_ref(), &bucket_owned, &key_owned).await?;
                     (existing_null, current)
                 };
                 object_meta.last_modified = versioned_last_modified(existing_null.as_ref());
@@ -696,39 +714,92 @@ impl ObjectStorage {
         bucket: &str,
         key: &str,
     ) -> Result<DeleteResult, StorageError> {
-        let versioned = matches!(
-            self.meta.get_versioning_state(bucket).await?,
-            crate::storage::VersioningState::Enabled
-        );
-        if versioned {
-            let version_id = BlobStorage::generate_version_id();
-            let (owner_id, owner_name) = self.bucket_owner(bucket).await?;
-            let marker = ObjectMeta {
-                key: key.to_string(),
-                size: 0,
-                etag: String::new(),
-                content_type: String::new(),
-                last_modified: Self::now_ts(),
-                owner_id,
-                owner_display_name: owner_name,
-                acl: None,
-                version_id: Some(version_id.clone()),
-                is_delete_marker: true,
-                checksum_algorithm: None,
-                checksum_value: None,
-                tags: None,
-                part_sizes: None,
-                compressed_size: None,
-            };
-            self.meta.insert_version(bucket, &marker).await?;
-            self.meta.delete_object_meta(bucket, key).await?;
-            self.unlink_current_file(bucket, key).await?;
-            return Ok(DeleteResult {
-                version_id: Some(version_id),
-                is_delete_marker: true,
-            });
+        match self.meta.get_versioning_state(bucket).await? {
+            VersioningState::Unversioned => self.delete_unversioned_locked(bucket, key).await,
+            versioning => self.delete_versioned_locked(bucket, key, versioning).await,
+        }
+    }
+
+    /// Writes a delete marker in place of `key` in a versioned bucket. Callers hold the key lock.
+    /// The bytes the marker hides are kept first, and nothing is unlinked until the marker is
+    /// committed: a failed commit leaves the object as it was.
+    async fn delete_versioned_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+        versioning: VersioningState,
+    ) -> Result<DeleteResult, StorageError> {
+        let current = find_current_row(self.meta.as_ref(), bucket, key).await?;
+        let existing_null = if versioning == VersioningState::Suspended {
+            find_null_version(self.meta.as_ref(), bucket, key).await?
+        } else {
+            None
+        };
+        if let Some(current) = current.as_ref()
+            && (versioning == VersioningState::Enabled || current.version_id.is_some())
+        {
+            self.blobs
+                .preserve_current_payload(bucket, key, current)
+                .await?;
         }
 
+        // A suspended delete writes the `null` marker that replaces the null version.
+        let version_id = match versioning {
+            VersioningState::Suspended => "null".to_string(),
+            _ => BlobStorage::generate_version_id(),
+        };
+        let (owner_id, owner_name) = self.bucket_owner(bucket).await?;
+        let marker = ObjectMeta {
+            key: key.to_string(),
+            size: 0,
+            etag: String::new(),
+            content_type: String::new(),
+            last_modified: versioned_last_modified(existing_null.as_ref()),
+            owner_id,
+            owner_display_name: owner_name,
+            acl: None,
+            version_id: Some(version_id.clone()),
+            is_delete_marker: true,
+            checksum_algorithm: None,
+            checksum_value: None,
+            tags: None,
+            part_sizes: None,
+            compressed_size: None,
+        };
+        let write = if versioning == VersioningState::Suspended {
+            KeyWrite::NullDeleteMarker(&marker)
+        } else {
+            KeyWrite::Version(&marker)
+        };
+        if let Err(error) = self.meta.commit_key_write(bucket, write).await {
+            self.meta.invalidate_object(bucket, key).await;
+            return Err(error);
+        }
+        self.unlink_current_file(bucket, key).await?;
+
+        // The replaced null version's file is unreferenced now. A non-canonical key shares its
+        // version directory with the canonical key, so it never removes a file.
+        if let Some(old_null) = existing_null.as_ref()
+            && is_canonical_key(key)
+        {
+            let _ = self
+                .blobs
+                .unlink_version_blobs(bucket, key, &old_null.version_file_id())
+                .await;
+        }
+
+        Ok(DeleteResult {
+            version_id: Some(version_id),
+            is_delete_marker: true,
+        })
+    }
+
+    /// Removes `key` from an unversioned bucket: its row and its file.
+    async fn delete_unversioned_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<DeleteResult, StorageError> {
         let (meta_result, blob_result) = tokio::join!(
             self.meta.delete_object_meta(bucket, key),
             self.unlink_current_file(bucket, key),
@@ -759,7 +830,7 @@ impl ObjectStorage {
             .cloned()
             .partition(|obj| obj.version_id.is_some());
 
-        if prep.versioning != VersioningState::Enabled && version_objects.is_empty() {
+        if prep.versioning == VersioningState::Unversioned && version_objects.is_empty() {
             let _key_guards = self
                 .key_locks
                 .lock_many(bucket, objects.iter().map(|object| object.key.as_str()))
@@ -793,7 +864,7 @@ impl ObjectStorage {
             for (object, outcome) in self
                 .delete_objects_batch_locked(
                     bucket,
-                    prep.versioning == VersioningState::Enabled,
+                    prep.versioning != VersioningState::Unversioned,
                     &chunk_objects,
                 )
                 .await?
@@ -820,11 +891,12 @@ impl ObjectStorage {
     }
 
     /// Batch delete for a caller that already holds the key locks of every object in `objects`.
-    /// `versioning` is the bucket's versioning state, read by the caller under those locks.
+    /// `versioned` is whether the bucket's versioning state is not Unversioned, read by the caller
+    /// under those locks.
     async fn delete_objects_batch_locked(
         &self,
         bucket: &str,
-        versioning: bool,
+        versioned: bool,
         objects: &[BatchDeleteObject],
     ) -> Result<Vec<(BatchDeleteObject, Result<DeleteResult, StorageError>)>, StorageError> {
         let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
@@ -832,7 +904,7 @@ impl ObjectStorage {
 
         // Explicit version ids address object_versions rows in any versioning state, so they
         // take the version path even when versioning is suspended or never enabled.
-        if versioning || objects.iter().any(|obj| obj.version_id.is_some()) {
+        if versioned || objects.iter().any(|obj| obj.version_id.is_some()) {
             let mut version_pairs = Vec::new();
             let mut marker_keys = Vec::new();
 
@@ -1269,8 +1341,8 @@ impl ObjectStorage {
             .meta
             .filter_still_due_current_objects(task.entry.bucket_id, task.cutoff, keys)
             .await?;
-        let versioning = self.meta.fetch_put_bucket_context(bucket).await?.versioning
-            == VersioningState::Enabled;
+        let versioned = self.meta.fetch_put_bucket_context(bucket).await?.versioning
+            != VersioningState::Unversioned;
         let objects: Vec<BatchDeleteObject> = due_keys
             .into_iter()
             .map(|key| BatchDeleteObject {
@@ -1279,7 +1351,7 @@ impl ObjectStorage {
             })
             .collect();
         let outcomes = self
-            .delete_objects_batch_locked(bucket, versioning, &objects)
+            .delete_objects_batch_locked(bucket, versioned, &objects)
             .await?;
         let mut outcome = ExpireOutcome::default();
         for (object, object_outcome) in outcomes {
