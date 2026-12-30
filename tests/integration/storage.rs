@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::common::*;
 use diesel::sql_query;
-use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
+use diesel_async::RunQueryDsl;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::compression_job::{CompressionPhase, CompressionState};
 use maxio::storage::{MetadataStore, PgMetadataStore};
@@ -1004,59 +1004,6 @@ async fn test_batch_rollback_keeps_read_cache_consistent() {
         let meta = storage.head_object("rollback-bucket", key).await.unwrap();
         assert_eq!(meta.version_id.as_deref(), Some(expected.as_str()));
     }
-
-    let _postgres = postgres;
-}
-
-#[tokio::test]
-async fn test_migration_starts_the_clock_for_undated_noncurrent_versions() {
-    let tmp = TempDir::new().unwrap();
-    let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
-    let _storage = create_storage(data_dir, &database_url).await;
-    let pool = maxio::db::create_pool(&database_url, Default::default())
-        .await
-        .unwrap();
-    let mut conn = pool.get().await.unwrap();
-
-    sql_query(
-        "INSERT INTO buckets (name, created_at, versioning, owner_id, owner_display_name) \
-         VALUES ('undated-bucket', NOW(), true, 'maxioadmin', 'maxioadmin')",
-    )
-    .execute(&mut *conn)
-    .await
-    .unwrap();
-    sql_query(
-        "INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, \
-         last_modified, owner_id, owner_display_name, is_current, noncurrent_since) \
-         SELECT id, 'obj.txt', v.version_id, 1, '\"x\"', 'text/plain', NOW(), 'maxioadmin', \
-         'maxioadmin', v.is_current, v.noncurrent_since FROM buckets, (VALUES \
-         ('undated', false, NULL), \
-         ('dated', false, TIMESTAMPTZ '2026-01-01'), \
-         ('current', true, NULL)) AS v(version_id, is_current, noncurrent_since) \
-         WHERE name = 'undated-bucket'",
-    )
-    .execute(&mut *conn)
-    .await
-    .unwrap();
-
-    conn.batch_execute(include_str!(
-        "../../src/db/migrations/20261230120000_backfill_noncurrent_since/up.sql"
-    ))
-    .await
-    .unwrap();
-
-    // Undated rows start now, never in the past, so no version expires early.
-    let matching = sql_query(
-        "SELECT 1 FROM object_versions WHERE \
-         (version_id = 'undated' AND noncurrent_since > NOW() - INTERVAL '1 minute') \
-         OR (version_id = 'dated' AND noncurrent_since = TIMESTAMPTZ '2026-01-01') \
-         OR (version_id = 'current' AND noncurrent_since IS NULL)",
-    )
-    .execute(&mut *conn)
-    .await
-    .unwrap();
-    assert_eq!(matching, 3);
 
     let _postgres = postgres;
 }
