@@ -4,9 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::signature_v4;
 use crate::config::Config;
-use crate::storage::{
-    BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys, list_objects_all,
-};
+use crate::storage::{BatchDeleteOutcome, ObjectMeta, Storage, StorageError, batch_delete_keys};
 
 use super::types::{ObjectDeleteOp, ObjectGetOp, ObjectGetResult, PresignResult};
 
@@ -146,12 +144,12 @@ pub async fn preserve_empty_parent_folder_after_object_delete(
         return Ok(());
     };
 
-    let remaining = list_objects_all(storage, bucket, &parent_prefix).await?;
-
-    let parent_still_exists = remaining
-        .iter()
-        .any(|obj| obj.key == parent_prefix || obj.key.starts_with(&parent_prefix));
-    if parent_still_exists {
+    // Keys under a prefix sort contiguously, so the first key of a one-row page
+    // answers "anything under this prefix, including its marker?" exactly.
+    let remaining = storage
+        .list_objects_page(bucket, &parent_prefix, None, 1, None)
+        .await?;
+    if !remaining.objects.is_empty() {
         return Ok(());
     }
 
