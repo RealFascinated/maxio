@@ -1,16 +1,56 @@
-use super::StorageError;
 use super::disk_cache_state::{CacheStateHandle, DiskCacheState, ObjectKey};
+use super::metadata::MetadataStore;
+use super::{ObjectMeta, StorageError};
 use crate::metrics::{MetricsRegistry, cache_name};
+use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::sync::Notify;
+
+/// Reads the committed metadata row of an object. The row says which payload length is the
+/// committed one, which the cache needs after a restart to tell its own leftovers from data.
+#[async_trait]
+pub trait PayloadRows: Send + Sync {
+    /// Returns `None` when the object has no current row.
+    async fn current_row(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, StorageError>;
+}
+
+/// Answers [`PayloadRows`] from the metadata store's current-object read.
+pub struct MetadataPayloadRows {
+    meta: Arc<dyn MetadataStore>,
+}
+
+impl MetadataPayloadRows {
+    pub fn new(meta: Arc<dyn MetadataStore>) -> Self {
+        Self { meta }
+    }
+}
+
+#[async_trait]
+impl PayloadRows for MetadataPayloadRows {
+    async fn current_row(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        match self.meta.get_object_meta(bucket, key).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
 
 const INDEX_MAGIC: &[u8; 4] = b"MXIO";
 const INDEX_VERSION: u8 = 1;
@@ -40,9 +80,9 @@ pub struct CacheLayer {
     index_loaded: AtomicBool,
     /// Merge scan finished (index-loaded restarts only). Writers use `scan_complete`.
     merge_scan_complete: AtomicBool,
-    /// Merge scan finished without failing. Until it does, the index is not saved and clean
-    /// victims are checked for writes the data disk never got.
-    merge_scan_succeeded: AtomicBool,
+    /// The startup scan has found every unflushed file. Until then (or for good, if the scan
+    /// fails) writeback does not save the index and checks clean victims before evicting them.
+    unflushed_files_known: AtomicBool,
     /// When this process created the layer. Writes ctime-stamped after this are handled by PUTs.
     started_at: SystemTime,
     /// Save time of the loaded index. Cache writes after it may be missing from the index.
@@ -54,6 +94,9 @@ pub struct CacheLayer {
     /// Runs one flush at a time. Two overlapping flushes could copy the same key and race their
     /// renames onto the data disk, leaving an older copy in place.
     flush_lock: tokio::sync::Mutex<()>,
+    /// Set once at startup, before the scan can flush. Unset in unit tests, where the flush
+    /// then trusts the cache file as it always has.
+    payload_rows: OnceLock<Arc<dyn PayloadRows>>,
 }
 
 /// Publish pins and flush bookkeeping, behind one lock so a flush's "unchanged since the copy"
@@ -126,13 +169,14 @@ impl CacheLayer {
             dirty_scan_ready: Notify::new(),
             index_loaded: AtomicBool::new(false),
             merge_scan_complete: AtomicBool::new(false),
-            merge_scan_succeeded: AtomicBool::new(false),
+            unflushed_files_known: AtomicBool::new(false),
             started_at: SystemTime::now(),
             index_saved_at: None,
             metrics: None,
             in_flight_fills: std::sync::Mutex::new(HashSet::new()),
             write_tracker: std::sync::Mutex::new(WriteTracker::default()),
             flush_lock: tokio::sync::Mutex::new(()),
+            payload_rows: OnceLock::new(),
         };
         if let Some((entries, dirty, saved_at)) = layer.load_index().await? {
             // Trust the on-disk index for eviction sizing and dirty writeback state;
@@ -154,6 +198,7 @@ impl CacheLayer {
             let found = layer.scan_lru_entries().await?;
             layer.apply_lru_entries(found).await;
             layer.scan_dirty_entries().await;
+            layer.unflushed_files_known.store(true, Ordering::Release);
             layer.scan_complete.store(true, Ordering::Release);
             layer.dirty_scan_complete.store(true, Ordering::Release);
         }
@@ -190,10 +235,10 @@ impl CacheLayer {
         self.state.apply_bulk(&entries, &dirty);
     }
 
-    /// Saves the LRU index. Does nothing while a loaded index awaits its merge scan: saving then
-    /// would move the suspect window forward and forget the writes it still has to find.
+    /// Saves the LRU index. Does nothing until the startup scan has found the unflushed files:
+    /// saving earlier would record them as clean, and the next start would trust that.
     pub async fn save_index(&self) -> Result<(), anyhow::Error> {
-        if self.merge_scan_pending() {
+        if self.unflushed_scan_pending() {
             return Ok(());
         }
         self.state_handle.drain().await;
@@ -272,12 +317,10 @@ impl CacheLayer {
                     elapsed_ms = start.elapsed().as_millis() as u64,
                     "cache: directory scan complete"
                 );
-                if let Err(e) = self.save_index().await {
-                    tracing::warn!("cache index save after scan: {e}");
-                }
                 if self.writeback {
                     let dirty_start = Instant::now();
                     self.scan_dirty_entries().await;
+                    self.unflushed_files_known.store(true, Ordering::Release);
                     let dirty_count = self.state.dirty_count();
                     self.dirty_scan_complete.store(true, Ordering::Release);
                     self.dirty_scan_ready.notify_waiters();
@@ -290,6 +333,9 @@ impl CacheLayer {
                         tracing::warn!("cache index save after dirty scan: {e}");
                     }
                 } else {
+                    if let Err(e) = self.save_index().await {
+                        tracing::warn!("cache index save after scan: {e}");
+                    }
                     self.dirty_scan_complete.store(true, Ordering::Release);
                     self.dirty_scan_ready.notify_waiters();
                 }
@@ -348,7 +394,7 @@ impl CacheLayer {
             elapsed_ms = start.elapsed().as_millis() as u64,
             "cache: merged index with filesystem"
         );
-        self.merge_scan_succeeded.store(true, Ordering::Release);
+        self.unflushed_files_known.store(true, Ordering::Release);
         if let Err(e) = self.save_index().await {
             tracing::warn!("cache: index save after merge: {e}");
         }
@@ -361,6 +407,11 @@ impl CacheLayer {
         }
         self.dirty_scan_complete.store(true, Ordering::Release);
         self.dirty_scan_ready.notify_waiters();
+    }
+
+    /// Sets the row source for flush checks. Only the first call takes effect.
+    pub fn set_payload_rows(&self, payload_rows: Arc<dyn PayloadRows>) {
+        let _ = self.payload_rows.set(payload_rows);
     }
 
     pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
@@ -423,11 +474,9 @@ impl CacheLayer {
         ctime >= window_start && ctime <= self.started_at
     }
 
-    /// Writeback restarts from an index are unverified until their merge scan succeeds.
-    fn merge_scan_pending(&self) -> bool {
-        self.writeback
-            && self.index_loaded.load(Ordering::Acquire)
-            && !self.merge_scan_succeeded.load(Ordering::Acquire)
+    /// Whether some entries marked clean may still be unflushed writes of an earlier process.
+    fn unflushed_scan_pending(&self) -> bool {
+        self.writeback && !self.unflushed_files_known.load(Ordering::Acquire)
     }
 
     /// Whether a clean cache file in the suspect window no longer matches its data file, so it
@@ -778,6 +827,55 @@ impl CacheLayer {
         Ok(true)
     }
 
+    /// Whether the committed row accepts the data-disk copy but not this cache file, so the cache
+    /// file is an overwrite that never committed. Without a row source nothing is superseded.
+    async fn is_superseded_by_data_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        cache_len: u64,
+        data_path: &Path,
+    ) -> Result<bool, StorageError> {
+        let Some(payload_rows) = self.payload_rows.get() else {
+            return Ok(false);
+        };
+        let Some(row) = payload_rows.current_row(bucket, key).await? else {
+            return Ok(false);
+        };
+        if row.accepts_stored_len(cache_len) {
+            return Ok(false);
+        }
+        let data_len = match fs::metadata(data_path).await {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(StorageError::Io(e)),
+        };
+        Ok(row.accepts_stored_len(data_len))
+    }
+
+    /// Deletes a superseded cache file and its entry under the tracker lock, with the same
+    /// publish/pin check as `install_flushed_copy`. A pinned key is left alone; its publish marks
+    /// it dirty again.
+    fn discard_superseded_cache_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        cache_path: &Path,
+        pin_sequence: Option<u64>,
+    ) -> io::Result<()> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+        {
+            return Ok(());
+        }
+        ignore_deleted(std::fs::remove_file(cache_path))?;
+        tracker.pin_sequence.remove(&object_key);
+        self.state.remove_sync(bucket, key);
+        Ok(())
+    }
+
     pub async fn flush_dirty(&self) -> Result<(), StorageError> {
         if !self.writeback {
             return Ok(());
@@ -818,6 +916,31 @@ impl CacheLayer {
                 Err(e) => return Err(StorageError::Io(e)),
             };
             let size = cache_meta.len();
+            if ctime_of(&cache_meta) <= self.started_at {
+                match self
+                    .is_superseded_by_data_file(&bucket, &key, size, &data_path)
+                    .await
+                {
+                    Ok(true) => {
+                        if let Err(e) = self.discard_superseded_cache_file(
+                            &bucket,
+                            &key,
+                            &cache_path,
+                            pin_sequence,
+                        ) {
+                            tracing::error!(bucket, key, error = %e, "writeback flush: failed to drop uncommitted cache file");
+                            had_failure = true;
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(bucket, key, error = %e, "writeback flush: could not read committed row, key stays dirty");
+                        had_failure = true;
+                        continue;
+                    }
+                }
+            }
             // Copy into a temp file on the data disk first, so a crash never leaves a partial
             // object at the final path. The rename is done under the tracker lock.
             let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, &bucket);
@@ -987,7 +1110,7 @@ impl CacheLayer {
     fn remove_victim(&self) -> Result<Option<PathBuf>, StorageError> {
         let tracker = self.write_tracker.lock().unwrap();
         let mut held = Vec::new();
-        let check_suspects = self.merge_scan_pending();
+        let check_suspects = self.unflushed_scan_pending();
         let victim = loop {
             match self.state.pop_clean_lru() {
                 Some((key, size)) if tracker.publishing.contains(&key) => held.push((key, size)),

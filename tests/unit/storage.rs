@@ -10,10 +10,10 @@ use maxio::metrics::cache_name::OBJECT_DISK;
 use maxio::storage::blob::{
     BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, publish_file_over_previous, stream_to_writer,
 };
-use maxio::storage::cache::{CacheLayer, decode_index, encode_index};
+use maxio::storage::cache::{CacheLayer, PayloadRows, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
 use maxio::storage::disk_cache_state::DiskCacheState;
-use maxio::storage::{ByteStream, ObjectMeta, PartMeta, validate_bucket_name};
+use maxio::storage::{ByteStream, ObjectMeta, PartMeta, StorageError, validate_bucket_name};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, BufWriter, ReadBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -182,13 +182,6 @@ async fn cache_flush_dirty_immediately_after_index_load() {
         .join("buckets")
         .join("bucket-a")
         .join("obj.txt");
-    tokio::fs::create_dir_all(cache_path.parent().unwrap())
-        .await
-        .unwrap();
-    tokio::fs::write(&cache_path, b"cached payload")
-        .await
-        .unwrap();
-
     let layer = Arc::new(
         CacheLayer::new(
             cache_root.path().to_str().unwrap(),
@@ -200,6 +193,15 @@ async fn cache_flush_dirty_immediately_after_index_load() {
         .await
         .unwrap(),
     );
+    // The index is only saved once the startup scan is done, which the flush waits for.
+    layer.clone().spawn_scan_task();
+    layer.flush_dirty().await.unwrap();
+    tokio::fs::create_dir_all(cache_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&cache_path, b"cached payload")
+        .await
+        .unwrap();
     layer.mark_dirty("bucket-a", "obj.txt", 14).await;
     layer.save_index().await.unwrap();
     drop(layer);
@@ -1570,6 +1572,16 @@ fn copy_mtime(from: &std::path::Path, to: &std::path::Path) {
 /// Leaves `bucket-a/obj` holding 'o' bytes on the data disk and a dirty cache file with 'n' bytes
 /// that was never flushed. With `index`, the index was saved while the 'o' copy was clean.
 async fn crash_after_overwrite(cache_root: &TempDir, data_root: &TempDir, index: bool) {
+    crash_after_overwrite_with(cache_root, data_root, index, crash_payload(b'n')).await;
+}
+
+/// Like `crash_after_overwrite`, with `new_payload` as the overwrite's bytes.
+async fn crash_after_overwrite_with(
+    cache_root: &TempDir,
+    data_root: &TempDir,
+    index: bool,
+    new_payload: Vec<u8>,
+) {
     let data_buckets = data_root.path().join("buckets");
     tokio::fs::create_dir_all(&data_buckets).await.unwrap();
     let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
@@ -1583,8 +1595,50 @@ async fn crash_after_overwrite(cache_root: &TempDir, data_root: &TempDir, index:
     }
     // Coarse filesystem timestamps could give the overwrite the same mtime as the flushed copy.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    write_cache_file(&layer, "bucket-a", "obj", &crash_payload(b'n')).await;
-    layer.mark_dirty("bucket-a", "obj", 60).await;
+    write_cache_file(&layer, "bucket-a", "obj", &new_payload).await;
+    layer
+        .mark_dirty("bucket-a", "obj", new_payload.len() as u64)
+        .await;
+}
+
+/// Row source for restart tests. Reports an object of `row_size` bytes, or no row, and fails its
+/// first `failing_calls` reads.
+struct FakePayloadRows {
+    row_size: Option<u64>,
+    failing_calls: usize,
+    calls: AtomicUsize,
+}
+
+impl FakePayloadRows {
+    fn new(row_size: Option<u64>, failing_calls: usize) -> Arc<Self> {
+        Arc::new(Self {
+            row_size,
+            failing_calls,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl PayloadRows for FakePayloadRows {
+    async fn current_row(
+        &self,
+        _bucket: &str,
+        _key: &str,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.failing_calls {
+            return Err(StorageError::Io(std::io::Error::other("row read failed")));
+        }
+        Ok(self.row_size.map(blob_meta))
+    }
+}
+
+/// Reads the data-disk copy of `bucket-a/obj`.
+async fn data_object_bytes(data_root: &TempDir) -> Vec<u8> {
+    tokio::fs::read(data_root.path().join("buckets/bucket-a/obj"))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1723,6 +1777,17 @@ async fn cache_save_index_waits_for_merge_scan() {
 }
 
 #[tokio::test]
+async fn cache_save_index_without_an_index_waits_for_the_startup_scan() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    let layer = writeback_layer(cache_root.path(), &data_root.path().join("buckets"), 100).await;
+
+    layer.save_index().await.unwrap();
+
+    assert!(!cache_root.path().join(".lru-index.bin").exists());
+}
+
+#[tokio::test]
 async fn cache_failed_bucket_walk_keeps_dirty_entries() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1732,7 +1797,8 @@ async fn cache_failed_bucket_walk_keeps_dirty_entries() {
     tokio::fs::create_dir_all(&data_buckets).await.unwrap();
     let layer = writeback_layer(cache_root.path(), &data_buckets, 1024 * 1024).await;
     layer.clone().spawn_scan_task();
-    layer.reserve_space(0).await.unwrap();
+    // Waits for the startup scan, which the index save below needs.
+    layer.flush_dirty().await.unwrap();
     write_cache_file(&layer, "bucket-a", "dirty.txt", b"dirty bytes").await;
     layer.mark_dirty("bucket-a", "dirty.txt", 11).await;
     let locked_dir = layer.buckets_dir().join("bucket-a/locked");
@@ -1785,4 +1851,95 @@ fn disk_cache_state_merge_reconcile_keeps_dirty_entries() {
 
     assert_eq!(state.entry_count(), 1);
     assert_eq!(state.dirty_count(), 1);
+}
+
+#[tokio::test]
+async fn cache_flush_keeps_committed_data_file_when_the_cached_overwrite_never_committed() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    // The 80-byte overwrite never committed; the row still names the 60-byte 'o' object.
+    crash_after_overwrite_with(&cache_root, &data_root, true, vec![b'n'; 80]).await;
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.set_payload_rows(FakePayloadRows::new(Some(60), 0));
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    layer.flush_dirty().await.unwrap();
+
+    assert_eq!(data_object_bytes(&data_root).await, crash_payload(b'o'));
+}
+
+#[tokio::test]
+async fn cache_flush_after_restart_flushes_a_committed_overwrite() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite(&cache_root, &data_root, true).await;
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    // The row names the 60-byte 'n' overwrite, so the cache file is the committed copy.
+    layer.set_payload_rows(FakePayloadRows::new(Some(60), 0));
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    layer.flush_dirty().await.unwrap();
+
+    assert_eq!(data_object_bytes(&data_root).await, crash_payload(b'n'));
+}
+
+#[tokio::test]
+async fn cache_flush_after_restart_keeps_key_dirty_when_the_row_cannot_be_read() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite_with(&cache_root, &data_root, true, vec![b'n'; 80]).await;
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    let rows = FakePayloadRows::new(Some(60), 1);
+    layer.set_payload_rows(rows.clone());
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    assert!(layer.flush_dirty().await.is_err());
+    assert_eq!(data_object_bytes(&data_root).await, crash_payload(b'o'));
+
+    // Still dirty, so the second flush asks the row again and drops the uncommitted copy.
+    layer.flush_dirty().await.unwrap();
+    assert_eq!(rows.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(data_object_bytes(&data_root).await, crash_payload(b'o'));
+}
+
+/// Reads the saved index until it lists `bucket-a/obj` as dirty, or fails after a while.
+async fn wait_for_dirty_index_entry(cache_root: &TempDir) {
+    for _ in 0..500 {
+        if let Ok(bytes) = std::fs::read(cache_root.path().join(".lru-index.bin")) {
+            let (_, dirty) = decode_index(&bytes).unwrap();
+            if dirty.contains(&("bucket-a".to_string(), "obj".to_string())) {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("saved index never listed the dirty entry");
+}
+
+/// Guard: the fresh-scan index must end up with the entries the dirty scan found. The index is
+/// saved after the LRU scan too, but that save is clean and is replaced by the post-dirty save.
+#[tokio::test]
+async fn cache_fresh_scan_index_lists_entries_from_the_dirty_scan() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let cache_path = cache_root.path().join("buckets/bucket-a/obj");
+    tokio::fs::create_dir_all(cache_path.parent().unwrap())
+        .await
+        .unwrap();
+    // No data file, so the dirty scan must mark this entry dirty.
+    tokio::fs::write(&cache_path, crash_payload(b'n'))
+        .await
+        .unwrap();
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.clone().spawn_scan_task();
+    wait_for_dirty_index_entry(&cache_root).await;
 }
