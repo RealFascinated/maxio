@@ -14,11 +14,13 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
 use crate::xml::{
-    response::to_xml,
+    response::{to_xml, xml_response},
     types::{CopyObjectResult, CopyPartResult},
 };
 
-use crate::storage::checksum::extract_upload_checksum;
+use super::object_error;
+
+use crate::storage::checksum::{DeclaredDigests, extract_upload_checksum};
 
 /// Parse the `x-amz-copy-source` header into (src_bucket, src_key).
 fn parse_copy_source(headers: &HeaderMap) -> Result<(String, String), S3Error> {
@@ -87,14 +89,7 @@ pub(super) async fn upload_part_copy(
 
     multipart::ensure_bucket_exists(&state, &bucket).await?;
 
-    let upload = state
-        .storage
-        .get_multipart_upload(upload_id)
-        .await
-        .map_err(multipart::map_storage_err)?;
-    if upload.bucket != bucket {
-        return Err(S3Error::no_such_upload(upload_id));
-    }
+    let upload = multipart::require_upload(&state, &bucket, upload_id).await?;
 
     check_object_access(&state, &principal, &src_bucket, &src_key, "s3:GetObject").await?;
     check_object_access(&state, &principal, &bucket, &upload.key, "s3:PutObject").await?;
@@ -111,37 +106,28 @@ pub(super) async fn upload_part_copy(
 
     let range = parse_copy_source_range(&headers, src_meta.size)?;
 
-    let reader = match range {
-        None => {
-            let (r, _) = state
-                .storage
-                .get_object(&src_bucket, &src_key)
-                .await
-                .map_err(|e| match e {
-                    StorageError::NotFound(_) => S3Error::no_such_key(&src_key),
-                    StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                    _ => S3Error::internal(e),
-                })?;
-            r
-        }
+    let (reader, _) = match range {
+        None => state.storage.get_object(&src_bucket, &src_key).await,
         Some((start, end)) => {
-            let (r, _) = state
+            state
                 .storage
                 .get_object_range(&src_bucket, &src_key, start, end - start + 1)
                 .await
-                .map_err(|e| match e {
-                    StorageError::NotFound(_) => S3Error::no_such_key(&src_key),
-                    StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-                    _ => S3Error::internal(e),
-                })?;
-            r
         }
-    };
+    }
+    .map_err(|error| object_error(error, &src_key, None))?;
 
     let checksum = extract_upload_checksum(&headers);
     let part = state
         .storage
-        .upload_part(&bucket, upload_id, part_number, reader, checksum)
+        .upload_part(
+            &bucket,
+            upload_id,
+            part_number,
+            reader,
+            checksum,
+            DeclaredDigests::default(),
+        )
         .await
         .map_err(multipart::map_storage_err)?;
 
@@ -151,11 +137,7 @@ pub(super) async fn upload_part_copy(
     })
     .map_err(S3Error::internal)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 pub(super) async fn copy_object(
@@ -174,11 +156,7 @@ pub(super) async fn copy_object(
         .storage
         .get_object(src_bucket, src_key)
         .await
-        .map_err(|e| match e {
-            StorageError::NotFound(_) => S3Error::no_such_key(src_key),
-            StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
-            _ => S3Error::internal(e),
-        })?;
+        .map_err(|error| object_error(error, src_key, None))?;
 
     // Determine content-type based on metadata directive
     let directive = headers
@@ -206,7 +184,15 @@ pub(super) async fn copy_object(
     // Write destination
     let result = state
         .storage
-        .put_object(&bucket, &key, &content_type, reader, checksum, None)
+        .put_object(
+            &bucket,
+            &key,
+            &content_type,
+            reader,
+            checksum,
+            None,
+            DeclaredDigests::default(),
+        )
         .await
         .map_err(|e| match e {
             StorageError::NotFound(_) => S3Error::no_such_bucket(&bucket),

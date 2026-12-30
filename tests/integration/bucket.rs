@@ -1,3 +1,4 @@
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use tempfile::TempDir;
 
 use crate::common::*;
@@ -200,5 +201,160 @@ async fn test_delete_bucket_sweeps_nested_versions() {
         "delete_bucket should succeed when metadata has no objects"
     );
     assert!(!storage.head_bucket("leftover").await.unwrap());
+    let _postgres = postgres;
+}
+
+async fn enable_versioning(base_url: &str, bucket: &str) {
+    let body =
+        br#"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"#.to_vec();
+    let r = s3_request("PUT", &format!("{}/{bucket}?versioning", base_url), body).await;
+    assert_eq!(r.status(), 200);
+}
+
+// A versioned bucket whose only content is a delete marker still holds history;
+// DeleteBucket must refuse with 409 instead of destroying it.
+#[tokio::test]
+async fn test_delete_bucket_rejects_delete_marker_history() {
+    let base_url = start_server().await;
+    let bucket = "marker-history";
+
+    s3_request("PUT", &format!("{}/{bucket}", base_url), vec![]).await;
+    enable_versioning(&base_url, bucket).await;
+    let r = s3_request(
+        "PUT",
+        &format!("{}/{bucket}/a", base_url),
+        b"precious".to_vec(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let r = s3_request("DELETE", &format!("{}/{bucket}/a", base_url), vec![]).await;
+    assert_eq!(r.status(), 204);
+
+    let r = s3_request("DELETE", &format!("{}/{bucket}", base_url), vec![]).await;
+    assert_eq!(r.status(), 409);
+    let r = s3_request("HEAD", &format!("{}/{bucket}", base_url), vec![]).await;
+    assert_eq!(r.status(), 200);
+}
+
+// An empty versioned bucket is still deletable.
+#[tokio::test]
+async fn test_delete_bucket_allows_empty_versioned_bucket() {
+    let base_url = start_server().await;
+    let bucket = "empty-versioned";
+
+    s3_request("PUT", &format!("{}/{bucket}", base_url), vec![]).await;
+    enable_versioning(&base_url, bucket).await;
+
+    let r = s3_request("DELETE", &format!("{}/{bucket}", base_url), vec![]).await;
+    assert_eq!(r.status(), 204);
+}
+
+// Old versions with no current object (objects row gone, object_versions kept)
+// must block deletion too. The state is reached by removing the objects row
+// directly, since the S3 API always promotes an old version back to current.
+#[tokio::test]
+async fn test_delete_bucket_rejects_only_old_versions() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+    let bucket = "old-only";
+
+    storage
+        .create_bucket(&maxio::storage::BucketMeta::new_for_owner(
+            bucket.to_string(),
+            maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+        ))
+        .await
+        .unwrap();
+    storage
+        .set_versioning_state(bucket, maxio::storage::VersioningState::Enabled)
+        .await
+        .unwrap();
+    for body in [&b"v1"[..], &b"v2"[..]] {
+        storage
+            .put_object(
+                bucket,
+                "a",
+                "text/plain",
+                Box::pin(body),
+                None,
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut conn = diesel_async::AsyncPgConnection::establish(&database_url)
+        .await
+        .unwrap();
+    diesel::sql_query("DELETE FROM objects")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        storage.delete_bucket(bucket).await,
+        Err(maxio::storage::StorageError::BucketNotEmpty)
+    ));
+    assert!(storage.head_bucket(bucket).await.unwrap());
+    let _postgres = postgres;
+}
+
+// A PUT acknowledged while DeleteBucket runs must never be lost. If the delete
+// succeeds, no PUT may have been acknowledged: the acknowledged object would have
+// blocked the delete, or the PUT would have failed on the missing bucket.
+#[tokio::test]
+async fn test_delete_bucket_never_drops_concurrent_put() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap().to_string();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(&data_dir, &database_url).await;
+
+    for round in 0..200 {
+        let bucket = format!("race-{round}");
+        storage
+            .create_bucket(&maxio::storage::BucketMeta::new_for_owner(
+                bucket.clone(),
+                maxio::iam::ROOT_CANONICAL_ID.to_string(),
+                maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            ))
+            .await
+            .unwrap();
+
+        let putter = {
+            let storage = storage.clone();
+            let bucket = bucket.clone();
+            tokio::spawn(async move {
+                storage
+                    .put_object(
+                        &bucket,
+                        "obj",
+                        "text/plain",
+                        Box::pin(&b"data"[..]),
+                        None,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                    .is_ok()
+            })
+        };
+        let deleter = {
+            let storage = storage.clone();
+            let bucket = bucket.clone();
+            tokio::spawn(async move { storage.delete_bucket(&bucket).await })
+        };
+
+        let put_acknowledged = putter.await.unwrap();
+        if matches!(deleter.await.unwrap(), Ok(true)) {
+            assert!(
+                !put_acknowledged,
+                "round {round}: bucket was deleted after a PUT was acknowledged"
+            );
+        }
+    }
     let _postgres = postgres;
 }

@@ -6,10 +6,7 @@ use axum::{
 use chrono::{NaiveDateTime, Utc};
 
 use crate::error::S3Error;
-use crate::iam::authz::{
-    anonymous_allowed, bucket_arn, bucket_policy_allows_anonymous_list,
-    bucket_policy_allows_anonymous_read, object_arn,
-};
+use crate::iam::authz::{anonymous_allowed, bucket_arn, object_arn};
 use crate::iam::principal::Principal;
 use crate::iam::types::KeyStatus;
 use crate::server::AppState;
@@ -26,11 +23,7 @@ pub async fn auth_middleware(
 
     tracing::debug!("{} {}", request.method(), request.uri());
 
-    if request
-        .uri()
-        .query()
-        .is_some_and(|q| q.contains("X-Amz-Signature="))
-    {
+    if query.contains("X-Amz-Signature=") {
         let response = handle_presigned(&state, request, next).await?;
         crate::perf::done("auth_presigned", started);
         return Ok(response);
@@ -81,7 +74,6 @@ pub async fn auth_middleware(
         ));
     }
 
-    let path = request.uri().path();
     let cred_started = crate::perf::start();
     let (secret_key, principal) = resolve_credentials(&state, &parsed.access_key).await?;
     crate::perf::done("auth_resolve_credentials", cred_started);
@@ -120,7 +112,12 @@ async fn resolve_credentials(
         return Ok((state.config.secret_key.clone(), Principal::root()));
     }
 
-    if let Some((user, key)) = state.user_store.lookup_by_access_key(access_key).await {
+    if let Some((user, key)) = state
+        .user_store
+        .lookup_by_access_key(access_key)
+        .await
+        .map_err(S3Error::internal)?
+    {
         if key.status == KeyStatus::Active {
             return Ok((key.secret_access_key.clone(), Principal::from_user(&user)));
         }
@@ -174,25 +171,23 @@ async fn is_public_bypass_allowed(state: &AppState, method: &str, path: &str, qu
             &bucket_arn(bucket),
             policy.as_deref(),
             Some(&acl),
-        ) || bucket_policy_allows_anonymous_list(policy.as_deref(), bucket)
+        )
     } else {
         anonymous_allowed(
             "s3:GetObject",
             &object_arn(bucket, rest),
             policy.as_deref(),
             Some(&acl),
-        ) || bucket_policy_allows_anonymous_read(policy.as_deref(), bucket, rest)
+        )
     }
 }
 
 fn has_query_key(query: &str, key: &str) -> bool {
-    for pair in query.split('&') {
-        let name = pair.split('=').next().unwrap_or("");
-        if name.eq_ignore_ascii_case(key) {
-            return true;
-        }
-    }
-    false
+    query.split('&').any(|pair| {
+        pair.split('=')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(key))
+    })
 }
 
 async fn handle_presigned(
@@ -211,7 +206,7 @@ async fn handle_presigned(
     let now = Utc::now().naive_utc();
 
     if now > expires_at {
-        return Err(S3Error::expired_presigned_url());
+        return Err(S3Error::access_denied("Request has expired"));
     }
     if issued_at > now + chrono::Duration::minutes(15) {
         return Err(S3Error::access_denied(

@@ -35,7 +35,6 @@ pub async fn post_object(
             Path((bucket, key)),
             Query(params),
             Extension(principal),
-            headers,
             body,
         )
         .await;

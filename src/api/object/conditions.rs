@@ -2,10 +2,9 @@ use axum::{body::Body, http::HeaderMap, response::Response};
 
 /// Convert ISO 8601 timestamp to HTTP date (RFC 7231) for Last-Modified header.
 pub(super) fn to_http_date(iso: &str) -> String {
-    chrono::DateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.3fZ")
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(iso))
-        .map(|dt| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
-        .unwrap_or_else(|_| iso.to_string())
+    parse_object_date(iso)
+        .map(|date| date.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+        .unwrap_or_else(|| iso.to_string())
 }
 
 pub enum ConditionalResult {
@@ -22,12 +21,9 @@ pub fn etag_matches(header_value: &str, object_etag: &str) -> bool {
         return true;
     }
     let obj = object_etag.trim_matches('"');
-    for part in value.split(',') {
-        if part.trim().trim_matches('"') == obj {
-            return true;
-        }
-    }
-    false
+    value
+        .split(',')
+        .any(|part| part.trim().trim_matches('"') == obj)
 }
 
 /// Parse an RFC 7231 HTTP-date string (e.g. "Sun, 06 Nov 1994 08:49:37 GMT").
@@ -38,9 +34,7 @@ fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
 
 /// Parse the ISO 8601 timestamp stored in ObjectMeta.last_modified.
 fn parse_object_date(iso: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.3fZ")
-        .or_else(|_| chrono::DateTime::parse_from_rfc3339(iso))
-        .ok()
+    chrono::DateTime::parse_from_rfc3339(iso).ok()
 }
 
 /// Evaluate conditional request headers against object metadata, following

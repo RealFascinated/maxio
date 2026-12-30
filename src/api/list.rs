@@ -1,11 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
     response::Response,
 };
-use http::StatusCode;
 
 use super::multipart;
 use crate::api::authz::check_bucket_access;
@@ -13,9 +12,11 @@ use crate::db::repos::{ConsoleListSort, SortOrder};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::traits::{DelimitedListPage, ListPage};
-use crate::storage::{ObjectMeta, StorageError};
-use crate::xml::{response::to_xml, types::*};
+use crate::storage::ObjectMeta;
+use crate::xml::{
+    response::{to_xml, xml_response},
+    types::*,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListApiVersion {
@@ -30,7 +31,10 @@ struct ListObjectsRequest {
     max_keys: usize,
     start_after: Option<String>,
     marker: Option<String>,
+    /// The token as sent, echoed back in the response.
     continuation_token: Option<String>,
+    /// The key the continuation token resumes after.
+    continuation_start: Option<String>,
 }
 
 impl ListObjectsRequest {
@@ -38,47 +42,46 @@ impl ListObjectsRequest {
         params: &HashMap<String, String>,
         version: ListApiVersion,
     ) -> Result<Self, S3Error> {
-        let delimiter = match params.get("delimiter") {
-            None => None,
-            Some(d) if d.is_empty() => Some(String::new()),
-            Some(d) => Some(d.clone()),
+        let continuation_token = if version == ListApiVersion::V2 {
+            params.get("continuation-token").cloned()
+        } else {
+            None
         };
+        let continuation_start = continuation_token
+            .as_deref()
+            .map(decode_continuation_token)
+            .transpose()?;
         Ok(Self {
-            prefix: params.get("prefix").cloned().unwrap_or_default(),
-            delimiter,
+            prefix: text_param(params, "prefix")?.unwrap_or_default(),
+            delimiter: params.get("delimiter").cloned(),
             max_keys: parse_max_keys(params)?,
-            start_after: params.get("start-after").cloned(),
-            marker: params.get("marker").cloned(),
-            continuation_token: if version == ListApiVersion::V2 {
-                params.get("continuation-token").cloned()
-            } else {
-                None
-            },
+            start_after: text_param(params, "start-after")?,
+            marker: text_param(params, "marker")?,
+            continuation_token,
+            continuation_start,
         })
     }
 
     fn effective_start(&self) -> Option<String> {
-        self.continuation_token
-            .as_ref()
-            .and_then(|t| {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD
-                    .decode(t)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            })
+        self.continuation_start
+            .clone()
             .or_else(|| self.marker.clone())
             .or_else(|| self.start_after.clone())
     }
 
-    fn uses_delimited_listing(&self) -> bool {
-        self.delimiter.as_ref().is_some_and(|d| !d.is_empty())
+    /// The delimiter that groups keys into common prefixes; `None` for a flat listing.
+    fn grouping_delimiter(&self) -> Option<&str> {
+        self.delimiter
+            .as_deref()
+            .filter(|delimiter| !delimiter.is_empty())
     }
 }
 
-enum ListObjectsPage {
-    Flat(ListPage),
-    Delimited(DelimitedListPage),
+struct ListObjectsPage {
+    contents: Vec<ObjectEntry>,
+    common_prefixes: Vec<CommonPrefix>,
+    is_truncated: bool,
+    next_continuation: Option<String>,
 }
 
 pub async fn handle_bucket_get(
@@ -96,7 +99,7 @@ pub async fn handle_bucket_get(
         return super::bucket::get_bucket_policy_status(state, bucket, principal).await;
     }
     if params.contains_key("acl") {
-        return super::acl::handle_bucket_get_acl(state, bucket, params, principal).await;
+        return super::acl::handle_bucket_get_acl(state, bucket, principal).await;
     }
 
     if params.contains_key("uploads") {
@@ -131,20 +134,10 @@ pub async fn handle_bucket_get(
 
     if params.contains_key("location") {
         check_bucket_access(&state, &principal, &bucket, "s3:GetBucketLocation").await?;
-        tracing::debug!("GetBucketLocation for {}", bucket);
-        match state.storage.head_bucket(&bucket).await {
-            Ok(true) => {}
-            Ok(false) => return Err(S3Error::no_such_bucket(&bucket)),
-            Err(StorageError::InvalidKey(_)) => return Err(S3Error::no_such_bucket(&bucket)),
-            Err(e) => return Err(S3Error::internal(e)),
-        }
+        super::bucket::require_bucket(&state, &bucket).await?;
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
              <LocationConstraint></LocationConstraint>";
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/xml")
-            .body(Body::from(xml))
-            .unwrap());
+        return Ok(xml_response(xml));
     }
 
     if params.get("list-type").map(|v| v.as_str()) == Some("2") {
@@ -152,6 +145,32 @@ pub async fn handle_bucket_get(
     } else {
         list_objects(state, bucket, params, principal, ListApiVersion::V1).await
     }
+}
+
+/// Reads a text parameter that is compared against stored keys. Postgres cannot hold a NUL byte, so
+/// one is rejected here rather than failing inside the query.
+fn text_param(params: &HashMap<String, String>, name: &str) -> Result<Option<String>, S3Error> {
+    match params.get(name) {
+        Some(value) if value.contains('\0') => Err(S3Error::invalid_argument(&format!(
+            "{name} must not contain NUL characters"
+        ))),
+        value => Ok(value.cloned()),
+    }
+}
+
+/// Decodes a V2 continuation token (base64 of the key it resumes after). A token that is not
+/// base64, not UTF-8, or holds a NUL byte is rejected rather than ignored.
+fn decode_continuation_token(token: &str) -> Result<String, S3Error> {
+    use base64::Engine;
+    let invalid = || S3Error::invalid_argument("Invalid continuation token");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .map_err(|_| invalid())?;
+    let key = String::from_utf8(bytes).map_err(|_| invalid())?;
+    if key.contains('\0') {
+        return Err(invalid());
+    }
+    Ok(key)
 }
 
 fn parse_max_keys(params: &HashMap<String, String>) -> Result<usize, S3Error> {
@@ -187,11 +206,7 @@ async fn list_objects(
             to_xml(&list_page_to_xml_v2(&bucket, &req, page)).map_err(S3Error::internal)?
         }
     };
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }
 
 async fn list_objects_core(
@@ -200,8 +215,7 @@ async fn list_objects_core(
     req: &ListObjectsRequest,
 ) -> Result<ListObjectsPage, S3Error> {
     let start = req.effective_start();
-    if req.uses_delimited_listing() {
-        let delimiter = req.delimiter.as_deref().unwrap_or("/");
+    if let Some(delimiter) = req.grouping_delimiter() {
         let page = state
             .storage
             .list_objects_delimited_page(
@@ -216,14 +230,28 @@ async fn list_objects_core(
             )
             .await
             .map_err(S3Error::internal)?;
-        Ok(ListObjectsPage::Delimited(page))
+        Ok(ListObjectsPage {
+            contents: page.files.iter().map(object_entry).collect(),
+            common_prefixes: page
+                .prefixes
+                .into_iter()
+                .map(|prefix| CommonPrefix { prefix })
+                .collect(),
+            is_truncated: page.next_continuation.is_some(),
+            next_continuation: page.next_continuation,
+        })
     } else {
         let page = state
             .storage
             .list_objects_page(bucket, &req.prefix, start.as_deref(), req.max_keys, None)
             .await
             .map_err(S3Error::internal)?;
-        Ok(ListObjectsPage::Flat(page))
+        Ok(ListObjectsPage {
+            contents: page.objects.iter().map(object_entry).collect(),
+            common_prefixes: vec![],
+            is_truncated: page.is_truncated,
+            next_continuation: page.next_continuation,
+        })
     }
 }
 
@@ -242,34 +270,19 @@ fn list_page_to_xml_v2(
     req: &ListObjectsRequest,
     page: ListObjectsPage,
 ) -> ListBucketResult {
-    let (contents, common_prefixes, is_truncated, next_continuation) = match page {
-        ListObjectsPage::Flat(p) => (
-            p.objects.iter().map(object_entry).collect::<Vec<_>>(),
-            vec![],
-            p.is_truncated,
-            p.next_continuation,
-        ),
-        ListObjectsPage::Delimited(p) => {
-            let prefixes: Vec<CommonPrefix> = p
-                .prefixes
-                .into_iter()
-                .map(|prefix| CommonPrefix { prefix })
-                .collect();
-            (
-                p.files.iter().map(object_entry).collect::<Vec<_>>(),
-                prefixes,
-                p.next_continuation.is_some(),
-                p.next_continuation,
-            )
-        }
-    };
+    let ListObjectsPage {
+        contents,
+        common_prefixes,
+        is_truncated,
+        next_continuation,
+    } = page;
 
     let next_token = next_continuation.map(|key| {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(key)
     });
 
-    let delimiter = req.delimiter.as_ref().filter(|d| !d.is_empty()).cloned();
+    let delimiter = req.grouping_delimiter().map(str::to_string);
 
     ListBucketResult {
         name: bucket.to_string(),
@@ -291,29 +304,14 @@ fn list_page_to_xml_v1(
     req: &ListObjectsRequest,
     page: ListObjectsPage,
 ) -> ListBucketResultV1 {
-    let (contents, common_prefixes, is_truncated, next_marker) = match page {
-        ListObjectsPage::Flat(p) => (
-            p.objects.iter().map(object_entry).collect::<Vec<_>>(),
-            vec![],
-            p.is_truncated,
-            p.next_continuation,
-        ),
-        ListObjectsPage::Delimited(p) => {
-            let prefixes: Vec<CommonPrefix> = p
-                .prefixes
-                .into_iter()
-                .map(|prefix| CommonPrefix { prefix })
-                .collect();
-            (
-                p.files.iter().map(object_entry).collect::<Vec<_>>(),
-                prefixes,
-                p.next_continuation.is_some(),
-                p.next_continuation,
-            )
-        }
-    };
+    let ListObjectsPage {
+        contents,
+        common_prefixes,
+        is_truncated,
+        next_continuation: next_marker,
+    } = page;
 
-    let delimiter = req.delimiter.as_ref().filter(|d| !d.is_empty()).cloned();
+    let delimiter = req.grouping_delimiter().map(str::to_string);
 
     ListBucketResultV1 {
         name: bucket.to_string(),
@@ -333,31 +331,30 @@ async fn list_object_versions(
     bucket: String,
     params: HashMap<String, String>,
 ) -> Result<Response<Body>, S3Error> {
-    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    let prefix = text_param(&params, "prefix")?.unwrap_or_default();
     let max_keys = parse_max_keys(&params)?;
-    let key_marker = params.get("key-marker").map(|s| s.as_str());
-    let version_id_marker = params.get("version-id-marker").map(|s| s.as_str());
+    let key_marker = text_param(&params, "key-marker")?;
+    let version_id_marker = text_param(&params, "version-id-marker")?;
 
     let page = state
         .storage
-        .list_object_versions_page(&bucket, &prefix, key_marker, version_id_marker, max_keys)
+        .list_object_versions_page(
+            &bucket,
+            &prefix,
+            key_marker.as_deref(),
+            version_id_marker.as_deref(),
+            max_keys,
+        )
         .await
         .map_err(|e| S3Error::internal(e))?;
 
-    let mut latest_per_key: HashMap<String, String> = HashMap::new();
-    for v in &page.items {
-        let vid = v.version_id.clone().unwrap_or_else(|| "null".to_string());
-        latest_per_key.entry(v.key.clone()).or_insert(vid);
-    }
-
     let mut versions = Vec::new();
     let mut delete_markers = Vec::new();
+    let mut keys_seen = HashSet::new();
 
     for v in &page.items {
         let vid = v.version_id.as_deref().unwrap_or("null");
-        let is_latest = latest_per_key
-            .get(&v.key)
-            .is_some_and(|latest| latest == vid);
+        let is_latest = keys_seen.insert(v.key.as_str());
         if v.is_delete_marker {
             delete_markers.push(DeleteMarkerEntry {
                 key: v.key.clone(),
@@ -381,8 +378,8 @@ async fn list_object_versions(
     let result = ListVersionsResult {
         name: bucket,
         prefix,
-        key_marker: key_marker.unwrap_or("").to_string(),
-        version_id_marker: version_id_marker.unwrap_or("").to_string(),
+        key_marker: key_marker.unwrap_or_default(),
+        version_id_marker: version_id_marker.unwrap_or_default(),
         max_keys: max_keys as i32,
         is_truncated: page.is_truncated,
         next_key_marker: page.next_key_marker,
@@ -392,9 +389,5 @@ async fn list_object_versions(
     };
 
     let xml = to_xml(&result).map_err(|e| S3Error::internal(e))?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/xml")
-        .body(Body::from(xml))
-        .unwrap())
+    Ok(xml_response(xml))
 }

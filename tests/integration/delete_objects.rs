@@ -243,3 +243,54 @@ async fn test_trailing_slash_bucket_routes() {
     let resp = s3_request("DELETE", &format!("{}/mybucket/", base_url), vec![]).await;
     assert_eq!(resp.status(), 204);
 }
+
+#[tokio::test]
+async fn test_delete_objects_unescapes_entity_refs_in_keys() {
+    let base_url = start_server().await;
+
+    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
+    s3_request("PUT", &format!("{}/mybucket/a", base_url), b"aaa".to_vec()).await;
+    s3_request(
+        "PUT",
+        &format!("{}/mybucket/a%26b", base_url),
+        b"aandb".to_vec(),
+    )
+    .await;
+
+    let delete_xml = r#"<Delete><Object><Key>a&amp;b</Key></Object></Delete>"#;
+    let resp = s3_request(
+        "POST",
+        &format!("{}/mybucket?delete", base_url),
+        delete_xml.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("<Key>a&amp;b</Key>"), "body: {body}");
+
+    let resp = s3_request("GET", &format!("{}/mybucket/a", base_url), vec![]).await;
+    assert_eq!(resp.status(), 200, "key `a` must survive");
+    let resp = s3_request("GET", &format!("{}/mybucket/a%26b", base_url), vec![]).await;
+    assert_eq!(resp.status(), 404, "key `a&b` must be deleted");
+}
+
+#[tokio::test]
+async fn test_delete_objects_untrimmed_keys_do_not_delete_neighbour() {
+    let base_url = start_server().await;
+
+    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
+    s3_request("PUT", &format!("{}/mybucket/a", base_url), b"aaa".to_vec()).await;
+
+    let delete_xml =
+        r#"<Delete><Object><Key> a</Key></Object><Object><Key>a </Key></Object></Delete>"#;
+    let resp = s3_request(
+        "POST",
+        &format!("{}/mybucket?delete", base_url),
+        delete_xml.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+
+    let resp = s3_request("GET", &format!("{}/mybucket/a", base_url), vec![]).await;
+    assert_eq!(resp.status(), 200, "key `a` must survive");
+}

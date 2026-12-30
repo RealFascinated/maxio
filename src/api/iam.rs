@@ -4,8 +4,9 @@ use axum::{body::Body, extract::State, http::StatusCode, response::Response};
 
 use crate::error::S3Error;
 use crate::iam::format::xml;
+use crate::iam::policy::parse_writable_policy;
 use crate::iam::principal::Principal;
-use crate::iam::types::{KeyStatus, PolicyDocumentRaw};
+use crate::iam::types::{IamUser, KeyStatus};
 use crate::server::AppState;
 
 pub async fn iam_handler(
@@ -20,10 +21,7 @@ pub async fn iam_handler(
         .map_err(S3Error::internal)?;
     let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body)
         .map_err(|_| S3Error::invalid_argument("Invalid form body"))?;
-    let action = form
-        .get("Action")
-        .cloned()
-        .ok_or_else(|| S3Error::invalid_argument("Missing Action"))?;
+    let action = required(&form, "Action")?;
 
     let xml = match action.as_str() {
         "CreateUser" => create_user(&state, &form).await?,
@@ -63,9 +61,18 @@ async fn require_iam_admin(state: &AppState, principal: &Principal) -> Result<()
     if principal.is_root {
         return Ok(());
     }
-    if let Some(user) = state.user_store.get_user(&principal.username).await {
-        let policies = state.user_store.effective_policies(&user).await;
-        for doc in &policies {
+    if let Some(user) = state
+        .user_store
+        .get_user(&principal.username)
+        .await
+        .map_err(S3Error::internal)?
+    {
+        let policies = state
+            .user_store
+            .effective_policies(&user)
+            .await
+            .map_err(S3Error::internal)?;
+        for doc in policies.iter() {
             for stmt in &doc.statements {
                 if stmt.effect == crate::iam::policy::Effect::Allow
                     && stmt.actions.iter().any(|a| a == "iam:*" || a == "*")
@@ -78,10 +85,24 @@ async fn require_iam_admin(state: &AppState, principal: &Principal) -> Result<()
     Err(S3Error::access_denied("Access Denied"))
 }
 
+/// Reads a required form field, failing with `Missing {name}` when it is absent.
+fn required<'a>(form: &'a HashMap<String, String>, name: &str) -> Result<&'a String, S3Error> {
+    form.get(name)
+        .ok_or_else(|| S3Error::invalid_argument(&format!("Missing {name}")))
+}
+
+/// Loads an IAM user, mapping a missing user to `NoSuchEntity`.
+async fn require_user(state: &AppState, username: &str) -> Result<IamUser, S3Error> {
+    state
+        .user_store
+        .get_user(username)
+        .await
+        .map_err(S3Error::internal)?
+        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))
+}
+
 async fn create_user(state: &AppState, form: &HashMap<String, String>) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
+    let username = required(form, "UserName")?;
     let user = state
         .user_store
         .create_user(username)
@@ -91,26 +112,17 @@ async fn create_user(state: &AppState, form: &HashMap<String, String>) -> Result
 }
 
 async fn delete_user(state: &AppState, form: &HashMap<String, String>) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
+    let username = required(form, "UserName")?;
     state
         .user_store
         .delete_user(username)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::delete_user_response())
+    Ok(xml::empty_response("DeleteUserResponse"))
 }
 
 async fn get_user(state: &AppState, form: &HashMap<String, String>) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let user = state
-        .user_store
-        .get_user(username)
-        .await
-        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
+    let user = require_user(state, required(form, "UserName")?).await?;
     Ok(xml::get_user_response(&user))
 }
 
@@ -123,9 +135,7 @@ async fn create_access_key(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
+    let username = required(form, "UserName")?;
     let key = state
         .user_store
         .create_access_key(username)
@@ -141,60 +151,39 @@ async fn delete_access_key(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let access_key_id = form
-        .get("AccessKeyId")
-        .ok_or_else(|| S3Error::invalid_argument("Missing AccessKeyId"))?;
+    let username = required(form, "UserName")?;
+    let access_key_id = required(form, "AccessKeyId")?;
     state
         .user_store
         .delete_access_key(username, access_key_id)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::delete_access_key_response())
+    Ok(xml::empty_response("DeleteAccessKeyResponse"))
 }
 
 async fn update_access_key(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let access_key_id = form
-        .get("AccessKeyId")
-        .ok_or_else(|| S3Error::invalid_argument("Missing AccessKeyId"))?;
-    let status = form
-        .get("Status")
-        .map(|s| {
-            if s.eq_ignore_ascii_case("Inactive") {
-                KeyStatus::Inactive
-            } else {
-                KeyStatus::Active
-            }
-        })
-        .unwrap_or(KeyStatus::Active);
+    let username = required(form, "UserName")?;
+    let access_key_id = required(form, "AccessKeyId")?;
+    let status = match form.get("Status") {
+        Some(value) if value.eq_ignore_ascii_case("Inactive") => KeyStatus::Inactive,
+        _ => KeyStatus::Active,
+    };
     state
         .user_store
         .update_access_key_status(username, access_key_id, status)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::update_access_key_response())
+    Ok(xml::empty_response("UpdateAccessKeyResponse"))
 }
 
 async fn list_access_keys(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let user = state
-        .user_store
-        .get_user(username)
-        .await
-        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
+    let user = require_user(state, required(form, "UserName")?).await?;
     Ok(xml::list_access_keys_response(&user))
 }
 
@@ -202,40 +191,25 @@ async fn put_user_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let policy_name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
-    let document = form
-        .get("PolicyDocument")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyDocument"))?;
-    let doc: PolicyDocumentRaw = serde_json::from_str(document)
-        .map_err(|_| S3Error::invalid_argument("MalformedPolicyDocument"))?;
+    let username = required(form, "UserName")?;
+    let policy_name = required(form, "PolicyName")?;
+    let document = required(form, "PolicyDocument")?;
+    let doc = parse_writable_policy(document).map_err(|e| S3Error::invalid_argument(&e))?;
     state
         .user_store
         .put_user_policy(username, policy_name, doc)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::put_user_policy_response())
+    Ok(xml::empty_response("PutUserPolicyResponse"))
 }
 
 async fn get_user_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let policy_name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
-    let user = state
-        .user_store
-        .get_user(username)
-        .await
-        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
+    let username = required(form, "UserName")?;
+    let policy_name = required(form, "PolicyName")?;
+    let user = require_user(state, username).await?;
     let policy = user
         .inline_policies
         .iter()
@@ -249,32 +223,21 @@ async fn delete_user_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let policy_name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
+    let username = required(form, "UserName")?;
+    let policy_name = required(form, "PolicyName")?;
     state
         .user_store
         .delete_user_policy(username, policy_name)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::delete_user_policy_response())
+    Ok(xml::empty_response("DeleteUserPolicyResponse"))
 }
 
 async fn list_user_policies(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let user = state
-        .user_store
-        .get_user(username)
-        .await
-        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
+    let user = require_user(state, required(form, "UserName")?).await?;
     Ok(xml::list_user_policies_response(&user))
 }
 
@@ -282,14 +245,9 @@ async fn create_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
-    let document = form
-        .get("PolicyDocument")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyDocument"))?;
-    let doc: PolicyDocumentRaw = serde_json::from_str(document)
-        .map_err(|_| S3Error::invalid_argument("MalformedPolicyDocument"))?;
+    let name = required(form, "PolicyName")?;
+    let document = required(form, "PolicyDocument")?;
+    let doc = parse_writable_policy(document).map_err(|e| S3Error::invalid_argument(&e))?;
     let policy = state
         .user_store
         .create_managed_policy(name, doc)
@@ -302,21 +260,17 @@ async fn delete_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
+    let name = required(form, "PolicyName")?;
     state
         .user_store
         .delete_managed_policy(name)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::delete_policy_response())
+    Ok(xml::empty_response("DeletePolicyResponse"))
 }
 
 async fn get_policy(state: &AppState, form: &HashMap<String, String>) -> Result<String, S3Error> {
-    let name = form
-        .get("PolicyName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyName"))?;
+    let name = required(form, "PolicyName")?;
     let policy = state
         .user_store
         .get_managed_policy(name)
@@ -335,49 +289,34 @@ async fn attach_user_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let arn = form
-        .get("PolicyArn")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyArn"))?;
+    let username = required(form, "UserName")?;
+    let arn = required(form, "PolicyArn")?;
     state
         .user_store
         .attach_user_policy(username, arn)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::attach_user_policy_response())
+    Ok(xml::empty_response("AttachUserPolicyResponse"))
 }
 
 async fn detach_user_policy(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let arn = form
-        .get("PolicyArn")
-        .ok_or_else(|| S3Error::invalid_argument("Missing PolicyArn"))?;
+    let username = required(form, "UserName")?;
+    let arn = required(form, "PolicyArn")?;
     state
         .user_store
         .detach_user_policy(username, arn)
         .await
         .map_err(|e| S3Error::invalid_argument(&e))?;
-    Ok(xml::detach_user_policy_response())
+    Ok(xml::empty_response("DetachUserPolicyResponse"))
 }
 
 async fn list_attached_user_policies(
     state: &AppState,
     form: &HashMap<String, String>,
 ) -> Result<String, S3Error> {
-    let username = form
-        .get("UserName")
-        .ok_or_else(|| S3Error::invalid_argument("Missing UserName"))?;
-    let user = state
-        .user_store
-        .get_user(username)
-        .await
-        .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
+    let user = require_user(state, required(form, "UserName")?).await?;
     Ok(xml::list_attached_user_policies_response(&user))
 }

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 
-use crate::db::schema::{bucket_acl_grants, bucket_cors_rules, bucket_policies, buckets, objects};
+use crate::db::schema::{
+    bucket_acl_grants, bucket_cors_rules, bucket_policies, buckets, object_versions, objects,
+};
 use crate::db::{CachedBucketEntry, DbContext};
 use crate::iam::Acl;
 use crate::storage::{BucketMeta, CorsRule, StorageError, validate_bucket_name};
 use chrono::Utc;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use uuid::Uuid;
 
 use super::{
@@ -116,27 +118,48 @@ pub async fn delete_bucket(ctx: &DbContext, name: &str) -> Result<bool, StorageE
         Err(e) => return Err(e),
     };
 
-    let count: i64 = objects::table
-        .filter(objects::bucket_id.eq(bucket_id))
-        .count()
-        .get_result(&mut conn)
+    // The row lock makes a concurrent PUT's FK insert (which needs KEY SHARE on this row)
+    // wait for this transaction. Each statement below then runs on a fresh snapshot,
+    // so the emptiness check sees every PUT committed before the lock was granted.
+    // The inner Result is the domain outcome; the outer one is a database failure.
+    let outcome = conn
+        .transaction::<Result<bool, StorageError>, diesel::result::Error, _>(async |conn| {
+            let locked = buckets::table
+                .filter(buckets::id.eq(bucket_id))
+                .select(buckets::id)
+                .for_update()
+                .first::<Uuid>(conn)
+                .await
+                .optional()?;
+            if locked.is_none() {
+                return Ok(Ok(false));
+            }
+
+            let (has_objects, has_versions): (bool, bool) = diesel::select((
+                diesel::dsl::exists(objects::table.filter(objects::bucket_id.eq(bucket_id))),
+                diesel::dsl::exists(
+                    object_versions::table.filter(object_versions::bucket_id.eq(bucket_id)),
+                ),
+            ))
+            .get_result(conn)
+            .await?;
+            if has_objects || has_versions {
+                return Ok(Err(StorageError::BucketNotEmpty));
+            }
+
+            let deleted = diesel::delete(buckets::table.filter(buckets::id.eq(bucket_id)))
+                .execute(conn)
+                .await?;
+            Ok(Ok(deleted > 0))
+        })
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)??;
 
-    if count > 0 {
-        return Err(StorageError::BucketNotEmpty);
-    }
-
-    let deleted = diesel::delete(buckets::table.filter(buckets::id.eq(bucket_id)))
-        .execute(&mut conn)
-        .await
-        .map_err(db_err)?;
-
-    if deleted > 0 {
+    if outcome {
         ctx.bucket_cache().remove(name);
         ctx.object_read_cache().remove_bucket(name);
     }
-    Ok(deleted > 0)
+    Ok(outcome)
 }
 
 pub async fn list_buckets(ctx: &DbContext) -> Result<Vec<BucketMeta>, StorageError> {
@@ -170,44 +193,33 @@ pub async fn list_buckets(ctx: &DbContext) -> Result<Vec<BucketMeta>, StorageErr
         .map_err(db_err)?;
     let mut policies: HashMap<Uuid, String> = policy_rows.into_iter().collect();
 
-    type BucketAclRow = (
-        Uuid,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-    );
-    let raw_acl_rows: Vec<BucketAclRow> = bucket_acl_grants::table
+    let raw_acl_rows: Vec<(Uuid, AclGrantRow)> = bucket_acl_grants::table
         .filter(bucket_acl_grants::bucket_id.eq_any(&ids))
         .select((
             bucket_acl_grants::bucket_id,
-            bucket_acl_grants::grantee_type,
-            bucket_acl_grants::grantee_id,
-            bucket_acl_grants::grantee_uri,
-            bucket_acl_grants::grantee_display_name,
-            bucket_acl_grants::permission,
+            (
+                bucket_acl_grants::grantee_type,
+                bucket_acl_grants::grantee_id,
+                bucket_acl_grants::grantee_uri,
+                bucket_acl_grants::grantee_display_name,
+                bucket_acl_grants::permission,
+            ),
         ))
         .load(&mut conn)
         .await
         .map_err(db_err)?;
     let mut acl_by_bucket: HashMap<Uuid, Vec<AclGrantRow>> = HashMap::new();
-    for (bucket_id, gt, gid, guri, gdn, perm) in raw_acl_rows {
-        acl_by_bucket
-            .entry(bucket_id)
-            .or_default()
-            .push((gt, gid, guri, gdn, perm));
+    for (bucket_id, grant) in raw_acl_rows {
+        acl_by_bucket.entry(bucket_id).or_default().push(grant);
     }
 
     let mut result = Vec::with_capacity(rows.len());
     for (id, name, created_at, versioning, owner_id, owner_display_name) in rows {
         let policy = policies.remove(&id);
-        let acl = match acl_by_bucket.remove(&id) {
-            Some(grants) if !grants.is_empty() => {
-                Some(grants_to_acl(&owner_id, &owner_display_name, &grants)?)
-            }
-            _ => None,
-        };
+        let acl = acl_by_bucket
+            .remove(&id)
+            .map(|grants| grants_to_acl(&owner_id, &owner_display_name, &grants))
+            .transpose()?;
         result.push(BucketMeta {
             name,
             created_at: format_ts(created_at),
@@ -246,19 +258,24 @@ pub async fn put_bucket_policy(
     Ok(())
 }
 
-pub async fn get_bucket_policy(
-    ctx: &DbContext,
-    bucket: &str,
-) -> Result<Option<String>, StorageError> {
+/// Full cached bucket entry (including CORS rules), loaded from Postgres on a miss.
+async fn cached_entry(ctx: &DbContext, bucket: &str) -> Result<CachedBucketEntry, StorageError> {
     validate_bucket_name(bucket)?;
     if let Some(entry) = ctx.bucket_cache().get(bucket) {
-        return Ok(entry.policy);
+        return Ok(entry);
     }
     ctx.bucket_cache().record_miss();
     let mut conn = get_conn(ctx.pool()).await?;
     let entry = load_bucket_cache_entry(&mut conn, bucket).await?;
     ctx.bucket_cache().insert(bucket, entry.clone());
-    Ok(entry.policy)
+    Ok(entry)
+}
+
+pub async fn get_bucket_policy(
+    ctx: &DbContext,
+    bucket: &str,
+) -> Result<Option<String>, StorageError> {
+    Ok(cached_entry(ctx, bucket).await?.policy)
 }
 
 pub async fn delete_bucket_policy(ctx: &DbContext, bucket: &str) -> Result<(), StorageError> {
@@ -281,16 +298,7 @@ pub async fn put_bucket_acl(ctx: &DbContext, bucket: &str, acl: Acl) -> Result<(
 }
 
 pub async fn get_bucket_acl(ctx: &DbContext, bucket: &str) -> Result<Acl, StorageError> {
-    validate_bucket_name(bucket)?;
-    if let Some(entry) = ctx.bucket_cache().get(bucket) {
-        return Ok(entry
-            .acl
-            .unwrap_or_else(|| Acl::private(&entry.owner_id, &entry.owner_display_name)));
-    }
-    ctx.bucket_cache().record_miss();
-    let mut conn = get_conn(ctx.pool()).await?;
-    let entry = load_bucket_cache_entry(&mut conn, bucket).await?;
-    ctx.bucket_cache().insert(bucket, entry.clone());
+    let entry = cached_entry(ctx, bucket).await?;
     Ok(entry
         .acl
         .unwrap_or_else(|| Acl::private(&entry.owner_id, &entry.owner_display_name)))
@@ -437,23 +445,23 @@ async fn load_bucket_cors_rules(
         .load(conn)
         .await
         .map_err(db_err)?;
-    Ok(cors_rows_into_rules(cors_rows))
+    Ok(cors_rows
+        .into_iter()
+        .map(|(origins, methods, headers, expose, max_age)| CorsRule {
+            allowed_origins: origins,
+            allowed_methods: methods,
+            allowed_headers: headers,
+            expose_headers: expose,
+            max_age_seconds: max_age.map(|v| v as u32),
+        })
+        .collect())
 }
 
 pub async fn get_versioning_state(
     ctx: &DbContext,
     bucket: &str,
 ) -> Result<crate::storage::VersioningState, StorageError> {
-    validate_bucket_name(bucket)?;
-    let entry = if let Some(entry) = ctx.bucket_cache().get(bucket) {
-        entry
-    } else {
-        ctx.bucket_cache().record_miss();
-        let mut conn = get_conn(ctx.pool()).await?;
-        let entry = load_bucket_cache_entry(&mut conn, bucket).await?;
-        ctx.bucket_cache().insert(bucket, entry.clone());
-        entry
-    };
+    let entry = cached_entry(ctx, bucket).await?;
     Ok(if entry.versioning {
         crate::storage::VersioningState::Enabled
     } else if entry.versioning_suspended {
@@ -553,18 +561,6 @@ async fn load_bucket_auth_parts(
     };
 
     Ok((policy, acl))
-}
-
-fn cors_rows_into_rules(rows: Vec<CorsRuleRow>) -> Vec<CorsRule> {
-    rows.into_iter()
-        .map(|(origins, methods, headers, expose, max_age)| CorsRule {
-            allowed_origins: origins,
-            allowed_methods: methods,
-            allowed_headers: headers,
-            expose_headers: expose,
-            max_age_seconds: max_age.map(|v| v as u32),
-        })
-        .collect()
 }
 
 async fn replace_cors_rules(

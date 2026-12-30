@@ -7,11 +7,11 @@ use super::cache_name;
 use super::histogram::{HistogramCounts, LatencyHistogram};
 use super::process::{ProcessCpuTracker, read_raw_process_metrics};
 use super::prometheus::PrometheusMetrics;
-use super::rolling::{RollingBytesWindow, RollingCountWindow, RollingLatencyWindow};
+use super::rolling::RollingWindow;
 use super::snapshot::{
     HttpSnapshot, LATENCY_WINDOW_SECS, LatencyPercentilesSnapshot, LatencySnapshot,
-    MetadataOpSnapshot, MetricsSnapshot, OpsTotalsSnapshot, StorageOpSnapshot,
-    StorageTotalsSnapshot, ThroughputSnapshot,
+    MetricsSnapshot, OperationSnapshot, OpsTotalsSnapshot, StorageTotalsSnapshot,
+    ThroughputSnapshot,
 };
 
 const READ_LATENCY_OPS: &[&str] = &["get_object", "get_object_range"];
@@ -40,6 +40,37 @@ impl OpStats {
         self.sum_seconds += elapsed.as_secs_f64();
         self.latency.record(elapsed);
     }
+}
+
+/// Adds one latency sample to a per-operation stats map, creating the entry on first use.
+fn record_op(stats: &Mutex<HashMap<String, OpStats>>, operation: &str, elapsed: Duration) {
+    stats
+        .lock()
+        .unwrap()
+        .entry(operation.to_string())
+        .or_insert_with(OpStats::new)
+        .record(elapsed);
+}
+
+/// Snapshot rows for a per-operation stats map, sorted by operation name.
+fn operation_snapshots(stats: &Mutex<HashMap<String, OpStats>>) -> Vec<OperationSnapshot> {
+    let stats = stats.lock().unwrap();
+    let mut ops: Vec<_> = stats
+        .iter()
+        .map(|(operation, op)| {
+            let percentiles = op.latency.counts().percentiles();
+            OperationSnapshot {
+                operation: operation.clone(),
+                count: op.count,
+                sum_seconds: op.sum_seconds,
+                p50_seconds: percentiles.map(|p| p.p50),
+                p95_seconds: percentiles.map(|p| p.p95),
+                p99_seconds: percentiles.map(|p| p.p99),
+            }
+        })
+        .collect();
+    ops.sort_by(|a, b| a.operation.cmp(&b.operation));
+    ops
 }
 
 /// Cumulative counters read by the history sampler.
@@ -71,13 +102,13 @@ pub struct ConsoleMetrics {
     drive_read_total: AtomicU64,
     drive_write_total: AtomicU64,
     meta_total: AtomicU64,
-    read_latency: RollingLatencyWindow,
-    write_latency: RollingLatencyWindow,
-    read_throughput: RollingBytesWindow,
-    write_throughput: RollingBytesWindow,
-    drive_read_ops: RollingCountWindow,
-    drive_write_ops: RollingCountWindow,
-    meta_ops: RollingCountWindow,
+    read_latency: RollingWindow<f64>,
+    write_latency: RollingWindow<f64>,
+    read_throughput: RollingWindow<u64>,
+    write_throughput: RollingWindow<u64>,
+    drive_read_ops: RollingWindow<()>,
+    drive_write_ops: RollingWindow<()>,
+    meta_ops: RollingWindow<()>,
     active_s3_requests: AtomicUsize,
     process_cpu: ProcessCpuTracker,
 }
@@ -99,13 +130,13 @@ impl ConsoleMetrics {
             drive_read_total: AtomicU64::new(0),
             drive_write_total: AtomicU64::new(0),
             meta_total: AtomicU64::new(0),
-            read_latency: RollingLatencyWindow::new(window),
-            write_latency: RollingLatencyWindow::new(window),
-            read_throughput: RollingBytesWindow::new(window),
-            write_throughput: RollingBytesWindow::new(window),
-            drive_read_ops: RollingCountWindow::new(window),
-            drive_write_ops: RollingCountWindow::new(window),
-            meta_ops: RollingCountWindow::new(window),
+            read_latency: RollingWindow::new(window),
+            write_latency: RollingWindow::new(window),
+            read_throughput: RollingWindow::new(window),
+            write_throughput: RollingWindow::new(window),
+            drive_read_ops: RollingWindow::new(window),
+            drive_write_ops: RollingWindow::new(window),
+            meta_ops: RollingWindow::new(window),
             active_s3_requests: AtomicUsize::new(0),
             process_cpu: ProcessCpuTracker::new(),
         }
@@ -120,54 +151,48 @@ impl ConsoleMetrics {
     }
 
     pub fn update_process_cpu(&self, prom: &PrometheusMetrics) {
-        let uptime = prom.uptime_seconds();
+        let uptime = prom.uptime.get();
         if let Some(raw) = read_raw_process_metrics() {
             let ratio = self.process_cpu.usage_ratio(raw.cpu_seconds_total, uptime);
-            prom.set_process_cpu_usage(ratio);
+            prom.process_cpu_usage.set(ratio);
         }
     }
 
     pub fn record_storage_op(&self, operation: &str, elapsed: Duration, bytes: u64) {
-        self.storage_op_stats
-            .lock()
-            .unwrap()
-            .entry(operation.to_string())
-            .or_insert_with(OpStats::new)
-            .record(elapsed);
+        record_op(&self.storage_op_stats, operation, elapsed);
         if READ_LATENCY_OPS.contains(&operation) {
-            self.read_latency.record(elapsed);
+            self.read_latency.record(elapsed.as_secs_f64());
             self.read_latency_histogram.record(elapsed);
         } else if WRITE_LATENCY_OPS.contains(&operation) {
-            self.write_latency.record(elapsed);
+            self.write_latency.record(elapsed.as_secs_f64());
             self.write_latency_histogram.record(elapsed);
         }
         if READ_THROUGHPUT_OPS.contains(&operation) {
-            self.read_throughput.record(bytes);
+            if bytes > 0 {
+                self.read_throughput.record(bytes);
+            }
             self.read_bytes_total.fetch_add(bytes, Ordering::Relaxed);
         } else if WRITE_THROUGHPUT_OPS.contains(&operation) {
-            self.write_throughput.record(bytes);
+            if bytes > 0 {
+                self.write_throughput.record(bytes);
+            }
             self.write_bytes_total.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
     pub fn record_drive_read_op(&self) {
-        self.drive_read_ops.record();
+        self.drive_read_ops.record(());
         self.drive_read_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_drive_write_op(&self) {
-        self.drive_write_ops.record();
+        self.drive_write_ops.record(());
         self.drive_write_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_metadata_op(&self, operation: &str, elapsed: Duration) {
-        self.metadata_op_stats
-            .lock()
-            .unwrap()
-            .entry(operation.to_string())
-            .or_insert_with(OpStats::new)
-            .record(elapsed);
-        self.meta_ops.record();
+        record_op(&self.metadata_op_stats, operation, elapsed);
+        self.meta_ops.record(());
         self.meta_total.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -202,51 +227,14 @@ impl ConsoleMetrics {
     pub fn snapshot(&self, prom: &PrometheusMetrics) -> MetricsSnapshot {
         let caches = cache_name::ALL
             .iter()
-            .map(|id| prom.cache_snapshot(id))
+            .map(|&cache| prom.cache_snapshot(cache))
             .collect();
 
-        let storage_ops = {
-            let stats = self.storage_op_stats.lock().unwrap();
-            let mut ops: Vec<_> = stats
-                .iter()
-                .map(|(operation, op)| {
-                    let percentiles = op.latency.counts().percentiles();
-                    StorageOpSnapshot {
-                        operation: operation.clone(),
-                        count: op.count,
-                        sum_seconds: op.sum_seconds,
-                        p50_seconds: percentiles.map(|p| p.p50),
-                        p95_seconds: percentiles.map(|p| p.p95),
-                        p99_seconds: percentiles.map(|p| p.p99),
-                    }
-                })
-                .collect();
-            ops.sort_by(|a, b| a.operation.cmp(&b.operation));
-            ops
-        };
+        let storage_ops = operation_snapshots(&self.storage_op_stats);
+        let metadata_ops = operation_snapshots(&self.metadata_op_stats);
 
-        let metadata_ops = {
-            let stats = self.metadata_op_stats.lock().unwrap();
-            let mut ops: Vec<_> = stats
-                .iter()
-                .map(|(operation, op)| {
-                    let percentiles = op.latency.counts().percentiles();
-                    MetadataOpSnapshot {
-                        operation: operation.clone(),
-                        count: op.count,
-                        sum_seconds: op.sum_seconds,
-                        p50_seconds: percentiles.map(|p| p.p50),
-                        p95_seconds: percentiles.map(|p| p.p95),
-                        p99_seconds: percentiles.map(|p| p.p99),
-                    }
-                })
-                .collect();
-            ops.sort_by(|a, b| a.operation.cmp(&b.operation));
-            ops
-        };
-
-        let uptime_seconds = prom.uptime_seconds();
-        let cpu_usage_percent = prom.process_cpu_usage_ratio() * 100.0;
+        let uptime_seconds = prom.uptime.get();
+        let cpu_usage_percent = prom.process_cpu_usage.get() * 100.0;
         let process = ProcessCpuTracker::snapshot(cpu_usage_percent);
 
         let http = self
@@ -269,13 +257,7 @@ impl ConsoleMetrics {
             },
             latency_percentiles: LatencyPercentilesSnapshot::default(),
             buckets: Vec::new(),
-            storage_totals: StorageTotalsSnapshot {
-                bucket_count: 0,
-                object_count: 0,
-                size_bytes: 0,
-                stored_bytes: 0,
-                saved_bytes: 0,
-            },
+            storage_totals: StorageTotalsSnapshot::default(),
             throughput: ThroughputSnapshot {
                 window_seconds: LATENCY_WINDOW_SECS,
                 read_bytes_per_sec: self.read_throughput.bytes_per_sec(),

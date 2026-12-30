@@ -37,11 +37,16 @@ pub trait MetadataStore: Send + Sync {
     async fn list_buckets_with_lifecycle(
         &self,
     ) -> Result<Vec<crate::db::repos::BucketLifecycleEntry>, StorageError>;
+    async fn list_due_lifecycle_probes(
+        &self,
+        probes: &[crate::db::repos::LifecycleProbe],
+    ) -> Result<Vec<usize>, StorageError>;
     async fn list_expired_current_objects(
         &self,
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError>;
     async fn list_expired_noncurrent_versions(
@@ -49,7 +54,23 @@ pub trait MetadataStore: Send + Sync {
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&crate::db::repos::ExpiredVersionRef>,
         limit: i64,
+    ) -> Result<Vec<crate::db::repos::ExpiredVersionRef>, StorageError>;
+    /// Returns the listed keys that are still due. Runs under the key locks, so a key overwritten
+    /// after listing drops out instead of being deleted.
+    async fn filter_still_due_current_objects(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keys: Vec<String>,
+    ) -> Result<Vec<String>, StorageError>;
+    /// Returns the listed noncurrent versions that are still due and not current again.
+    async fn filter_still_due_noncurrent_versions(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        versions: Vec<crate::db::repos::ExpiredVersionRef>,
     ) -> Result<Vec<crate::db::repos::ExpiredVersionRef>, StorageError>;
     async fn get_versioning_state(
         &self,
@@ -129,6 +150,9 @@ pub trait MetadataStore: Send + Sync {
         meta: &ObjectMeta,
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<(), StorageError>;
+    /// Drops the cached copy of an object row. Called after an `upsert_object` error, because the
+    /// row may still have been written, so the next read must go to the database.
+    async fn invalidate_object(&self, bucket: &str, key: &str);
     async fn get_object_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError>;
     async fn get_object_for_read(
         &self,
@@ -136,6 +160,12 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
     ) -> Result<ObjectMeta, StorageError>;
     async fn delete_object_meta(&self, bucket: &str, key: &str) -> Result<(), StorageError>;
+    /// The subset of `keys` that have a current objects row, read from the database itself.
+    async fn existing_object_keys(
+        &self,
+        bucket: &str,
+        keys: &[String],
+    ) -> Result<Vec<String>, StorageError>;
     async fn delete_objects_by_keys(
         &self,
         bucket: &str,
@@ -149,6 +179,12 @@ pub trait MetadataStore: Send + Sync {
         max_keys: usize,
         search: Option<&str>,
     ) -> Result<ListPage, StorageError>;
+    /// Count and total size of current objects whose key starts with `prefix` (literal match, folder markers included).
+    async fn count_objects_under_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<(i64, i64), StorageError>;
     async fn list_objects_delimited_page(
         &self,
         bucket: &str,
@@ -191,12 +227,14 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<ObjectMeta, StorageError>;
+    /// Deletes one version and repoints the current object in the same transaction. Returns
+    /// whether the current object changed, so callers only resync blobs when it did.
     async fn delete_object_version_meta(
         &self,
         bucket: &str,
         key: &str,
         version_id: &str,
-    ) -> Result<(), StorageError>;
+    ) -> Result<bool, StorageError>;
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
@@ -215,11 +253,10 @@ pub trait MetadataStore: Send + Sync {
         version_id_marker: Option<&str>,
         max_keys: usize,
     ) -> Result<crate::db::repos::VersionsPage, StorageError>;
-    async fn update_current_after_delete(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<(), StorageError>;
+    /// Removes the current object row and promotes the newest remaining entry (delete markers
+    /// included) in one transaction.
+    async fn remove_current_object_meta(&self, bucket: &str, key: &str)
+    -> Result<(), StorageError>;
 
     async fn create_multipart_upload(&self, meta: &MultipartUploadMeta)
     -> Result<(), StorageError>;
@@ -233,7 +270,17 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<(MultipartUploadMeta, Vec<PartMeta>), StorageError>;
     async fn abort_multipart_upload(&self, upload_id: &str) -> Result<(), StorageError>;
     async fn upsert_part(&self, upload_id: &str, part: &PartMeta) -> Result<(), StorageError>;
+    /// Drops the cached part rows of an upload. Called after an `upsert_part` error, because the
+    /// row may still have been written, so the next read must go to the database.
+    async fn invalidate_parts(&self, upload_id: &str);
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError>;
+    /// Reads one part row without the session cache, so a failed write can be checked against
+    /// what the database actually holds.
+    async fn get_part_uncached(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<Option<PartMeta>, StorageError>;
     async fn list_multipart_uploads(
         &self,
         bucket: &str,

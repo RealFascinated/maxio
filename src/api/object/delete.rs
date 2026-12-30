@@ -12,6 +12,10 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
+use crate::xml::{
+    response::xml_response,
+    types::{DeleteChild, DeleteRequest},
+};
 
 use super::tagging::delete_object_tagging;
 
@@ -52,8 +56,9 @@ pub async fn delete_object(
                 _ => S3Error::internal(e),
             })?;
 
-        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
-        builder = builder.header("x-amz-version-id", version_id.as_str());
+        let mut builder = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("x-amz-version-id", version_id.as_str());
         if deleted.is_delete_marker {
             builder = builder.header("x-amz-delete-marker", "true");
         }
@@ -85,54 +90,21 @@ pub fn parse_delete_objects_xml(
     bytes: &[u8],
 ) -> Result<Vec<crate::storage::BatchDeleteObject>, S3Error> {
     let body_str = String::from_utf8_lossy(bytes);
-    let mut objects = Vec::new();
-    let mut reader = quick_xml::Reader::from_str(&body_str);
-    reader.config_mut().trim_text(true);
-    let mut in_object = false;
-    let mut in_key = false;
-    let mut in_version_id = false;
-    let mut current_key = String::new();
-    let mut current_version_id: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                "Object" => {
-                    in_object = true;
-                    current_key.clear();
-                    current_version_id = None;
-                }
-                "Key" if in_object => in_key = true,
-                "VersionId" if in_object => in_version_id = true,
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Text(e)) if in_key => {
-                current_key = e.xml10_content().into_owned();
-                in_key = false;
-            }
-            Ok(quick_xml::events::Event::Text(e)) if in_version_id => {
-                current_version_id = Some(e.xml10_content().into_owned());
-                in_version_id = false;
-            }
-            Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                "Key" => in_key = false,
-                "VersionId" => in_version_id = false,
-                "Object" => {
-                    if !current_key.is_empty() {
-                        objects.push(crate::storage::BatchDeleteObject {
-                            key: current_key.clone(),
-                            version_id: current_version_id.clone(),
-                        });
-                    }
-                    in_object = false;
-                }
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Eof) => break,
-            Err(_) => return Err(S3Error::malformed_xml()),
-            _ => {}
-        }
-    }
+    let request: DeleteRequest =
+        quick_xml::de::from_str(&body_str).map_err(|_| S3Error::malformed_xml())?;
+    let objects: Vec<crate::storage::BatchDeleteObject> = request
+        .children
+        .into_iter()
+        .filter_map(|child| match child {
+            DeleteChild::Object(entry) => Some(entry),
+            DeleteChild::Other => None,
+        })
+        .filter(|entry| !entry.key.is_empty())
+        .map(|entry| crate::storage::BatchDeleteObject {
+            key: entry.key,
+            version_id: entry.version_id.filter(|version_id| !version_id.is_empty()),
+        })
+        .collect();
 
     if objects.is_empty() {
         return Err(S3Error::malformed_xml());
@@ -175,18 +147,17 @@ pub async fn delete_objects(
     for (obj, delete_result) in batch_results {
         match delete_result {
             Ok(dr) => {
-                let mut entry = format!(
+                deleted_xml.push_str(&format!(
                     "<Deleted><Key>{}</Key>",
                     quick_xml::escape::escape(&obj.key)
-                );
+                ));
                 if let Some(vid) = &dr.version_id {
-                    entry.push_str(&format!("<VersionId>{}</VersionId>", vid));
+                    deleted_xml.push_str(&format!("<VersionId>{}</VersionId>", vid));
                 }
                 if dr.is_delete_marker {
-                    entry.push_str("<DeleteMarker>true</DeleteMarker>");
+                    deleted_xml.push_str("<DeleteMarker>true</DeleteMarker>");
                 }
-                entry.push_str("</Deleted>");
-                deleted_xml.push_str(&entry);
+                deleted_xml.push_str("</Deleted>");
             }
             Err(e) => {
                 error_xml.push_str(&format!(
@@ -204,9 +175,5 @@ pub async fn delete_objects(
         deleted_xml, error_xml
     );
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/xml")
-        .body(Body::from(response_xml))
-        .unwrap())
+    Ok(xml_response(response_xml))
 }

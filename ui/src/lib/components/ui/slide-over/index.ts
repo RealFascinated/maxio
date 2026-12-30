@@ -1,3 +1,1 @@
-import Root from './slide-over.svelte'
-
-export { Root, Root as SlideOver }
+export { default as SlideOver } from './slide-over.svelte'

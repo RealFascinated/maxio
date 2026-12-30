@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -40,9 +39,7 @@ impl RevokedSessions {
     }
 
     pub fn revoke(&self, token: &str) {
-        if !token.is_empty() {
-            self.tokens.lock().unwrap().insert(token.to_string());
-        }
+        self.tokens.lock().unwrap().insert(token.to_string());
     }
 
     pub fn is_revoked(&self, token: &str) -> bool {
@@ -90,19 +87,16 @@ impl LoginRateLimiter {
     }
 }
 
-pub(crate) fn extract_client_ip(headers: &HeaderMap, addr: &SocketAddr) -> String {
-    let _ = headers;
-    // Public console: do not trust spoofable X-Forwarded-For unless/until a
-    // trusted-proxy allowlist is configured. Use the connected peer IP.
-    addr.ip().to_string()
+fn token_signature(access_key_id: &str, issued_hex: &str, secret_key: &str) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(secret_key.as_bytes()).expect("HMAC can take key of any size");
+    mac.update(format!("{}:{}", access_key_id, issued_hex).as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 pub(crate) fn generate_token(access_key_id: &str, secret_key: &str, issued_at: i64) -> String {
     let issued_hex = format!("{:x}", issued_at);
-    let mut mac =
-        HmacSha256::new_from_slice(secret_key.as_bytes()).expect("HMAC can take key of any size");
-    mac.update(format!("{}:{}", access_key_id, issued_hex).as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
+    let sig = token_signature(access_key_id, &issued_hex, secret_key);
     format!("{}.{}.{}", issued_hex, access_key_id, sig)
 }
 
@@ -115,19 +109,14 @@ fn verify_token(token: &str, secret_key: &str) -> Option<String> {
         return None;
     }
 
-    let Ok(issued_at) = i64::from_str_radix(issued_hex, 16) else {
-        return None;
-    };
+    let issued_at = i64::from_str_radix(issued_hex, 16).ok()?;
 
     let now = chrono::Utc::now().timestamp();
     if now - issued_at > TOKEN_MAX_AGE_SECS || issued_at > now + 60 {
         return None;
     }
 
-    let mut mac =
-        HmacSha256::new_from_slice(secret_key.as_bytes()).expect("HMAC can take key of any size");
-    mac.update(format!("{}:{}", access_key_id, issued_hex).as_bytes());
-    let expected = hex::encode(mac.finalize().into_bytes());
+    let expected = token_signature(access_key_id, issued_hex, secret_key);
 
     if signature_v4::constant_time_eq(signature.as_bytes(), expected.as_bytes()) {
         Some(access_key_id.to_string())
@@ -136,13 +125,14 @@ fn verify_token(token: &str, secret_key: &str) -> Option<String> {
     }
 }
 
-pub(crate) async fn resolve_session_access_key(token: &str, state: &AppState) -> Option<String> {
-    if token.is_empty() || state.revoked_sessions.is_revoked(token) {
+/// Resolves a session cookie value to its live session: the token must verify, not be revoked,
+/// and still map to an active access key.
+pub(crate) async fn resolve_session(token: &str, state: &AppState) -> Option<ConsoleSession> {
+    if state.revoked_sessions.is_revoked(token) {
         return None;
     }
     let access_key_id = verify_token(token, &state.config.secret_key)?;
-    session_from_access_key(state, &access_key_id).await?;
-    Some(access_key_id)
+    session_from_access_key(state, &access_key_id).await
 }
 
 pub(crate) async fn session_from_access_key(
@@ -154,7 +144,11 @@ pub(crate) async fn session_from_access_key(
         return Some(ConsoleSession::root(state.config.access_key.clone()));
     }
 
-    let (user, key) = state.user_store.lookup_by_access_key(access_key_id).await?;
+    let (user, key) = state
+        .user_store
+        .lookup_by_access_key(access_key_id)
+        .await
+        .ok()??;
     if key.status != KeyStatus::Active {
         return None;
     }
@@ -181,7 +175,8 @@ pub(crate) async fn session_signing_credentials(
     let (_, key) = state
         .user_store
         .lookup_by_access_key(&session.access_key_id)
-        .await?;
+        .await
+        .ok()??;
     if key.status != KeyStatus::Active {
         return None;
     }
@@ -208,17 +203,13 @@ impl ConsoleSession {
     }
 
     pub fn principal(&self) -> crate::iam::Principal {
-        if self.is_root {
-            crate::iam::Principal::root()
-        } else {
-            crate::iam::Principal {
-                username: self.username.clone(),
-                user_id: self.user_id.clone(),
-                display_name: self.username.clone(),
-                canonical_id: self.user_id.clone(),
-                is_root: false,
-                is_anonymous: false,
-            }
+        crate::iam::Principal {
+            username: self.username.clone(),
+            user_id: self.user_id.clone(),
+            display_name: self.username.clone(),
+            canonical_id: self.user_id.clone(),
+            is_root: self.is_root,
+            is_anonymous: false,
         }
     }
 }
