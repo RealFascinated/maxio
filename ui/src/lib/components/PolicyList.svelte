@@ -218,7 +218,7 @@
         </Table.Header>
         <Table.Body>
           {#each table.getRowModel().rows as row (row.id)}
-            {@const policy = row.original}
+            {const policy = $derived(row.original)}
             <Table.Row
               class="cursor-pointer"
               tabindex={0}

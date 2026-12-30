@@ -248,8 +248,8 @@
             {/each}
           {:else}
             {#each table.getRowModel().rows as row (row.id)}
-              {@const bucket = row.original}
-              {@const saved = savedBytes(bucket)}
+              {const bucket = $derived(row.original)}
+              {const saved = $derived(savedBytes(bucket))}
               <Table.Row class="cursor-pointer" onclick={() => goto(routes.bucket(bucket.name))}>
                 <Table.Cell class="font-medium">
                   <a

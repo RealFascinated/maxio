@@ -63,7 +63,7 @@
 	onkeydown={handleKeydown}
 >
 	{#each items as item (item.value)}
-		{@const active = item.value === value}
+		{const active = $derived(item.value === value)}
 		{#if item.href}
 			<a
 				role="tab"
