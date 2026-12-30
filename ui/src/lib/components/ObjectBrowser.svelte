@@ -1,6 +1,8 @@
 <script lang="ts">
   import { goto } from '$app/navigation'
-  import { createInfiniteQuery, createMutation, createQuery } from '@tanstack/svelte-query'
+  import { untrack } from 'svelte'
+  import { createInfiniteQuery, createMutation, createQuery, type InfiniteData } from '@tanstack/svelte-query'
+  import { createVirtualizer } from '@tanstack/svelte-virtual'
   import {
     createColumnHelper,
     createTable,
@@ -10,7 +12,13 @@
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader } from '$lib/table/sortable'
   import { serverSortableTableFeatures } from '$lib/table/server-sortable'
-  import type { ObjectListSort } from '$lib/api/objects'
+  import {
+    VIRTUAL_ROW_HEIGHT,
+    bodyOffsetInScroll,
+    scrollContainerOf,
+    virtualPadding,
+  } from '$lib/table/virtual-rows'
+  import type { ObjectListSort, ObjectsResponse } from '$lib/api/objects'
   import { Button } from '$lib/components/ui/button'
   import { Callout } from '$lib/components/ui/callout'
   import { ConfirmDialog } from '$lib/components/ui/confirm-dialog'
@@ -92,6 +100,14 @@
   let dragDepth = $state(0)
   let sorting = $state<SortingState>([])
   let wide = $state(false)
+  let tableBody = $state<HTMLTableSectionElement | null>(null)
+  let viewportWidth = $state(0)
+  let menuOpen = $state(false)
+  type ListRow = { kind: 'folder'; key: string } | { kind: 'file'; key: string; file: S3File }
+  let menuRow = $state<ListRow | null>(null)
+  let menuAnchor = $state({ top: 0, left: 0, width: 0, height: 0 })
+  /** The row button that opened the shared menu; focus returns to it on close. */
+  let menuReturnFocus: HTMLElement | null = null
   const isDragging = $derived(dragDepth > 0)
 
   const listSort = $derived<ObjectListSort>(
@@ -224,15 +240,46 @@
     },
   }))
 
+  type ObjectListCache = InfiniteData<ObjectsResponse, string | undefined>
+
+  /**
+   * Drops deleted objects and folders from every cached listing of this folder. Patching the
+   * pages in place avoids refetching all of them after each delete.
+   */
+  function removeFromObjectCache(removedKeys: string[], removedFolders: string[]) {
+    const removed = new Set(removedKeys)
+    queryClient.setQueriesData<ObjectListCache>(
+      { queryKey: objectKeys.listScope(bucket, prefix) },
+      (data) =>
+        data && {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            files: page.files.filter(
+              (file) =>
+                !removed.has(file.key) && !removedFolders.some((folder) => file.key.startsWith(folder)),
+            ),
+            prefixes: page.prefixes.filter((folder) => !removedFolders.includes(folder)),
+          })),
+        },
+    )
+  }
+
+  /** Refetches the loaded pages after a delete whose outcome is unknown. */
+  function refetchObjectListing() {
+    queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
+  }
+
   const deleteObjectMutation = createMutation(() => ({
     mutationFn: (key: string) => deleteObjectApi(bucket, key),
     onSuccess: (_data, key) => {
       toast.success(`"${displayName(key)}" deleted`)
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== key))
       if (detailFile?.key === key) detailFile = null
-      queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
+      removeFromObjectCache([key], [])
       queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
+    onError: refetchObjectListing,
   }))
 
   const deleteSelectionMutation = createMutation(() => ({
@@ -265,10 +312,16 @@
             : `Failed to delete ${failed.length} items`,
         )
       }
-      selectedKeys = new Set(failed)
+      const failedKeys = new Set(failed)
+      removeFromObjectCache(
+        objects.filter((key) => !failedKeys.has(key)),
+        folders.filter((folder) => !failedKeys.has(folder)),
+      )
+      queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
+      selectedKeys = failedKeys
       showBulkDeleteConfirm = false
-      queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
     },
+    onError: refetchObjectListing,
   }))
 
   const createFolderMutation = createMutation(() => ({
@@ -292,8 +345,10 @@
       )
       pendingDeletePrefix = null
       selectedKeys = new Set([...selectedKeys].filter((k) => k !== folderPrefix))
-      queryClient.invalidateQueries({ queryKey: objectKeys.listScope(bucket, prefix) })
+      removeFromObjectCache([], [folderPrefix])
+      queryClient.invalidateQueries({ queryKey: bucketKeys.list() })
     },
+    onError: refetchObjectListing,
   }))
 
   const files = $derived(objectsQuery.data?.pages.flatMap((page) => page.files) ?? [])
@@ -353,6 +408,48 @@
       sorting = typeof updater === 'function' ? updater(sorting) : updater
     },
   })
+
+  const listRows = $derived<ListRow[]>([
+    ...prefixes.map((folder): ListRow => ({ kind: 'folder', key: folder })),
+    ...files.map((file): ListRow => ({ kind: 'file', key: file.key, file })),
+  ])
+
+  /** Only rows near the viewport are rendered; the rest are spacer rows. */
+  const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
+    count: 0,
+    getScrollElement: () => (tableBody ? scrollContainerOf(tableBody) : null),
+    estimateSize: () => VIRTUAL_ROW_HEIGHT,
+    overscan: 12,
+    getItemKey: (index) => listRows[index]?.key ?? index,
+  })
+
+  $effect(() => {
+    const body = tableBody
+    const count = listRows.length
+    viewportWidth
+    if (!body) return
+    const scroll = scrollContainerOf(body)
+    if (!scroll) return
+    const scrollMargin = bodyOffsetInScroll(body, scroll)
+    untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
+  })
+
+  // The shared menu is anchored to a fixed point, so it would drift from its row on scroll.
+  $effect(() => {
+    const scroll = tableBody ? scrollContainerOf(tableBody) : null
+    if (!scroll) return
+    const closeMenu = () => (menuOpen = false)
+    scroll.addEventListener('scroll', closeMenu, { passive: true })
+    return () => scroll.removeEventListener('scroll', closeMenu)
+  })
+
+  function openRowMenu(row: ListRow, button: HTMLElement) {
+    const rect = button.getBoundingClientRect()
+    menuAnchor = { top: rect.top, left: rect.left, width: rect.width, height: rect.height }
+    menuReturnFocus = button
+    menuRow = row
+    menuOpen = true
+  }
 
   $effect(() => {
     prefix
@@ -726,6 +823,8 @@
   </label>
 {/snippet}
 
+<svelte:window bind:innerWidth={viewportWidth} />
+
 <div
   class="flex items-start gap-3"
   role="region"
@@ -839,7 +938,7 @@
         </EmptyState>
       </div>
     {:else}
-      <Table.Root>
+      <Table.Root aria-rowcount={objectsQuery.hasNextPage ? -1 : listRows.length + 1}>
         <Table.Header>
           {#each objectTable.getHeaderGroups() as headerGroup (headerGroup.id)}
             <Table.Row>
@@ -859,7 +958,7 @@
             </Table.Row>
           {/each}
         </Table.Header>
-        <Table.Body>
+        <Table.Body bind:ref={tableBody}>
           {#if objectsQuery.isPending}
             {#each skeletonRows as index (index)}
               <Table.Row>
@@ -871,109 +970,153 @@
                 <Table.Cell class="w-9 p-0"></Table.Cell>
               </Table.Row>
             {/each}
-          {/if}
-          {#each prefixes as p (p)}
-            <Table.Row
-              class="cursor-pointer"
-              data-state={selectedKeys.has(p) ? 'selected' : undefined}
-              onclick={(e) => {
-                if (isRowClick(e)) navigateTo(p)
-              }}
-            >
-              <Table.Cell class="w-9 p-0">
-                {@render checkbox(selectedKeys.has(p), false, `Select ${prefixLabel(p)}`, () => toggleSelect(p))}
-              </Table.Cell>
-              <Table.Cell class="w-full max-w-0">
-                <a href={bucketObjectsUrl(bucket, p)} class="flex min-w-0 items-center gap-2 rounded-control font-medium hover:underline">
-                  <Folder class="size-4 shrink-0 text-muted-foreground" />
-                  <span class="truncate">{prefixLabel(p)}/</span>
-                </a>
-              </Table.Cell>
-              <Table.Cell></Table.Cell>
-              <Table.Cell class="hidden sm:table-cell"></Table.Cell>
-              {#if showType}<Table.Cell class="hidden text-muted-foreground md:table-cell">Folder</Table.Cell>{/if}
-              <Table.Cell class="w-9 p-0 pr-1">
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger>
-                    {#snippet child({ props })}
-                      <Button {...props} variant="ghost" size="icon-xs" aria-label={`Actions for ${prefixLabel(p)}`}>
-                        <MoreHorizontal />
-                      </Button>
-                    {/snippet}
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Content>
-                    <DropdownMenu.Item variant="destructive" onSelect={() => (pendingDeletePrefix = p)}>
-                      <Trash2 /> Delete folder
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Root>
-              </Table.Cell>
-            </Table.Row>
-          {/each}
-          {#each files as file (file.key)}
-            {const RowIcon = $derived(fileIconFor(file.contentType, file.key))}
-            <Table.Row
-              class="cursor-pointer"
-              data-state={selectedKeys.has(file.key) || detailFile?.key === file.key ? 'selected' : undefined}
-              onclick={(e) => {
-                if (isRowClick(e)) detailFile = file
-              }}
-            >
-              <Table.Cell class="w-9 p-0">
-                {@render checkbox(selectedKeys.has(file.key), false, `Select ${objectLabel(file.key)}`, () => toggleSelect(file.key))}
-              </Table.Cell>
-              <Table.Cell class="w-full max-w-0">
-                <button
-                  type="button"
-                  class="flex w-full min-w-0 items-center gap-2 rounded-control text-left font-medium hover:underline"
-                  onclick={() => (detailFile = file)}
+          {:else}
+            {const items = $derived($virtualizer.getVirtualItems())}
+            {const padding = $derived(virtualPadding(items, $virtualizer.getTotalSize(), $virtualizer.options.scrollMargin))}
+            {#if padding.top > 0}
+              <tr aria-hidden="true"><td colspan={showType ? 6 : 5} class="p-0" style:height="{padding.top}px"></td></tr>
+            {/if}
+            {#each items as item (item.key)}
+              {const row = $derived(listRows[item.index]!)}
+              {#if row.kind === 'folder'}
+                {const p = $derived(row.key)}
+                <Table.Row
+                  class="cursor-pointer"
+                  aria-rowindex={item.index + 2}
+                  data-state={selectedKeys.has(p) ? 'selected' : undefined}
+                  onclick={(e) => {
+                    if (isRowClick(e)) navigateTo(p)
+                  }}
                 >
-                  <RowIcon class="size-4 shrink-0 text-muted-foreground" />
-                  <span class="truncate">{objectLabel(file.key)}</span>
-                </button>
-              </Table.Cell>
-              <Table.Cell class="num text-right text-muted-foreground">{formatBytes(file.size)}</Table.Cell>
-              <Table.Cell class="num hidden text-muted-foreground sm:table-cell">{formatDate(file.lastModified)}</Table.Cell>
-              {#if showType}
-                <Table.Cell class="hidden max-w-40 truncate text-muted-foreground md:table-cell">{file.contentType || '—'}</Table.Cell>
+                  <Table.Cell class="w-9 p-0">
+                    {@render checkbox(selectedKeys.has(p), false, `Select ${prefixLabel(p)}`, () => toggleSelect(p))}
+                  </Table.Cell>
+                  <Table.Cell class="w-full max-w-0">
+                    <a href={bucketObjectsUrl(bucket, p)} class="flex min-w-0 items-center gap-2 rounded-control font-medium hover:underline">
+                      <Folder class="size-4 shrink-0 text-muted-foreground" />
+                      <span class="truncate">{prefixLabel(p)}/</span>
+                    </a>
+                  </Table.Cell>
+                  <Table.Cell></Table.Cell>
+                  <Table.Cell class="hidden sm:table-cell"></Table.Cell>
+                  {#if showType}<Table.Cell class="hidden text-muted-foreground md:table-cell">Folder</Table.Cell>{/if}
+                  <Table.Cell class="w-9 p-0 pr-1">
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={`Actions for ${prefixLabel(p)}`}
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen && menuRow?.key === p}
+                      onclick={(event: MouseEvent) => openRowMenu(row, event.currentTarget as HTMLElement)}
+                    >
+                      <MoreHorizontal />
+                    </Button>
+                  </Table.Cell>
+                </Table.Row>
+              {:else}
+                {const file = $derived(row.file)}
+                {const RowIcon = $derived(fileIconFor(file.contentType, file.key))}
+                <Table.Row
+                  class="cursor-pointer"
+                  aria-rowindex={item.index + 2}
+                  data-state={selectedKeys.has(file.key) || detailFile?.key === file.key ? 'selected' : undefined}
+                  onclick={(e) => {
+                    if (isRowClick(e)) detailFile = file
+                  }}
+                >
+                  <Table.Cell class="w-9 p-0">
+                    {@render checkbox(selectedKeys.has(file.key), false, `Select ${objectLabel(file.key)}`, () => toggleSelect(file.key))}
+                  </Table.Cell>
+                  <Table.Cell class="w-full max-w-0">
+                    <button
+                      type="button"
+                      class="flex w-full min-w-0 items-center gap-2 rounded-control text-left font-medium hover:underline"
+                      onclick={() => (detailFile = file)}
+                    >
+                      <RowIcon class="size-4 shrink-0 text-muted-foreground" />
+                      <span class="truncate">{objectLabel(file.key)}</span>
+                    </button>
+                  </Table.Cell>
+                  <Table.Cell class="num text-right text-muted-foreground">{formatBytes(file.size)}</Table.Cell>
+                  <Table.Cell class="num hidden text-muted-foreground sm:table-cell">{formatDate(file.lastModified)}</Table.Cell>
+                  {#if showType}
+                    <Table.Cell class="hidden max-w-40 truncate text-muted-foreground md:table-cell">{file.contentType || '—'}</Table.Cell>
+                  {/if}
+                  <Table.Cell class="w-9 p-0 pr-1">
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={`Actions for ${objectLabel(file.key)}`}
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen && menuRow?.key === file.key}
+                      onclick={(event: MouseEvent) => openRowMenu(row, event.currentTarget as HTMLElement)}
+                    >
+                      <MoreHorizontal />
+                    </Button>
+                  </Table.Cell>
+                </Table.Row>
               {/if}
-              <Table.Cell class="w-9 p-0 pr-1">
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger>
-                    {#snippet child({ props })}
-                      <Button {...props} variant="ghost" size="icon-xs" aria-label={`Actions for ${objectLabel(file.key)}`}>
-                        <MoreHorizontal />
-                      </Button>
-                    {/snippet}
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Content>
-                    <DropdownMenu.Item onSelect={() => (detailFile = file)}>
-                      <Info /> Details
-                    </DropdownMenu.Item>
-                    {#if isPreviewable(file.contentType, file.key)}
-                      <DropdownMenu.Item onSelect={() => (previewFile = file)}>
-                        <Eye /> Preview
-                      </DropdownMenu.Item>
-                    {/if}
-                    <DropdownMenu.Item onSelect={() => openShare(file.key)}>
-                      <Share2 /> Copy presigned URL
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item>
-                      {#snippet child({ props })}
-                        <a {...props} href={downloadUrl(bucket, file.key)}><Download /> Download</a>
-                      {/snippet}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Separator />
-                    <DropdownMenu.Item variant="destructive" onSelect={() => (pendingDelete = file.key)}>
-                      <Trash2 /> Delete
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Root>
-              </Table.Cell>
-            </Table.Row>
-          {/each}
+            {/each}
+            {#if padding.bottom > 0}
+              <tr aria-hidden="true"><td colspan={showType ? 6 : 5} class="p-0" style:height="{padding.bottom}px"></td></tr>
+            {/if}
+          {/if}
         </Table.Body>
       </Table.Root>
+
+      <DropdownMenu.Root bind:open={menuOpen}>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <span
+              {...props}
+              class="pointer-events-none fixed"
+              style:top="{menuAnchor.top}px"
+              style:left="{menuAnchor.left}px"
+              style:width="{menuAnchor.width}px"
+              style:height="{menuAnchor.height}px"
+              aria-hidden="true"
+            ></span>
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content
+          onCloseAutoFocus={(event: Event) => {
+            event.preventDefault()
+            menuReturnFocus?.focus()
+          }}
+        >
+          {#if menuRow}
+            {const row = $derived(menuRow)}
+            {#if row.kind === 'folder'}
+              {const folderPrefix = $derived(row.key)}
+              <DropdownMenu.Item variant="destructive" onSelect={() => (pendingDeletePrefix = folderPrefix)}>
+                <Trash2 /> Delete folder
+              </DropdownMenu.Item>
+            {:else}
+              {const file = $derived(row.file)}
+              <DropdownMenu.Item onSelect={() => (detailFile = file)}>
+                <Info /> Details
+              </DropdownMenu.Item>
+              {#if isPreviewable(file.contentType, file.key)}
+                <DropdownMenu.Item onSelect={() => (previewFile = file)}>
+                  <Eye /> Preview
+                </DropdownMenu.Item>
+              {/if}
+              <DropdownMenu.Item onSelect={() => openShare(file.key)}>
+                <Share2 /> Copy presigned URL
+              </DropdownMenu.Item>
+              <DropdownMenu.Item>
+                {#snippet child({ props })}
+                  <a {...props} href={downloadUrl(bucket, file.key)}><Download /> Download</a>
+                {/snippet}
+              </DropdownMenu.Item>
+              <DropdownMenu.Separator />
+              <DropdownMenu.Item variant="destructive" onSelect={() => (pendingDelete = file.key)}>
+                <Trash2 /> Delete
+              </DropdownMenu.Item>
+            {/if}
+          {/if}
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
       <div bind:this={sentinelEl} class="h-px" aria-hidden="true"></div>
       {#if objectsQuery.isFetchingNextPage}
         <div class="flex justify-center py-1"><Skeleton class="w-24" /></div>

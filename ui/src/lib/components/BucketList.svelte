@@ -1,8 +1,16 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { createMutation, createQuery } from '@tanstack/svelte-query'
+  import { createVirtualizer } from '@tanstack/svelte-virtual'
   import { createColumnHelper, createTable, FlexRender } from '@tanstack/svelte-table'
   import * as Table from '$lib/components/ui/table'
   import { sortableHeader, sortableTableFeatures } from '$lib/table/sortable'
+  import {
+    VIRTUAL_ROW_HEIGHT,
+    bodyOffsetInScroll,
+    scrollContainerOf,
+    virtualPadding,
+  } from '$lib/table/virtual-rows'
   import type { Bucket } from '$lib/api/buckets'
   import { Button } from '$lib/components/ui/button'
   import { Callout } from '$lib/components/ui/callout'
@@ -41,6 +49,13 @@
   let bucketToDelete = $state<string | null>(null)
   let createBucketInput = $state<HTMLInputElement | null>(null)
   let searchInput = $state('')
+  let tableBody = $state<HTMLTableSectionElement | null>(null)
+  let viewportWidth = $state(0)
+  let menuOpen = $state(false)
+  let menuBucket = $state<Bucket | null>(null)
+  let menuAnchor = $state({ top: 0, left: 0, width: 0, height: 0 })
+  /** The row button that opened the shared menu; focus returns to it on close. */
+  let menuReturnFocus: HTMLElement | null = null
 
   $effect(() => {
     if (showCreate && createBucketInput) {
@@ -118,6 +133,35 @@
     },
   })
 
+  /** Only rows near the viewport are rendered; the rest are spacer rows. Keyed by bucket name. */
+  const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
+    count: 0,
+    getScrollElement: () => (tableBody ? scrollContainerOf(tableBody) : null),
+    estimateSize: () => VIRTUAL_ROW_HEIGHT,
+    overscan: 12,
+    getItemKey: (index) => table.getRowModel().rows[index]?.id ?? index,
+  })
+
+  $effect(() => {
+    const body = tableBody
+    const count = filteredBuckets.length
+    viewportWidth
+    if (!body) return
+    const scroll = scrollContainerOf(body)
+    if (!scroll) return
+    const scrollMargin = bodyOffsetInScroll(body, scroll)
+    untrack(() => $virtualizer.setOptions({ count, scrollMargin }))
+  })
+
+  // The shared menu is anchored to a fixed point, so it would drift from its row on scroll.
+  $effect(() => {
+    const scroll = tableBody ? scrollContainerOf(tableBody) : null
+    if (!scroll) return
+    const closeMenu = () => (menuOpen = false)
+    scroll.addEventListener('scroll', closeMenu, { passive: true })
+    return () => scroll.removeEventListener('scroll', closeMenu)
+  })
+
   const rightAligned = new Set(['objectCount', 'sizeBytes', 'storedBytes', 'savedBytes'])
 
   const createBucketMutation = createMutation(() => ({
@@ -143,6 +187,14 @@
     newBucketName = ''
   }
 
+  function openRowMenu(bucket: Bucket, button: HTMLElement) {
+    const rect = button.getBoundingClientRect()
+    menuAnchor = { top: rect.top, left: rect.left, width: rect.width, height: rect.height }
+    menuReturnFocus = button
+    menuBucket = bucket
+    menuOpen = true
+  }
+
   async function createBucket() {
     const name = newBucketName.trim()
     if (!name || createNameError) return
@@ -166,6 +218,8 @@
     }
   }
 </script>
+
+<svelte:window bind:innerWidth={viewportWidth} />
 
 <div class="flex flex-col gap-3">
   <PageHeader title="Buckets" />
@@ -212,7 +266,7 @@
         <EmptyState title="No matching buckets" />
       </div>
     {:else}
-      <Table.Root>
+      <Table.Root aria-rowcount={filteredBuckets.length + 1}>
         <Table.Header>
           {#each table.getHeaderGroups() as headerGroup (headerGroup.id)}
             <Table.Row class="hover:bg-transparent">
@@ -232,7 +286,7 @@
             </Table.Row>
           {/each}
         </Table.Header>
-        <Table.Body>
+        <Table.Body bind:ref={tableBody}>
           {#if bucketsQuery.isPending}
             {#each Array(5) as _, index (index)}
               <Table.Row class="hover:bg-transparent">
@@ -247,10 +301,16 @@
               </Table.Row>
             {/each}
           {:else}
-            {#each table.getRowModel().rows as row (row.id)}
-              {const bucket = $derived(row.original)}
+            {const rows = $derived(table.getRowModel().rows)}
+            {const items = $derived($virtualizer.getVirtualItems())}
+            {const padding = $derived(virtualPadding(items, $virtualizer.getTotalSize(), $virtualizer.options.scrollMargin))}
+            {#if padding.top > 0}
+              <tr aria-hidden="true"><td colspan={columns.length} class="p-0" style:height="{padding.top}px"></td></tr>
+            {/if}
+            {#each items as item (item.key)}
+              {const bucket = $derived(rows[item.index]!.original)}
               {const saved = $derived(savedBytes(bucket))}
-              <Table.Row class="cursor-pointer" onclick={() => goto(routes.bucket(bucket.name))}>
+              <Table.Row class="cursor-pointer" aria-rowindex={item.index + 2} onclick={() => goto(routes.bucket(bucket.name))}>
                 <Table.Cell class="font-medium">
                   <a
                     href={routes.bucket(bucket.name)}
@@ -282,41 +342,67 @@
                 </Table.Cell>
                 <Table.Cell class="w-10 pr-2 pl-0 text-right">
                   {#if bucket.canManageSettings || bucket.canDelete}
-                    <DropdownMenu.Root>
-                      <DropdownMenu.Trigger>
-                        {#snippet child({ props })}
-                          <Button
-                            {...props}
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label="Actions for {bucket.name}"
-                            onclick={(e: Event) => e.stopPropagation()}
-                          ><MoreHorizontal /></Button>
-                        {/snippet}
-                      </DropdownMenu.Trigger>
-                      <DropdownMenu.Content align="end">
-                        {#if bucket.canManageSettings}
-                          <DropdownMenu.Item onSelect={() => goto(routes.bucketSettings(bucket.name))}>
-                            <Settings />Settings
-                          </DropdownMenu.Item>
-                        {/if}
-                        {#if bucket.canManageSettings && bucket.canDelete}
-                          <DropdownMenu.Separator />
-                        {/if}
-                        {#if bucket.canDelete}
-                          <DropdownMenu.Item variant="destructive" onSelect={() => (bucketToDelete = bucket.name)}>
-                            <Trash2 />Delete
-                          </DropdownMenu.Item>
-                        {/if}
-                      </DropdownMenu.Content>
-                    </DropdownMenu.Root>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="Actions for {bucket.name}"
+                      aria-haspopup="menu"
+                      aria-expanded={menuOpen && menuBucket?.name === bucket.name}
+                      onclick={(event: MouseEvent) => {
+                        event.stopPropagation()
+                        openRowMenu(bucket, event.currentTarget as HTMLElement)
+                      }}
+                    ><MoreHorizontal /></Button>
                   {/if}
                 </Table.Cell>
               </Table.Row>
             {/each}
+            {#if padding.bottom > 0}
+              <tr aria-hidden="true"><td colspan={columns.length} class="p-0" style:height="{padding.bottom}px"></td></tr>
+            {/if}
           {/if}
         </Table.Body>
       </Table.Root>
+
+      <DropdownMenu.Root bind:open={menuOpen}>
+        <DropdownMenu.Trigger>
+          {#snippet child({ props })}
+            <span
+              {...props}
+              class="pointer-events-none fixed"
+              style:top="{menuAnchor.top}px"
+              style:left="{menuAnchor.left}px"
+              style:width="{menuAnchor.width}px"
+              style:height="{menuAnchor.height}px"
+              aria-hidden="true"
+            ></span>
+          {/snippet}
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content
+          align="end"
+          onCloseAutoFocus={(event: Event) => {
+            event.preventDefault()
+            menuReturnFocus?.focus()
+          }}
+        >
+          {#if menuBucket}
+            {const bucket = $derived(menuBucket)}
+            {#if bucket.canManageSettings}
+              <DropdownMenu.Item onSelect={() => goto(routes.bucketSettings(bucket.name))}>
+                <Settings />Settings
+              </DropdownMenu.Item>
+            {/if}
+            {#if bucket.canManageSettings && bucket.canDelete}
+              <DropdownMenu.Separator />
+            {/if}
+            {#if bucket.canDelete}
+              <DropdownMenu.Item variant="destructive" onSelect={() => (bucketToDelete = bucket.name)}>
+                <Trash2 />Delete
+              </DropdownMenu.Item>
+            {/if}
+          {/if}
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
     {/if}
   {/if}
 </div>
