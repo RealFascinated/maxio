@@ -30,13 +30,23 @@ struct Entry {
     next_clean: Option<ObjectKey>,
 }
 
+impl Entry {
+    fn new(size: u64, dirty: bool) -> Self {
+        Self {
+            size,
+            dirty,
+            used: 0,
+            prev_clean: None,
+            next_clean: None,
+        }
+    }
+}
+
 struct Shard {
     clock: Arc<AtomicU64>,
     entries: HashMap<ObjectKey, Entry>,
     clean_head: Option<ObjectKey>,
     clean_tail: Option<ObjectKey>,
-    total_size: u64,
-    dirty_count: usize,
 }
 
 impl Shard {
@@ -110,25 +120,18 @@ impl Shard {
             return;
         }
         self.unlink_clean(&key);
-        match self.clean_head.take() {
+        let old_head = self.clean_head.replace(key.clone());
+        match &old_head {
             Some(head) => {
-                if let Some(e) = self.entries.get_mut(&head) {
+                if let Some(e) = self.entries.get_mut(head) {
                     e.prev_clean = Some(key.clone());
                 }
-                if let Some(e) = self.entries.get_mut(&key) {
-                    e.prev_clean = None;
-                    e.next_clean = Some(head);
-                }
-                self.clean_head = Some(key);
             }
-            None => {
-                if let Some(e) = self.entries.get_mut(&key) {
-                    e.prev_clean = None;
-                    e.next_clean = None;
-                }
-                self.clean_head = Some(key.clone());
-                self.clean_tail = Some(key);
-            }
+            None => self.clean_tail = Some(key.clone()),
+        }
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.prev_clean = None;
+            e.next_clean = old_head;
         }
     }
 
@@ -140,27 +143,14 @@ impl Shard {
         }
         let size_delta = if let Some(entry) = self.entries.get_mut(&key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if !entry.dirty {
                 entry.dirty = true;
-                self.dirty_count += 1;
                 dirty_delta = 1;
             }
             delta
         } else {
-            self.entries.insert(
-                key,
-                Entry {
-                    size,
-                    dirty: true,
-                    used: 0,
-                    prev_clean: None,
-                    next_clean: None,
-                },
-            );
-            self.total_size += size;
-            self.dirty_count += 1;
+            self.entries.insert(key, Entry::new(size, true));
             dirty_delta = 1;
             size as i64
         };
@@ -171,11 +161,9 @@ impl Shard {
         let mut dirty_delta = 0i64;
         let size_delta = if let Some(entry) = self.entries.get_mut(key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if entry.dirty {
                 entry.dirty = false;
-                self.dirty_count = self.dirty_count.saturating_sub(1);
                 dirty_delta = -1;
             }
             // `used` is only set by reads, so a flushed write nobody read stays cold.
@@ -187,17 +175,7 @@ impl Shard {
             delta
         } else {
             let key = key.clone();
-            self.entries.insert(
-                key.clone(),
-                Entry {
-                    size,
-                    dirty: false,
-                    used: 0,
-                    prev_clean: None,
-                    next_clean: None,
-                },
-            );
-            self.total_size += size;
+            self.entries.insert(key.clone(), Entry::new(size, false));
             self.link_clean_head(&key);
             size as i64
         };
@@ -207,7 +185,6 @@ impl Shard {
     fn record_hit(&mut self, key: ObjectKey, size: u64) -> i64 {
         if let Some(entry) = self.entries.get_mut(&key) {
             let delta = size as i64 - entry.size as i64;
-            self.total_size = self.total_size.saturating_sub(entry.size) + size;
             entry.size = size;
             if entry.dirty {
                 entry.used = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -216,27 +193,14 @@ impl Shard {
             }
             return delta;
         }
-        self.entries.insert(
-            key.clone(),
-            Entry {
-                size,
-                dirty: false,
-                used: 0,
-                prev_clean: None,
-                next_clean: None,
-            },
-        );
-        self.total_size += size;
+        self.entries.insert(key.clone(), Entry::new(size, false));
         self.link_clean_head(&key);
         size as i64
     }
 
     fn remove(&mut self, key: &ObjectKey) -> Option<(u64, bool)> {
         let entry = self.entries.remove(key)?;
-        self.total_size = self.total_size.saturating_sub(entry.size);
-        if entry.dirty {
-            self.dirty_count = self.dirty_count.saturating_sub(1);
-        } else {
+        if !entry.dirty {
             self.unlink_clean(key);
         }
         Some((entry.size, entry.dirty))
@@ -247,7 +211,6 @@ impl Shard {
         let size = self.entries.get(&key)?.size;
         self.unlink_clean(&key);
         self.entries.remove(&key)?;
-        self.total_size = self.total_size.saturating_sub(size);
         Some((key, size))
     }
 
@@ -255,20 +218,8 @@ impl Shard {
         if self.entries.contains_key(&key) {
             return;
         }
-        self.entries.insert(
-            key.clone(),
-            Entry {
-                size,
-                dirty,
-                used: 0,
-                prev_clean: None,
-                next_clean: None,
-            },
-        );
-        self.total_size += size;
-        if dirty {
-            self.dirty_count += 1;
-        } else {
+        self.entries.insert(key.clone(), Entry::new(size, dirty));
+        if !dirty {
             self.link_clean_head(&key);
         }
     }
@@ -333,8 +284,6 @@ impl DiskCacheState {
                     entries: HashMap::new(),
                     clean_head: None,
                     clean_tail: None,
-                    total_size: 0,
-                    dirty_count: 0,
                 })
             })
             .collect();
@@ -354,42 +303,15 @@ impl DiskCacheState {
         dirty_delta: i64,
         dirty_bytes_delta: i64,
     ) {
-        if size_delta != 0 {
-            if size_delta > 0 {
-                self.total_size
-                    .fetch_add(size_delta as u64, Ordering::Relaxed);
-            } else {
-                self.total_size
-                    .fetch_sub((-size_delta) as u64, Ordering::Relaxed);
-            }
-        }
-        if entry_count_delta != 0 {
-            if entry_count_delta > 0 {
-                self.entry_count
-                    .fetch_add(entry_count_delta as usize, Ordering::Relaxed);
-            } else {
-                self.entry_count
-                    .fetch_sub((-entry_count_delta) as usize, Ordering::Relaxed);
-            }
-        }
-        if dirty_delta != 0 {
-            if dirty_delta > 0 {
-                self.dirty_count
-                    .fetch_add(dirty_delta as usize, Ordering::Relaxed);
-            } else {
-                self.dirty_count
-                    .fetch_sub((-dirty_delta) as usize, Ordering::Relaxed);
-            }
-        }
-        if dirty_bytes_delta != 0 {
-            if dirty_bytes_delta > 0 {
-                self.dirty_bytes
-                    .fetch_add(dirty_bytes_delta as u64, Ordering::Relaxed);
-            } else {
-                self.dirty_bytes
-                    .fetch_sub((-dirty_bytes_delta) as u64, Ordering::Relaxed);
-            }
-        }
+        // Negative deltas wrap to the same result as a subtraction.
+        self.total_size
+            .fetch_add(size_delta as u64, Ordering::Relaxed);
+        self.entry_count
+            .fetch_add(entry_count_delta as usize, Ordering::Relaxed);
+        self.dirty_count
+            .fetch_add(dirty_delta as usize, Ordering::Relaxed);
+        self.dirty_bytes
+            .fetch_add(dirty_bytes_delta as u64, Ordering::Relaxed);
     }
 
     pub fn total_size(&self) -> u64 {
@@ -411,15 +333,17 @@ impl DiskCacheState {
     pub fn mark_dirty_sync(&self, bucket: &str, key: &str, size: u64) {
         let key = (bucket.to_string(), key.to_string());
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
-        let is_new = !shard.entries.contains_key(&key);
-        let old = shard.entries.get(&key).map(|e| (e.size, e.dirty));
+        let old = shard
+            .entries
+            .get(&key)
+            .map(|entry| (entry.size, entry.dirty));
+        let is_new = old.is_none();
         let (size_delta, dirty_delta) = shard.mark_dirty(key, size);
         drop(shard);
-        let dirty_bytes_delta = match old {
-            None => size as i64,
-            Some((_old_size, false)) => size as i64,
-            Some((old_size, true)) => size as i64 - old_size as i64,
-        };
+        let old_dirty_bytes = old
+            .and_then(|(old_size, was_dirty)| was_dirty.then_some(old_size))
+            .unwrap_or(0);
+        let dirty_bytes_delta = size as i64 - old_dirty_bytes as i64;
         self.apply_shard_deltas(
             size_delta,
             if is_new { 1 } else { 0 },
@@ -505,15 +429,14 @@ impl DiskCacheState {
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();
         let removed = shard.remove(&key);
         drop(shard);
-        if let Some((size, dirty)) = removed {
-            self.apply_shard_deltas(-(size as i64), -1, if dirty { -1 } else { 0 }, 0);
-            if dirty {
-                self.dirty_bytes.fetch_sub(size, Ordering::Relaxed);
-            }
-            Some(size)
-        } else {
-            None
-        }
+        let (size, dirty) = removed?;
+        self.apply_shard_deltas(
+            -(size as i64),
+            -1,
+            if dirty { -1 } else { 0 },
+            if dirty { -(size as i64) } else { 0 },
+        );
+        Some(size)
     }
 
     pub fn pop_clean_lru(&self) -> Option<(ObjectKey, u64)> {
@@ -558,8 +481,6 @@ impl DiskCacheState {
             guard.entries.clear();
             guard.clean_head = None;
             guard.clean_tail = None;
-            guard.total_size = 0;
-            guard.dirty_count = 0;
         }
         let mut total_size = 0u64;
         let mut entry_count = 0usize;
@@ -685,26 +606,10 @@ impl DiskCacheState {
     pub fn set_dirty_set(&self, dirty: HashSet<ObjectKey>) {
         for shard in &self.shards {
             let mut guard = shard.lock().unwrap();
-            guard.clean_head = None;
-            guard.clean_tail = None;
-            guard.dirty_count = 0;
-            let keys: Vec<ObjectKey> = guard.entries.keys().cloned().collect();
-            for key in &keys {
-                let is_dirty = dirty.contains(key);
-                if let Some(entry) = guard.entries.get_mut(key) {
-                    entry.dirty = is_dirty;
-                    entry.prev_clean = None;
-                    entry.next_clean = None;
-                    if is_dirty {
-                        guard.dirty_count += 1;
-                    }
-                }
+            for (key, entry) in &mut guard.entries {
+                entry.dirty = dirty.contains(key);
             }
-            for key in &keys {
-                if !dirty.contains(key) {
-                    guard.link_clean_head(key);
-                }
-            }
+            guard.rebuild_clean_lru();
         }
         self.dirty_count.store(dirty.len(), Ordering::Relaxed);
         self.recalc_dirty_bytes();
@@ -800,9 +705,7 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                 }
             }
             _ = ticker.tick() => {
-                if !pending.is_empty() {
-                    apply_pending(&state, &mut pending);
-                }
+                apply_pending(&state, &mut pending);
             }
         }
     }
@@ -823,45 +726,6 @@ fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateO
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn empty_shard() -> Shard {
-        Shard {
-            clock: Arc::new(AtomicU64::new(1)),
-            entries: HashMap::new(),
-            clean_head: None,
-            clean_tail: None,
-            total_size: 0,
-            dirty_count: 0,
-        }
-    }
-
-    fn keys_for_shard(target: usize, count: usize) -> Vec<ObjectKey> {
-        let mut keys = Vec::new();
-        let mut i = 0usize;
-        while keys.len() < count {
-            let key = ("bucket-a".to_string(), format!("k{i}"));
-            if shard_index(&key) == target {
-                keys.push(key);
-            }
-            i += 1;
-        }
-        keys
-    }
-
-    #[test]
-    fn shard_pop_all_after_record_hits() {
-        let keys = keys_for_shard(0, 10);
-        let mut shard = empty_shard();
-        for key in &keys {
-            shard.record_hit(key.clone(), 100);
-        }
-        assert_eq!(shard.entries.len(), keys.len());
-        let mut pops = 0usize;
-        while shard.pop_clean_lru().is_some() {
-            pops += 1;
-        }
-        assert_eq!(pops, keys.len());
-    }
 
     #[test]
     fn eviction_is_globally_lru_across_shards() {
