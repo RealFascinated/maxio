@@ -241,6 +241,13 @@ pub trait MetadataStore: Send + Sync {
     async fn abort_multipart_upload(&self, upload_id: &str) -> Result<(), StorageError>;
     async fn upsert_part(&self, upload_id: &str, part: &PartMeta) -> Result<(), StorageError>;
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError>;
+    /// Reads one part row without the session cache, so a failed write can be checked against
+    /// what the database actually holds.
+    async fn get_part_uncached(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<Option<PartMeta>, StorageError>;
     async fn list_multipart_uploads(
         &self,
         bucket: &str,

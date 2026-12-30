@@ -1223,3 +1223,150 @@ async fn blob_write_recreates_missing_uploads_dir() {
         Some(blobs.uploads_dir("bucket").as_path())
     );
 }
+
+/// Builds a writeback cache with its scan started, over a fresh cache dir and data dir. Returns
+/// the temp dirs too, so they live as long as the test.
+async fn publish_test_cache(max_size: u64) -> (Arc<CacheLayer>, TempDir, TempDir) {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let layer = Arc::new(
+        CacheLayer::new(
+            cache_root.path().to_str().unwrap(),
+            data_buckets,
+            max_size,
+            true,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    );
+    layer.clone().spawn_scan_task();
+    // Waits for the background scan, so it cannot reclassify fixtures written after this returns.
+    layer.reserve_space(0).await.unwrap();
+    (layer, cache_root, data_root)
+}
+
+async fn write_cache_file(layer: &CacheLayer, bucket: &str, key: &str, bytes: &[u8]) {
+    let path = layer.object_path(bucket, key);
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&path, bytes).await.unwrap();
+}
+
+#[tokio::test]
+async fn publishing_pin_blocks_eviction_of_cache_file() {
+    let (layer, _cache_root, _data_root) = publish_test_cache(100).await;
+    write_cache_file(&layer, "bucket-a", "obj.txt", &[7u8; 60]).await;
+    layer.mark_dirty("bucket-a", "obj.txt", 60).await;
+    // Flushing makes the entry clean, so only the publishing pin keeps it from eviction.
+    layer.flush_dirty().await.unwrap();
+
+    let _pin = layer.pin_publishing("bucket-a", "obj.txt");
+    let result = layer.reserve_space(60).await;
+
+    assert!(result.is_err(), "a publishing key must not be evicted");
+    assert!(
+        tokio::fs::try_exists(layer.object_path("bucket-a", "obj.txt"))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn unpinned_flushed_cache_file_is_evicted_for_space() {
+    let (layer, _cache_root, _data_root) = publish_test_cache(100).await;
+    write_cache_file(&layer, "bucket-a", "obj.txt", &[7u8; 60]).await;
+    layer.mark_dirty("bucket-a", "obj.txt", 60).await;
+
+    let evicted = layer.reserve_space(60).await.unwrap();
+
+    assert_eq!(evicted, vec![layer.object_path("bucket-a", "obj.txt")]);
+}
+
+#[tokio::test]
+async fn flush_copies_file_even_when_data_file_has_same_size() {
+    let (layer, _cache_root, data_root) = publish_test_cache(1024 * 1024).await;
+    write_cache_file(&layer, "bucket-a", "obj.txt", b"abcd").await;
+    layer.mark_dirty("bucket-a", "obj.txt", 4).await;
+    let data_path = data_root.path().join("buckets/bucket-a/obj.txt");
+    tokio::fs::create_dir_all(data_path.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&data_path, b"wxyz").await.unwrap();
+
+    layer.flush_dirty().await.unwrap();
+
+    assert_eq!(tokio::fs::read(&data_path).await.unwrap(), b"abcd");
+}
+
+#[tokio::test]
+async fn flush_skips_publishing_key_until_unpinned() {
+    let (layer, _cache_root, data_root) = publish_test_cache(1024 * 1024).await;
+    write_cache_file(&layer, "bucket-a", "obj.txt", b"abcd").await;
+    layer.mark_dirty("bucket-a", "obj.txt", 4).await;
+    let data_path = data_root.path().join("buckets/bucket-a/obj.txt");
+
+    let pin = layer.pin_publishing("bucket-a", "obj.txt");
+    layer.flush_dirty().await.unwrap();
+    assert!(!tokio::fs::try_exists(&data_path).await.unwrap());
+
+    drop(pin);
+    layer.flush_dirty().await.unwrap();
+    assert_eq!(tokio::fs::read(&data_path).await.unwrap(), b"abcd");
+}
+
+#[tokio::test]
+async fn stale_discard_keeps_dirty_cache_file() {
+    let (layer, _cache_root, _data_root) = publish_test_cache(1024 * 1024).await;
+    write_cache_file(&layer, "bucket-a", "obj.txt", b"abc").await;
+    layer.mark_dirty("bucket-a", "obj.txt", 3).await;
+
+    let dropped = layer.discard_stale_entry("bucket-a", "obj.txt").await;
+
+    assert!(!dropped, "a dirty file holds the only copy of its bytes");
+    assert_eq!(
+        tokio::fs::read(layer.object_path("bucket-a", "obj.txt"))
+            .await
+            .unwrap(),
+        b"abc"
+    );
+}
+
+#[tokio::test]
+async fn publish_stamps_backup_mtime_so_temp_sweep_keeps_it() {
+    let root = TempDir::new().unwrap();
+    let final_path = root.path().join("obj.txt");
+    let backup_path = root.path().join(".maxio-tmp-backup");
+    let temp_path = root.path().join(".maxio-tmp-new");
+    tokio::fs::write(&final_path, b"old").await.unwrap();
+    tokio::fs::write(&temp_path, b"new").await.unwrap();
+    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&final_path)
+        .unwrap()
+        .set_modified(two_days_ago)
+        .unwrap();
+
+    let _published = publish_file_over_previous(
+        maxio::storage::blob::TempPathGuard::new(temp_path),
+        final_path,
+        backup_path.clone(),
+    )
+    .await
+    .unwrap();
+
+    let backup_age = std::fs::metadata(&backup_path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .elapsed()
+        .unwrap();
+    assert!(
+        backup_age < Duration::from_secs(60),
+        "backup age {backup_age:?}"
+    );
+}

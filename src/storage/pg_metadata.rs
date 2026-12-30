@@ -708,6 +708,18 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn get_part_uncached(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<Option<PartMeta>, StorageError> {
+        meta_op!(
+            self,
+            "get_part_uncached",
+            repos::get_part(&self.ctx, upload_id, part_number).await
+        )
+    }
+
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError> {
         meta_op!(
             self,

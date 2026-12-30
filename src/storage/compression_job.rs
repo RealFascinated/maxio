@@ -150,7 +150,7 @@ impl ObjectStorage {
         }
         self.blobs
             .complete_object_write(bucket, key, &final_path, temp.stored_size)
-            .await?;
+            .await;
         Ok(CompressOutcome::Compressed {
             before: meta.size,
             after: temp.stored_size,

@@ -258,5 +258,7 @@ pub trait Storage: Send + Sync {
 
     // Housekeeping
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64);
+    /// Waits up to `timeout` for detached write tasks. Call after requests have stopped.
+    async fn drain_publish_tasks(&self, timeout: std::time::Duration);
     async fn lifecycle_sweep(&self) -> Result<u64, StorageError>;
 }

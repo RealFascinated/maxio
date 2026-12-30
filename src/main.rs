@@ -5,6 +5,7 @@ mod fd_limit;
 use maxio::{app, config, db, iam, server, storage};
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -13,6 +14,8 @@ use tracing_subscriber::EnvFilter;
 /// How long in-flight requests may keep running after a shutdown signal before their
 /// connections are closed. Kept under docker's default 10 s stop grace period.
 const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(8);
+/// How long shutdown waits for running publish tasks before flushing the cache anyway.
+const SHUTDOWN_PUBLISH_DEADLINE: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -43,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = app::build_app_state(config.clone()).await?;
     let cache_for_shutdown = state.cache.clone();
+    let storage_for_shutdown = Arc::clone(&state.storage);
 
     if let Err(e) = state.jobs.resume().await {
         tracing::warn!("resuming jobs failed: {e}");
@@ -96,6 +100,11 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     };
+
+    // Publish tasks outlive their requests, so wait for them before the cache is flushed.
+    storage_for_shutdown
+        .drain_publish_tasks(SHUTDOWN_PUBLISH_DEADLINE)
+        .await;
 
     // Flush only after the drain so writes that landed during it are persisted.
     if let Some(cache) = cache_for_shutdown {

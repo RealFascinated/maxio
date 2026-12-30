@@ -1,0 +1,371 @@
+//! End-to-end overwrite tests with scripted row-write faults. Each test runs against a writeback
+//! cache and a write-through cache where the scenario applies to both.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use maxio::storage::blob::BlobStorage;
+use maxio::storage::cache::CacheLayer;
+use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage};
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+
+use crate::common::*;
+use crate::faulty_metadata::{FaultPlan, FaultyMetadataStore, WriteFault};
+
+const BUCKET: &str = "fault-bucket";
+const KEY: &str = "obj.txt";
+
+/// A storage stack over a fresh database, with the row-write fault plan attached.
+struct Fixture {
+    storage: Arc<dyn Storage>,
+    plan: Arc<FaultPlan>,
+    _tmp: TempDir,
+    _postgres: testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
+}
+
+async fn fixture(writeback: bool) -> Fixture {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
+    let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let plan = Arc::new(FaultPlan::default());
+    let real: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let meta: Arc<dyn MetadataStore> = Arc::new(FaultyMetadataStore {
+        inner: real,
+        plan: Arc::clone(&plan),
+    });
+    let cache = Arc::new(
+        CacheLayer::new(
+            &cache_dir,
+            PathBuf::from(&data_dir).join("buckets"),
+            1024 * 1024 * 1024,
+            writeback,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    );
+    cache.clone().spawn_scan_task();
+    let blobs = BlobStorage::new(&data_dir).await.unwrap().with_cache(cache);
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: BUCKET.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning: false,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+    Fixture {
+        storage,
+        plan,
+        _tmp: tmp,
+        _postgres: postgres,
+    }
+}
+
+async fn put(storage: &Arc<dyn Storage>, key: &str, bytes: &[u8]) -> Result<(), String> {
+    storage
+        .put_object(
+            BUCKET,
+            key,
+            "text/plain",
+            Box::pin(std::io::Cursor::new(bytes.to_vec())),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
+async fn read(storage: &Arc<dyn Storage>, key: &str) -> Vec<u8> {
+    let (mut body, _meta) = storage.get_object(BUCKET, key).await.unwrap();
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+/// Both cache modes: the scenarios must hold whether the cache is written back or through.
+const MODES: [bool; 2] = [true, false];
+
+#[tokio::test]
+async fn lost_commit_reply_with_equal_size_serves_new_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+
+        put(&fixture.storage, KEY, b"bbbb").await.unwrap();
+
+        assert_eq!(
+            read(&fixture.storage, KEY).await,
+            b"bbbb",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_commit_reply_with_different_size_serves_new_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+
+        put(&fixture.storage, KEY, b"bbbbbbbb").await.unwrap();
+
+        assert_eq!(
+            read(&fixture.storage, KEY).await,
+            b"bbbbbbbb",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_row_write_keeps_old_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(put(&fixture.storage, KEY, b"bbbbbbbb").await.is_err());
+
+        assert_eq!(
+            read(&fixture.storage, KEY).await,
+            b"aaaa",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_row_write_on_copy_style_overwrite_keeps_old_bytes() {
+    // CopyObject stores its destination through the same row write as a PUT.
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, "src.txt", b"cccccccc").await.unwrap();
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        let source = read(&fixture.storage, "src.txt").await;
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        assert!(put(&fixture.storage, KEY, &source).await.is_err());
+
+        assert_eq!(
+            read(&fixture.storage, KEY).await,
+            b"aaaa",
+            "writeback={writeback}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_row_failure_keeps_old_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let part = storage
+            .upload_part(
+                BUCKET,
+                &upload.upload_id,
+                1,
+                Box::pin(std::io::Cursor::new(b"cccccccc".to_vec())),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        fixture
+            .plan
+            .fail_next_object_write(WriteFault::FailBeforeWrite);
+
+        let completed = storage
+            .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, part.etag.clone())])
+            .await;
+
+        assert!(completed.is_err());
+        assert_eq!(read(storage, KEY).await, b"aaaa", "writeback={writeback}");
+    }
+}
+
+#[tokio::test]
+async fn multipart_complete_lost_reply_serves_new_bytes() {
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        put(&fixture.storage, KEY, b"aaaa").await.unwrap();
+        let storage = &fixture.storage;
+        let upload = storage
+            .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+            .await
+            .unwrap();
+        let part = storage
+            .upload_part(
+                BUCKET,
+                &upload.upload_id,
+                1,
+                Box::pin(std::io::Cursor::new(b"cccccccc".to_vec())),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        fixture.plan.fail_next_object_write(WriteFault::LoseReply);
+
+        storage
+            .complete_multipart_upload(BUCKET, &upload.upload_id, &[(1, part.etag.clone())])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read(storage, KEY).await,
+            b"cccccccc",
+            "writeback={writeback}"
+        );
+    }
+}
+
+/// Starts a multipart upload with part 1 holding `first`, returning the upload id and part etag.
+async fn upload_first_part(storage: &Arc<dyn Storage>, first: &[u8]) -> (String, String) {
+    let upload = storage
+        .create_multipart_upload(BUCKET, KEY, "text/plain", None)
+        .await
+        .unwrap();
+    let part = storage
+        .upload_part(
+            BUCKET,
+            &upload.upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(first.to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    (upload.upload_id, part.etag)
+}
+
+#[tokio::test]
+async fn lost_part_reply_on_reupload_serves_new_part() {
+    let fixture = fixture(false).await;
+    let storage = &fixture.storage;
+    let (upload_id, _old_etag) = upload_first_part(storage, b"aaaa").await;
+    fixture.plan.fail_next_part_write(WriteFault::LoseReply);
+
+    let new_part = storage
+        .upload_part(
+            BUCKET,
+            &upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"bbbbbbbb".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    storage
+        .complete_multipart_upload(BUCKET, &upload_id, &[(1, new_part.etag)])
+        .await
+        .unwrap();
+
+    assert_eq!(read(storage, KEY).await, b"bbbbbbbb");
+}
+
+#[tokio::test]
+async fn failed_part_row_write_keeps_previous_part() {
+    let fixture = fixture(false).await;
+    let storage = &fixture.storage;
+    let (upload_id, old_etag) = upload_first_part(storage, b"aaaa").await;
+    fixture
+        .plan
+        .fail_next_part_write(WriteFault::FailBeforeWrite);
+
+    let reupload = storage
+        .upload_part(
+            BUCKET,
+            &upload_id,
+            1,
+            Box::pin(std::io::Cursor::new(b"bbbbbbbb".to_vec())),
+            None,
+            Default::default(),
+        )
+        .await;
+    assert!(reupload.is_err());
+    storage
+        .complete_multipart_upload(BUCKET, &upload_id, &[(1, old_etag)])
+        .await
+        .unwrap();
+
+    assert_eq!(read(storage, KEY).await, b"aaaa");
+}
+
+#[tokio::test]
+async fn request_dropped_during_slow_successful_write_still_commits_consistently() {
+    let fixture = fixture(true).await;
+    let storage = Arc::clone(&fixture.storage);
+    put(&storage, KEY, b"aaaa").await.unwrap();
+    fixture
+        .plan
+        .fail_next_object_write(WriteFault::Slow(Duration::from_secs(1)));
+
+    // The request is cancelled while its row write is still waiting.
+    let request_storage = Arc::clone(&storage);
+    let request = tokio::spawn(async move { put(&request_storage, KEY, b"bbbbbbbb").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request.abort();
+
+    storage.drain_publish_tasks(Duration::from_secs(10)).await;
+    assert_eq!(read(&storage, KEY).await, b"bbbbbbbb");
+}
+
+#[tokio::test]
+async fn drain_publish_tasks_waits_for_running_publish() {
+    let fixture = fixture(true).await;
+    let storage = Arc::clone(&fixture.storage);
+    put(&storage, KEY, b"aaaa").await.unwrap();
+    fixture
+        .plan
+        .fail_next_object_write(WriteFault::Slow(Duration::from_secs(1)));
+
+    let put_storage = Arc::clone(&storage);
+    let put_task = tokio::spawn(async move { put(&put_storage, KEY, b"bbbbbbbb").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    storage.drain_publish_tasks(Duration::from_secs(10)).await;
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "drain returned before the publish finished: {:?}",
+        started.elapsed()
+    );
+    assert!(put_task.is_finished());
+    assert_eq!(read(&storage, KEY).await, b"bbbbbbbb");
+}

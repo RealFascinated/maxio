@@ -447,6 +447,16 @@ impl DiskCacheState {
         );
     }
 
+    pub fn is_dirty_sync(&self, bucket: &str, key: &str) -> bool {
+        let key = (bucket.to_string(), key.to_string());
+        self.shards[shard_index(&key)]
+            .lock()
+            .unwrap()
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.dirty)
+    }
+
     pub fn record_hit_sync(&self, bucket: &str, key: &str, size: u64) {
         let key = (bucket.to_string(), key.to_string());
         let mut shard = self.shards[shard_index(&key)].lock().unwrap();

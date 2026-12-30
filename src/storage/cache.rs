@@ -36,6 +36,48 @@ pub struct CacheLayer {
     metrics: Option<Arc<MetricsRegistry>>,
     /// Objects with a read-miss fill running, so concurrent misses don't copy the same file twice.
     in_flight_fills: std::sync::Mutex<HashSet<ObjectKey>>,
+    write_tracker: std::sync::Mutex<WriteTracker>,
+}
+
+/// Publish pins and flush bookkeeping, behind one lock so a flush's "unchanged since the copy"
+/// check and its mark-clean are atomic with respect to new pins.
+#[derive(Default)]
+struct WriteTracker {
+    /// Keys whose cache file is being swapped or is waiting for its row. Eviction, flush and
+    /// read-path deletion leave these alone.
+    publishing: HashSet<ObjectKey>,
+    /// Pin sequence taken when an unflushed key was last pinned. A flush copy is only trusted to
+    /// mark the key clean if this value is unchanged when the copy finishes.
+    pin_sequence: HashMap<ObjectKey, u64>,
+    next_pin_sequence: u64,
+}
+
+impl WriteTracker {
+    /// Drops pin sequences for keys that are neither dirty nor publishing, so failed new writes
+    /// do not leave entries behind.
+    fn prune_pin_sequences(&mut self, dirty: &HashSet<ObjectKey>) {
+        let publishing = &self.publishing;
+        self.pin_sequence
+            .retain(|key, _| dirty.contains(key) || publishing.contains(key));
+    }
+}
+
+/// Holds a publishing pin on one key. Dropping it unpins the key, so a request that is cancelled
+/// mid-publish still releases the pin.
+pub struct PublishPin {
+    layer: Arc<CacheLayer>,
+    key: ObjectKey,
+}
+
+impl Drop for PublishPin {
+    fn drop(&mut self) {
+        self.layer
+            .write_tracker
+            .lock()
+            .unwrap()
+            .publishing
+            .remove(&self.key);
+    }
 }
 
 impl CacheLayer {
@@ -69,6 +111,7 @@ impl CacheLayer {
             merge_scan_complete: AtomicBool::new(false),
             metrics: None,
             in_flight_fills: std::sync::Mutex::new(HashSet::new()),
+            write_tracker: std::sync::Mutex::new(WriteTracker::default()),
         };
         if let Some((entries, dirty)) = layer.load_index().await? {
             // Trust the on-disk index for eviction sizing and dirty writeback state;
@@ -300,7 +343,7 @@ impl CacheLayer {
     async fn scan_dirty_entries(&self) {
         let candidates: Vec<ObjectKey> = self.state.all_keys().into_iter().collect();
         let data_buckets_dir = self.data_buckets_dir.clone();
-        let dirty: HashSet<ObjectKey> = stream::iter(candidates)
+        let mut dirty: HashSet<ObjectKey> = stream::iter(candidates)
             .map(|(bucket, key)| {
                 let data_buckets_dir = data_buckets_dir.clone();
                 async move {
@@ -316,6 +359,15 @@ impl CacheLayer {
             .filter_map(|entry| async move { entry })
             .collect()
             .await;
+        // A publishing key may hold uncommitted bytes; keep it dirty so eviction cannot drop it.
+        dirty.extend(
+            self.write_tracker
+                .lock()
+                .unwrap()
+                .publishing
+                .iter()
+                .cloned(),
+        );
         self.state.set_dirty_set(dirty);
     }
 
@@ -323,7 +375,71 @@ impl CacheLayer {
         if let Some(m) = &self.metrics {
             m.record_cache_hit(cache_name::OBJECT_DISK);
         }
+        if self.is_publishing(bucket, key) {
+            return;
+        }
         self.state_handle.record_hit(bucket, key, size);
+    }
+
+    /// Pins the key for a publish. Hold the returned guard across the file swap and the row write.
+    pub fn pin_publishing(self: &Arc<Self>, bucket: &str, key: &str) -> PublishPin {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if self.writeback {
+            tracker.next_pin_sequence += 1;
+            let sequence = tracker.next_pin_sequence;
+            tracker.pin_sequence.insert(object_key.clone(), sequence);
+        }
+        tracker.publishing.insert(object_key.clone());
+        PublishPin {
+            layer: Arc::clone(self),
+            key: object_key,
+        }
+    }
+
+    fn is_publishing(&self, bucket: &str, key: &str) -> bool {
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .publishing
+            .contains(&(bucket.to_string(), key.to_string()))
+    }
+
+    /// Drops the key's cache file and entry. Write-through callers use it so a cached copy of the
+    /// previous version is never served.
+    pub async fn discard_entry(&self, bucket: &str, key: &str) {
+        match fs::remove_file(self.object_path(bucket, key)).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(bucket, key, "cache: failed to remove entry file: {e}"),
+        }
+        self.state_handle.remove(bucket, key).await;
+    }
+
+    /// Drops a cache entry whose file no longer matches its row. Dirty entries hold the only copy
+    /// of their bytes and publishing entries may hold uncommitted bytes, so both are kept and the
+    /// caller reads the data path instead. Returns whether the entry was dropped.
+    pub async fn discard_stale_entry(&self, bucket: &str, key: &str) -> bool {
+        self.state_handle.drain().await;
+        {
+            // The lock is held across the check and the delete so a publish cannot pin the key
+            // between them and have its new file removed.
+            let tracker = self.write_tracker.lock().unwrap();
+            if tracker
+                .publishing
+                .contains(&(bucket.to_string(), key.to_string()))
+                || self.state.is_dirty_sync(bucket, key)
+            {
+                return false;
+            }
+            match std::fs::remove_file(self.object_path(bucket, key)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(bucket, key, "cache: failed to remove stale file: {e}"),
+            }
+        }
+        self.state_handle.remove(bucket, key).await;
+        true
     }
 
     async fn sync_gauges(&self) {
@@ -370,7 +486,7 @@ impl CacheLayer {
             if self.state.total_size() + needed <= self.max_size {
                 break;
             }
-            let Some((key, size)) = self.state.pop_clean_lru() else {
+            let Some((key, size)) = self.pop_evictable_clean() else {
                 if self.writeback && !flushed && self.state.dirty_count() > 0 {
                     flushed = true;
                     self.flush_dirty().await?;
@@ -430,6 +546,9 @@ impl CacheLayer {
         data_path: PathBuf,
         size: u64,
     ) {
+        if self.is_publishing(bucket, key) {
+            return;
+        }
         let object_key = (bucket.to_string(), key.to_string());
         if !self
             .in_flight_fills
@@ -464,6 +583,9 @@ impl CacheLayer {
         if let Some(m) = &self.metrics {
             m.record_cache_miss(cache_name::OBJECT_DISK);
         }
+        if self.is_publishing(bucket, key) {
+            return Ok(());
+        }
         let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
         self.reserve_space(size).await?;
         let cache_path = self.object_path(bucket, key);
@@ -478,6 +600,9 @@ impl CacheLayer {
             .await?;
             let after = fs::metadata(data_path).await?;
             if after.len() != source.len() || after.modified()? != source.modified()? {
+                return Ok(false);
+            }
+            if self.is_publishing(bucket, key) {
                 return Ok(false);
             }
             match super::blob::retry_after_creating_dir(cache_dir, Some(&temp_path), || {
@@ -501,6 +626,29 @@ impl CacheLayer {
         Ok(())
     }
 
+    fn pin_sequence_of(&self, bucket: &str, key: &str) -> Option<u64> {
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .pin_sequence
+            .get(&(bucket.to_string(), key.to_string()))
+            .copied()
+    }
+
+    /// Marks a flushed entry clean unless the key was pinned during the copy. A pinned copy may
+    /// hold uncommitted bytes, so the entry stays dirty and the next flush copies it again.
+    fn mark_flushed_clean(&self, bucket: &str, key: &str, size: u64, pin_sequence: Option<u64>) {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+        {
+            return;
+        }
+        tracker.pin_sequence.remove(&object_key);
+        self.state.mark_clean_sync(bucket, key, size);
+    }
+
     pub async fn flush_dirty(&self) -> Result<(), StorageError> {
         if !self.writeback {
             return Ok(());
@@ -510,8 +658,12 @@ impl CacheLayer {
         self.state_handle.drain().await;
 
         let start = Instant::now();
-        let dirty_keys: Vec<ObjectKey> = self.state.all_dirty().into_iter().collect();
+        let dirty_keys = self.state.all_dirty();
         let dirty_count = dirty_keys.len();
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .prune_pin_sequences(&dirty_keys);
         if dirty_count == 0 {
             self.writeback_halted.store(false, Ordering::Relaxed);
             return Ok(());
@@ -521,6 +673,11 @@ impl CacheLayer {
         let mut flushed_bytes = 0u64;
         let mut flushed_objects = 0u64;
         for (bucket, key) in dirty_keys {
+            // A publishing key's cache file may be uncommitted; its commit marks it dirty again.
+            if self.is_publishing(&bucket, &key) {
+                continue;
+            }
+            let pin_sequence = self.pin_sequence_of(&bucket, &key);
             let cache_path = self.object_path(&bucket, &key);
             let data_path = super::blob::object_path_in(&self.data_buckets_dir, &bucket, &key);
             let size = match fs::metadata(&cache_path).await {
@@ -531,30 +688,32 @@ impl CacheLayer {
                 }
                 Err(e) => return Err(StorageError::Io(e)),
             };
-            if fs::try_exists(&data_path).await.unwrap_or(false) {
-                let data_size = fs::metadata(&data_path)
-                    .await
-                    .map_err(StorageError::Io)?
-                    .len();
-                if data_size == size {
-                    self.mark_clean(&bucket, &key, size).await;
-                    flushed_objects += 1;
-                    continue;
-                }
-            }
+            // Copy into a temp file on the data disk and rename it into place, so a crash never
+            // leaves a partial object at the final path.
             let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
-            match super::blob::retry_after_creating_dir(data_dir, Some(&cache_path), || {
-                fs::copy(&cache_path, &data_path)
-            })
-            .await
-            {
-                Ok(_) => {
+            let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, &bucket);
+            let copy_outcome = async {
+                super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
+                    fs::copy(&cache_path, path)
+                })
+                .await?;
+                super::blob::retry_after_creating_dir(data_dir, Some(&temp_path), || {
+                    fs::rename(&temp_path, &data_path)
+                })
+                .await
+            }
+            .await;
+            if copy_outcome.is_err() {
+                let _ = fs::remove_file(&temp_path).await;
+            }
+            match copy_outcome {
+                Ok(()) => {
                     flushed_bytes += size;
                     flushed_objects += 1;
                     if let Some(m) = &self.metrics {
                         m.record_drive_write_op();
                     }
-                    self.mark_clean(&bucket, &key, size).await;
+                    self.mark_flushed_clean(&bucket, &key, size, pin_sequence);
                 }
                 Err(e) => {
                     tracing::error!(
@@ -684,7 +843,7 @@ impl CacheLayer {
 
     async fn evict_one_clean(&self) -> Result<bool, StorageError> {
         self.state_handle.drain().await;
-        let Some((key, _size)) = self.state.pop_clean_lru() else {
+        let Some((key, _size)) = self.pop_evictable_clean() else {
             return Ok(false);
         };
         if let Some(m) = &self.metrics {
@@ -696,6 +855,22 @@ impl CacheLayer {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(StorageError::Io(e)),
         }
+    }
+
+    /// Pops the least recently used clean entry that no publish holds. Held entries are put back
+    /// untouched, so a pinned key is skipped rather than evicted.
+    fn pop_evictable_clean(&self) -> Option<(ObjectKey, u64)> {
+        let mut held = Vec::new();
+        let victim = loop {
+            match self.state.pop_clean_lru() {
+                Some((key, size)) if self.is_publishing(&key.0, &key.1) => held.push((key, size)),
+                other => break other,
+            }
+        };
+        for (key, size) in held {
+            self.state.mark_clean_sync(&key.0, &key.1, size);
+        }
+        victim
     }
 
     /// Periodically persists the LRU index so restarts re-discover fewer files.

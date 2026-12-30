@@ -233,6 +233,41 @@ pub async fn upsert_part(
     Ok(())
 }
 
+/// Reads one part row straight from the database, bypassing the session cache, so a caller can
+/// check whether a write it made actually landed. Returns `None` when the part has no row.
+pub async fn get_part(
+    ctx: &DbContext,
+    upload_id: &str,
+    part_number: u32,
+) -> Result<Option<PartMeta>, StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let row: Option<PartRow> = multipart_parts::table
+        .filter(multipart_parts::upload_id.eq(upload_id))
+        .filter(multipart_parts::part_number.eq(part_number as i32))
+        .select((
+            multipart_parts::part_number,
+            multipart_parts::etag,
+            multipart_parts::size,
+            multipart_parts::last_modified,
+            multipart_parts::checksum_algorithm,
+            multipart_parts::checksum_value,
+        ))
+        .first(&mut conn)
+        .await
+        .optional()
+        .map_err(db_err)?;
+    Ok(row.map(
+        |(part_number, etag, size, last_modified, algo, value)| PartMeta {
+            part_number: part_number as u32,
+            etag,
+            size: size as u64,
+            last_modified: format_ts(last_modified),
+            checksum_algorithm: algo.and_then(|s| ChecksumAlgorithm::from_header_str(&s)),
+            checksum_value: value,
+        },
+    ))
+}
+
 pub async fn list_parts(ctx: &DbContext, upload_id: &str) -> Result<Vec<PartMeta>, StorageError> {
     if let Some(parts) = ctx.multipart_cache().list_parts(upload_id) {
         return Ok(parts);

@@ -1,4 +1,4 @@
-use super::cache::CacheLayer;
+use super::cache::{CacheLayer, PublishPin};
 use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
@@ -161,26 +161,51 @@ impl BlobStorage {
         Ok(&self.buckets_dir)
     }
 
+    /// Pins the key's cache entry for a publish, when a cache is configured. Hold the guard until
+    /// the row is written and any version archive has read the payload.
+    pub fn pin_cached_object(&self, bucket: &str, key: &str) -> Option<PublishPin> {
+        self.cache
+            .as_ref()
+            .map(|cache| cache.pin_publishing(bucket, key))
+    }
+
+    /// Drops the key's cached copy before a write-through publish, so a GET during the write
+    /// cannot serve or refill the previous version. Writeback keeps its cache file as the only
+    /// copy until flush, so it is left alone.
+    pub async fn discard_cached_object(&self, bucket: &str, key: &str) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        if !cache.writeback() {
+            cache.discard_entry(bucket, key).await;
+        }
+    }
+
+    /// Records a committed write in the cache. Writeback marks the file dirty for the next flush;
+    /// write-through replaces the cached copy. A failed populate only costs a future cache miss.
     pub async fn complete_object_write(
         &self,
         bucket: &str,
         key: &str,
         final_path: &Path,
         size: u64,
-    ) -> Result<(), StorageError> {
+    ) {
         let Some(cache) = &self.cache else {
-            return Ok(());
+            return;
         };
         if cache.writeback() {
             cache.mark_dirty(bucket, key, size).await;
-            return Ok(());
+            return;
         }
         if final_path.starts_with(&self.buckets_dir) {
-            cache
+            cache.discard_entry(bucket, key).await;
+            if let Err(error) = cache
                 .populate_from_data(bucket, key, final_path, size)
-                .await?;
+                .await
+            {
+                tracing::warn!(bucket, key, "cache populate after write failed: {error}");
+            }
         }
-        Ok(())
     }
 
     /// Locates the payload file and returns it with its length on disk.
@@ -198,9 +223,9 @@ impl BlobStorage {
                     return Ok((cache_path, m.len()));
                 }
                 Ok(_) => {
-                    // Partial/stale cache file from an interrupted write — drop and fall back.
-                    let _ = fs::remove_file(&cache_path).await;
-                    cache.remove_entry(bucket, key).await;
+                    // Partial/stale cache file from an interrupted write. Dirty and publishing
+                    // files may hold the only copy of their bytes, so they are kept.
+                    cache.discard_stale_entry(bucket, key).await;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     cache.remove_entry(bucket, key).await;
@@ -1386,13 +1411,18 @@ async fn move_previous_aside(
     backup_path: PathBuf,
 ) -> Result<Option<TempPathGuard>, StorageError> {
     match fs::hard_link(final_path, &backup_path).await {
-        Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => {
-            fs::rename(final_path, &backup_path).await?;
-            Ok(Some(TempPathGuard::new(backup_path)))
-        }
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => fs::rename(final_path, &backup_path).await?,
     }
+    // The temp sweep removes stale temp files by mtime. A hard-linked backup shares the previous
+    // file's inode, whose mtime is old, so stamp it now while the backup is in use.
+    fs::File::open(&backup_path)
+        .await?
+        .into_std()
+        .await
+        .set_modified(std::time::SystemTime::now())?;
+    Ok(Some(TempPathGuard::new(backup_path)))
 }
 
 /// Copy `reader` into `writer` using a fixed-size buffer (never the whole object).

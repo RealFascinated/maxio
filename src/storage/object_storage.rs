@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
+use tokio_util::task::TaskTracker;
 
 use super::blob::{
     BlobStorage, TempPathGuard, publish_file_over_previous, validate_key, validate_upload_id,
@@ -19,6 +23,9 @@ use super::{
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
 const LIFECYCLE_SWEEP_BATCH: i64 = 500;
+/// How long a failed row write is re-checked before the file swap is undone.
+const LOST_REPLY_WINDOW: Duration = Duration::from_secs(2);
+const LOST_REPLY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
@@ -83,6 +90,57 @@ impl KeyLocks {
     }
 }
 
+/// Settles a row write that returned an error. The reply may have been lost after the row
+/// committed, so `read_back` re-reads the row: if it shows this write, the write counts as
+/// committed. Failed reads are retried within `LOST_REPLY_WINDOW`. If the row still cannot be read,
+/// or does not show this write, the original error is returned so the caller restores the
+/// previous file.
+async fn settle_failed_write<Read, ReadFuture>(
+    operation: &str,
+    error: StorageError,
+    read_back: Read,
+) -> Result<(), StorageError>
+where
+    Read: Fn() -> ReadFuture,
+    ReadFuture: Future<Output = Result<bool, StorageError>> + Send,
+{
+    let deadline = tokio::time::Instant::now() + LOST_REPLY_WINDOW;
+    loop {
+        match read_back().await {
+            Ok(true) => {
+                tracing::warn!(
+                    "{operation} failed but its row was written; treating it as committed: {error}"
+                );
+                return Ok(());
+            }
+            Ok(false) => return Err(error),
+            Err(read_error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(
+                        "{operation} failed and its row could not be read back; restoring the previous file: {read_error}"
+                    );
+                    return Err(error);
+                }
+                tokio::time::sleep(LOST_REPLY_RETRY_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// Whether a re-read row is the one a write recorded. A missing row means the write did not land.
+fn is_same_write(
+    read: Result<ObjectMeta, StorageError>,
+    written: &ObjectMeta,
+) -> Result<bool, StorageError> {
+    match read {
+        Ok(row) => Ok(row.etag == written.etag
+            && row.last_modified == written.last_modified
+            && row.version_id == written.version_id),
+        Err(StorageError::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub struct ObjectStorage {
     pub(super) blobs: Arc<BlobStorage>,
     pub(super) meta: Arc<dyn MetadataStore>,
@@ -95,6 +153,9 @@ pub struct ObjectStorage {
     /// Keyed by upload id and part number. Serializes swaps of the same part, so two re-uploads of
     /// one part cannot interleave their file and row writes.
     part_locks: Arc<KeyLocks>,
+    /// Publish tasks run detached from their requests; shutdown waits for them before the cache is
+    /// flushed.
+    publish_tasks: TaskTracker,
     metrics: Option<Arc<MetricsRegistry>>,
 }
 
@@ -106,6 +167,7 @@ impl ObjectStorage {
             key_locks: Arc::new(KeyLocks::new()),
             upload_locks: Arc::new(KeyLocks::new()),
             part_locks: Arc::new(KeyLocks::new()),
+            publish_tasks: TaskTracker::new(),
             metrics: None,
         }
     }
@@ -154,49 +216,67 @@ impl ObjectStorage {
         let metrics = self.metrics.clone();
         let bucket_owned = bucket.to_string();
         let key_owned = key.to_string();
-        tokio::spawn(async move {
-            let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
-            let started = crate::perf::start();
-            let published = publish_file_over_previous(
-                TempPathGuard::new(written.tmp_path),
-                written.final_path.clone(),
-                backup_path,
-            )
-            .await?;
-            if let Some(ref m) = metrics {
-                m.record_drive_write_op();
-            }
-            meta.upsert_object(&bucket_owned, &object_meta, put_ctx.as_ref())
+        self.publish_tasks
+            .spawn(async move {
+                let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
+                // Pinned until the end of this task: the cache file must survive the row write and
+                // the version archive, which both read it.
+                let _pin = blobs.pin_cached_object(&bucket_owned, &key_owned);
+                let started = crate::perf::start();
+                blobs.discard_cached_object(&bucket_owned, &key_owned).await;
+                let published = publish_file_over_previous(
+                    TempPathGuard::new(written.tmp_path),
+                    written.final_path.clone(),
+                    backup_path,
+                )
                 .await?;
-            published.commit();
-            blobs
-                .complete_object_write(&bucket_owned, &key_owned, &written.final_path, size)
+                if let Some(ref m) = metrics {
+                    m.record_drive_write_op();
+                }
+                if let Err(error) = meta
+                    .upsert_object(&bucket_owned, &object_meta, put_ctx.as_ref())
+                    .await
+                {
+                    settle_failed_write("upsert_object", error, || {
+                    let meta = Arc::clone(&meta);
+                    let bucket = bucket_owned.clone();
+                    let key = key_owned.clone();
+                    let written = object_meta.clone();
+                    async move {
+                        is_same_write(meta.get_object_meta(&bucket, &key).await, &written)
+                    }
+                })
                 .await?;
-            crate::perf::done_detail("storage_publish_object", started, &bucket_owned);
-
-            if versioned {
-                meta.insert_version(&bucket_owned, &object_meta).await?;
+                }
+                published.commit();
                 blobs
-                    .archive_version(
-                        &bucket_owned,
-                        &key_owned,
-                        object_meta.version_id.as_ref().unwrap(),
-                        &written.final_path,
-                    )
-                    .await?;
-            }
+                    .complete_object_write(&bucket_owned, &key_owned, &written.final_path, size)
+                    .await;
+                crate::perf::done_detail("storage_publish_object", started, &bucket_owned);
 
-            Ok(PutResult {
-                size: written.size,
-                etag: object_meta.etag.clone(),
-                last_modified: object_meta.last_modified.clone(),
-                version_id: object_meta.version_id.take(),
-                checksum_algorithm: written.checksum_algorithm,
-                checksum_value: written.checksum_value,
+                if versioned {
+                    meta.insert_version(&bucket_owned, &object_meta).await?;
+                    blobs
+                        .archive_version(
+                            &bucket_owned,
+                            &key_owned,
+                            object_meta.version_id.as_ref().unwrap(),
+                            &written.final_path,
+                        )
+                        .await?;
+                }
+
+                Ok(PutResult {
+                    size: written.size,
+                    etag: object_meta.etag.clone(),
+                    last_modified: object_meta.last_modified.clone(),
+                    version_id: object_meta.version_id.take(),
+                    checksum_algorithm: written.checksum_algorithm,
+                    checksum_value: written.checksum_value,
+                })
             })
-        })
-        .await
-        .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
+            .await
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
     }
 
     async fn sync_current_blobs_after_version_change(
@@ -611,17 +691,38 @@ impl ObjectStorage {
         let committed_part = part.clone();
         // Runs in its own task so a dropped request cannot stop the swap between the rename and
         // the row write.
-        tokio::spawn(async move {
-            let _upload_guard = upload_locks.read(&bucket_owned, &upload_id_owned).await;
-            let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
-            meta.get_multipart_upload(&upload_id_owned).await?;
-            let published = publish_file_over_previous(staged.temp, part_path, backup_path).await?;
-            meta.upsert_part(&upload_id_owned, &committed_part).await?;
-            published.commit();
-            Ok::<(), StorageError>(())
-        })
-        .await
-        .map_err(|error| StorageError::Io(std::io::Error::other(error)))??;
+        self.publish_tasks
+            .spawn(async move {
+                let _upload_guard = upload_locks.read(&bucket_owned, &upload_id_owned).await;
+                let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
+                meta.get_multipart_upload(&upload_id_owned).await?;
+                let published =
+                    publish_file_over_previous(staged.temp, part_path, backup_path).await?;
+                if let Err(error) = meta.upsert_part(&upload_id_owned, &committed_part).await {
+                    settle_failed_write("upsert_part", error, || {
+                        let meta = Arc::clone(&meta);
+                        let upload_id = upload_id_owned.clone();
+                        let written = committed_part.clone();
+                        async move {
+                            match meta
+                                .get_part_uncached(&upload_id, written.part_number)
+                                .await
+                            {
+                                Ok(Some(row)) => Ok(row.etag == written.etag
+                                    && row.size == written.size
+                                    && row.last_modified == written.last_modified),
+                                Ok(None) => Ok(false),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    })
+                    .await?;
+                }
+                published.commit();
+                Ok::<(), StorageError>(())
+            })
+            .await
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))??;
 
         Ok(part)
     }
@@ -1336,6 +1437,19 @@ impl Storage for ObjectStorage {
             .await
     }
 
+    async fn drain_publish_tasks(&self, timeout: Duration) {
+        self.publish_tasks.close();
+        if tokio::time::timeout(timeout, self.publish_tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "shutdown: publish tasks still running after {}s",
+                timeout.as_secs()
+            );
+        }
+    }
+
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64) {
         let stale_before = chrono::Utc::now() - stale_after;
         let uploads_removed = self
@@ -1450,5 +1564,45 @@ impl Storage for ObjectStorage {
         }
 
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod settle_failed_write_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn lost_reply_error() -> StorageError {
+        StorageError::InvalidKey("reply lost".into())
+    }
+
+    #[tokio::test]
+    async fn lost_reply_for_a_committed_row_counts_as_committed() {
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || async {
+            Ok::<bool, StorageError>(true)
+        })
+        .await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn failed_write_whose_row_is_not_this_write_is_an_error() {
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || async {
+            Ok::<bool, StorageError>(false)
+        })
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn unreadable_row_is_retried_then_restored() {
+        let attempts = AtomicU32::new(0);
+        let result = settle_failed_write("upsert_object", lost_reply_error(), || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            async { Err::<bool, StorageError>(StorageError::InvalidKey("read failed".into())) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(attempts.load(Ordering::Relaxed) > 1, "read was not retried");
     }
 }
