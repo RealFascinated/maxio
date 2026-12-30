@@ -74,17 +74,21 @@ async fn put_key(base_url: &str, bucket: &str, key: &str) {
     );
 }
 
-/// Expected `(files, common prefixes)` for a delimiter of `/` over `keys` (already sorted).
-fn expected_delimited(keys: &[String], prefix: &str) -> (Vec<String>, Vec<String>) {
+/// Expected `(files, common prefixes)` for `delimiter` under `prefix` over `keys` (already sorted).
+fn expected_delimited(
+    keys: &[String],
+    prefix: &str,
+    delimiter: &str,
+) -> (Vec<String>, Vec<String>) {
     let mut files = Vec::new();
     let mut prefixes = BTreeSet::new();
     for key in keys.iter().filter(|key| key.starts_with(prefix)) {
         let rest = &key[prefix.len()..];
-        match rest.find('/') {
+        match rest.find(delimiter) {
             _ if rest.is_empty() => {}
             None => files.push(key.clone()),
             Some(position) => {
-                prefixes.insert(key[..prefix.len() + position + 1].to_string());
+                prefixes.insert(key[..prefix.len() + position + delimiter.len()].to_string());
             }
         }
     }
@@ -167,7 +171,7 @@ async fn test_list_v2_pages_return_every_key_in_byte_order() {
     let bucket = "listing-v2-bucket";
     let keys = fixture_keys();
     put_keys(&base_url, bucket, &keys).await;
-    let (expected_files, expected_prefixes) = expected_delimited(&keys, "");
+    let (expected_files, expected_prefixes) = expected_delimited(&keys, "", "/");
 
     for max_keys in PAGE_SIZES {
         let (flat_keys, flat_prefixes) = list_all_v2(&base_url, bucket, "", max_keys).await;
@@ -192,7 +196,7 @@ async fn test_list_v1_pages_return_every_key_in_byte_order() {
     let bucket = "listing-v1-bucket";
     let keys = fixture_keys();
     put_keys(&base_url, bucket, &keys).await;
-    let (expected_files, expected_prefixes) = expected_delimited(&keys, "");
+    let (expected_files, expected_prefixes) = expected_delimited(&keys, "", "/");
 
     for max_keys in PAGE_SIZES {
         let (flat_keys, _) = list_all_v1(&base_url, bucket, "", max_keys).await;
@@ -242,7 +246,7 @@ async fn test_list_prefix_filters_match_literal_prefix() {
         let (flat_keys, _) = list_all_v2(&base_url, bucket, &query, 7).await;
         assert_eq!(flat_keys, expected, "prefix {prefix:?}");
 
-        let (expected_files, expected_prefixes) = expected_delimited(&keys, prefix);
+        let (expected_files, expected_prefixes) = expected_delimited(&keys, prefix, "/");
         let delimited_query = format!("{query}&delimiter=%2F");
         let (files, prefixes) = list_all_v2(&base_url, bucket, &delimited_query, 7).await;
         assert_eq!(files, expected_files, "delimited files, prefix {prefix:?}");
@@ -348,5 +352,203 @@ async fn test_console_search_ignores_case_of_accented_letters() {
             .map(|file| file["key"].as_str().unwrap())
             .collect();
         assert_eq!(found, ["Été.txt"], "sort={sort}");
+    }
+}
+
+/// Lists every page of the console object listing, following `nextContinuationToken`.
+async fn console_list_all(
+    base_url: &str,
+    session: &str,
+    bucket: &str,
+    query: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut prefixes = Vec::new();
+    let mut token: Option<String> = None;
+    loop {
+        let mut url = format!("{base_url}/api/buckets/{bucket}/objects?{query}");
+        if let Some(token) = &token {
+            url.push_str(&format!("&start_after={}", url_encode_query_value(token)));
+        }
+        let body: serde_json::Value = client()
+            .get(url)
+            .header("cookie", format!("maxio_session={session}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        files.extend(
+            body["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["key"].as_str().unwrap().to_string()),
+        );
+        prefixes.extend(
+            body["prefixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|prefix| prefix.as_str().unwrap().to_string()),
+        );
+        match body["nextContinuationToken"].as_str() {
+            Some(next) => token = Some(next.to_string()),
+            None => return (files, prefixes),
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_list_v2_start_after_inside_folder_lists_remaining_keys() {
+    let base_url = start_server().await;
+    let bucket = "listing-start-after-bucket";
+    let keys = fixture_keys();
+    put_keys(&base_url, bucket, &keys).await;
+
+    for start_after in [
+        "big/item-0200.dat",
+        "big/",
+        "big/item-0449.dat",
+        "folder/sub/",
+        "a",
+    ] {
+        let remaining: Vec<String> = keys
+            .iter()
+            .filter(|key| key.as_str() > start_after)
+            .cloned()
+            .collect();
+        let (expected_files, expected_prefixes) = expected_delimited(&remaining, "", "/");
+        let query = format!(
+            "&delimiter=%2F&start-after={}",
+            url_encode_query_value(start_after)
+        );
+        for max_keys in PAGE_SIZES {
+            let (files, prefixes) = list_all_v2(&base_url, bucket, &query, max_keys).await;
+            assert_eq!(
+                files, expected_files,
+                "files after {start_after:?}, max-keys={max_keys}"
+            );
+            assert_eq!(
+                prefixes, expected_prefixes,
+                "prefixes after {start_after:?}, max-keys={max_keys}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_list_v2_multi_character_delimiter_lists_every_entry_once() {
+    let base_url = start_server().await;
+    let bucket = "listing-delimiter-bucket";
+    let mut keys: Vec<String> = [
+        "a::b::c",
+        "a::b::d",
+        "a::x",
+        "a::",
+        "a:b",
+        "a:::z",
+        "ab::c",
+        "x::y::z::w",
+        "x::y",
+        "::",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect();
+    for number in 0..260 {
+        keys.push(format!("a::b::bulk-{number:03}"));
+    }
+    keys.sort();
+    put_keys(&base_url, bucket, &keys).await;
+
+    for prefix in ["", "a::", "a:"] {
+        let (expected_files, expected_prefixes) = expected_delimited(&keys, prefix, "::");
+        let query = format!(
+            "&prefix={}&delimiter=%3A%3A",
+            url_encode_query_value(prefix)
+        );
+        for max_keys in PAGE_SIZES {
+            let (files, prefixes) = list_all_v2(&base_url, bucket, &query, max_keys).await;
+            assert_eq!(
+                files, expected_files,
+                "files, prefix {prefix:?}, max-keys={max_keys}"
+            );
+            assert_eq!(
+                prefixes, expected_prefixes,
+                "prefixes, prefix {prefix:?}, max-keys={max_keys}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_console_search_lists_folders_with_matching_keys() {
+    let base_url = start_server().await;
+    let bucket = "listing-search-folders-bucket";
+    let keys = fixture_keys();
+    put_keys(&base_url, bucket, &keys).await;
+    let session = console_login(&base_url).await;
+
+    for search in ["sub", "item-04", "alpha"] {
+        let matching: Vec<String> = keys
+            .iter()
+            .filter(|key| key.to_lowercase().contains(search))
+            .cloned()
+            .collect();
+        let (expected_files, expected_prefixes) = expected_delimited(&matching, "", "/");
+        for max_keys in [1, 7, 200] {
+            let query = format!("delimiter=%2F&sort=name&max_keys={max_keys}&q={search}");
+            let (files, prefixes) = console_list_all(&base_url, &session, bucket, &query).await;
+            assert_eq!(
+                files, expected_files,
+                "files, search {search:?}, max-keys={max_keys}"
+            );
+            assert_eq!(
+                prefixes, expected_prefixes,
+                "prefixes, search {search:?}, max-keys={max_keys}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_console_listing_lists_every_entry_for_each_sort() {
+    let base_url = start_server().await;
+    let bucket = "listing-console-sorts-bucket";
+    let keys = fixture_keys();
+    put_keys(&base_url, bucket, &keys).await;
+    let session = console_login(&base_url).await;
+
+    for prefix in ["", "folder/", "big/"] {
+        let (mut expected_files, expected_prefixes) = expected_delimited(&keys, prefix, "/");
+        expected_files.sort();
+        for sort_and_order in [
+            "sort=name",
+            "sort=name&order=desc",
+            "sort=size",
+            "sort=modified&order=desc",
+            "sort=type",
+        ] {
+            for max_keys in [1, 7, 200] {
+                let query = format!(
+                    "delimiter=%2F&prefix={}&{sort_and_order}&max_keys={max_keys}",
+                    url_encode_query_value(prefix)
+                );
+                let (mut files, mut prefixes) =
+                    console_list_all(&base_url, &session, bucket, &query).await;
+                files.sort();
+                prefixes.sort();
+                assert_eq!(
+                    files, expected_files,
+                    "files, prefix {prefix:?}, {sort_and_order}, max-keys={max_keys}"
+                );
+                assert_eq!(
+                    prefixes, expected_prefixes,
+                    "prefixes, prefix {prefix:?}, {sort_and_order}, max-keys={max_keys}"
+                );
+            }
+        }
     }
 }
