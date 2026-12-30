@@ -11,7 +11,7 @@ fn parse_delete_objects_xml_reads_version_id() {
   <Object><Key>a.txt</Key><VersionId>vid-1</VersionId></Object>
   <Object><Key>b.txt</Key></Object>
 </Delete>"#;
-    let objects = parse_delete_objects_xml(xml).unwrap();
+    let objects = parse_delete_objects_xml(xml).unwrap().objects;
     assert_eq!(objects.len(), 2);
     assert_eq!(objects[0].key, "a.txt");
     assert_eq!(objects[0].version_id.as_deref(), Some("vid-1"));
@@ -28,21 +28,21 @@ fn parse_delete_objects_xml_rejects_bare_keys() {
 #[test]
 fn parse_delete_objects_xml_treats_empty_version_id_as_absent() {
     let xml = br#"<Delete><Object><Key>a.txt</Key><VersionId></VersionId></Object></Delete>"#;
-    let objects = parse_delete_objects_xml(xml).unwrap();
+    let objects = parse_delete_objects_xml(xml).unwrap().objects;
     assert!(objects[0].version_id.is_none());
 }
 
 #[test]
 fn parse_delete_objects_xml_does_not_trim_keys() {
     let xml = br#"<Delete><Object><Key> a </Key></Object></Delete>"#;
-    let objects = parse_delete_objects_xml(xml).unwrap();
+    let objects = parse_delete_objects_xml(xml).unwrap().objects;
     assert_eq!(objects[0].key, " a ");
 }
 
 #[test]
 fn parse_delete_objects_xml_accepts_interleaved_elements() {
     let xml = br#"<Delete><Object><Key>a.txt</Key></Object><Quiet>true</Quiet><Object><Key>b.txt</Key></Object></Delete>"#;
-    let objects = parse_delete_objects_xml(xml).unwrap();
+    let objects = parse_delete_objects_xml(xml).unwrap().objects;
     assert_eq!(objects.len(), 2);
     assert_eq!(objects[1].key, "b.txt");
 }

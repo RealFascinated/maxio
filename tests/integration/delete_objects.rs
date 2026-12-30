@@ -336,3 +336,246 @@ async fn test_delete_objects_batch_reports_a_null_delete_marker() {
         "{xml}"
     );
 }
+
+/// Creates an IAM user with one inline policy and returns its (access key, secret key).
+async fn create_user_with_policy(base_url: &str, user: &str, policy: &str) -> (String, String) {
+    assert_eq!(
+        iam_action(base_url, &[("Action", "CreateUser"), ("UserName", user)])
+            .await
+            .status(),
+        200
+    );
+    let key_resp = iam_action(
+        base_url,
+        &[("Action", "CreateAccessKey"), ("UserName", user)],
+    )
+    .await;
+    let key_body = key_resp.text().await.unwrap();
+    let access_key = extract_xml_tag(&key_body, "AccessKeyId").unwrap();
+    let secret_key = extract_xml_tag(&key_body, "SecretAccessKey").unwrap();
+    assert_eq!(
+        iam_action(
+            base_url,
+            &[
+                ("Action", "PutUserPolicy"),
+                ("UserName", user),
+                ("PolicyName", "delete-objects"),
+                ("PolicyDocument", policy),
+            ],
+        )
+        .await
+        .status(),
+        200
+    );
+    (access_key, secret_key)
+}
+
+fn delete_body(keys: &[&str], quiet: bool) -> String {
+    let objects: String = keys
+        .iter()
+        .map(|key| format!("<Object><Key>{key}</Key></Object>"))
+        .collect();
+    let quiet_xml = if quiet { "<Quiet>true</Quiet>" } else { "" };
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?><Delete>{quiet_xml}{objects}</Delete>"#)
+}
+
+async fn put_bucket_objects(base_url: &str, bucket: &str, keys: &[&str]) {
+    assert_eq!(
+        s3_request("PUT", &format!("{base_url}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    for key in keys {
+        assert_eq!(
+            s3_request(
+                "PUT",
+                &format!("{base_url}/{bucket}/{key}"),
+                b"data".to_vec()
+            )
+            .await
+            .status(),
+            200
+        );
+    }
+}
+
+async fn object_exists(base_url: &str, bucket: &str, key: &str) -> bool {
+    s3_request("HEAD", &format!("{base_url}/{bucket}/{key}"), vec![])
+        .await
+        .status()
+        == 200
+}
+
+#[tokio::test]
+async fn test_delete_objects_explicit_deny_keeps_denied_key() {
+    let base_url = start_server().await;
+    let bucket = "carve-bucket";
+    put_bucket_objects(&base_url, bucket, &["a.txt", "secret/key.txt", "b.txt"]).await;
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[
+            {{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/*"}},
+            {{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/secret/*"}}]}}"#
+    );
+    let (access_key, secret_key) = create_user_with_policy(&base_url, "carver", &policy).await;
+
+    let response = s3_request_as(
+        "POST",
+        &format!("{base_url}/{bucket}?delete"),
+        delete_body(&["a.txt", "secret/key.txt", "b.txt"], false).into_bytes(),
+        &access_key,
+        &secret_key,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let xml = response.text().await.unwrap();
+    assert!(
+        xml.contains("<Error><Key>secret/key.txt</Key><Code>AccessDenied</Code>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<Deleted><Key>a.txt</Key>"), "{xml}");
+    assert!(xml.contains("<Deleted><Key>b.txt</Key>"), "{xml}");
+
+    assert!(!object_exists(&base_url, bucket, "a.txt").await);
+    assert!(!object_exists(&base_url, bucket, "b.txt").await);
+    assert!(object_exists(&base_url, bucket, "secret/key.txt").await);
+}
+
+#[tokio::test]
+async fn test_delete_objects_allow_on_prefix_only_denies_outside_prefix() {
+    let base_url = start_server().await;
+    let bucket = "prefix-bucket";
+    put_bucket_objects(&base_url, bucket, &["logs/a.txt", "outside.txt"]).await;
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[
+            {{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/logs/*"}}]}}"#
+    );
+    let (access_key, secret_key) = create_user_with_policy(&base_url, "logger", &policy).await;
+
+    let response = s3_request_as(
+        "POST",
+        &format!("{base_url}/{bucket}?delete"),
+        delete_body(&["logs/a.txt", "outside.txt"], false).into_bytes(),
+        &access_key,
+        &secret_key,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let xml = response.text().await.unwrap();
+    assert!(xml.contains("<Deleted><Key>logs/a.txt</Key>"), "{xml}");
+    assert!(
+        xml.contains("<Error><Key>outside.txt</Key><Code>AccessDenied</Code>"),
+        "{xml}"
+    );
+
+    assert!(!object_exists(&base_url, bucket, "logs/a.txt").await);
+    assert!(object_exists(&base_url, bucket, "outside.txt").await);
+}
+
+#[tokio::test]
+async fn test_delete_objects_quiet_returns_only_errors() {
+    let base_url = start_server().await;
+    let bucket = "quiet-bucket";
+    put_bucket_objects(&base_url, bucket, &["logs/a.txt", "outside.txt"]).await;
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[
+            {{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/logs/*"}}]}}"#
+    );
+    let (access_key, secret_key) = create_user_with_policy(&base_url, "quiet-user", &policy).await;
+
+    let response = s3_request_as(
+        "POST",
+        &format!("{base_url}/{bucket}?delete"),
+        delete_body(&["logs/a.txt", "outside.txt"], true).into_bytes(),
+        &access_key,
+        &secret_key,
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let xml = response.text().await.unwrap();
+    assert!(!xml.contains("<Deleted>"), "{xml}");
+    assert!(
+        xml.contains("<Error><Key>outside.txt</Key><Code>AccessDenied</Code>"),
+        "{xml}"
+    );
+    assert!(!object_exists(&base_url, bucket, "logs/a.txt").await);
+}
+
+#[tokio::test]
+async fn test_delete_objects_root_ignores_bucket_deny() {
+    let base_url = start_server().await;
+    let bucket = "root-bucket";
+    put_bucket_objects(&base_url, bucket, &["a.txt", "secret/key.txt"]).await;
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[
+            {{"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/*"}}]}}"#
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{base_url}/{bucket}?policy"),
+            policy.into_bytes()
+        )
+        .await
+        .status(),
+        204
+    );
+
+    let response = s3_request(
+        "POST",
+        &format!("{base_url}/{bucket}?delete"),
+        delete_body(&["a.txt", "secret/key.txt"], false).into_bytes(),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let xml = response.text().await.unwrap();
+    assert!(!xml.contains("<Error>"), "{xml}");
+    assert!(!object_exists(&base_url, bucket, "a.txt").await);
+    assert!(!object_exists(&base_url, bucket, "secret/key.txt").await);
+}
+
+#[tokio::test]
+async fn test_delete_objects_anonymous_refused_like_single_delete() {
+    let base_url = start_server().await;
+    let bucket = "anon-bucket";
+    put_bucket_objects(&base_url, bucket, &["open/a.txt", "closed.txt"]).await;
+
+    let policy = format!(
+        r#"{{"Version":"2012-10-17","Statement":[
+            {{"Effect":"Allow","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::{bucket}/open/*"}}]}}"#
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{base_url}/{bucket}?policy"),
+            policy.into_bytes()
+        )
+        .await
+        .status(),
+        204
+    );
+
+    // The auth middleware refuses anonymous non-GET requests before the handler, so the batch
+    // route is refused exactly as single DELETE is.
+    let single = client()
+        .delete(format!("{base_url}/{bucket}/open/a.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single.status(), 403);
+
+    let batch = client()
+        .post(format!("{base_url}/{bucket}?delete"))
+        .body(delete_body(&["open/a.txt", "closed.txt"], false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), 403);
+
+    assert!(object_exists(&base_url, bucket, "open/a.txt").await);
+    assert!(object_exists(&base_url, bucket, "closed.txt").await);
+}

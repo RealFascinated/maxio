@@ -135,7 +135,7 @@ pub async fn filter_buckets_by_access(
     Ok(out)
 }
 
-async fn identity_policies(
+pub async fn identity_policies(
     state: &AppState,
     principal: &Principal,
 ) -> Result<Arc<Vec<PolicyDocument>>, StorageError> {
@@ -164,8 +164,12 @@ fn allowed(
     ) {
         AuthDecision::Allow => true,
         AuthDecision::Deny => false,
-        AuthDecision::NoMatch => acl
-            .zip(action_to_acl_permission(action))
-            .is_some_and(|(acl, permission)| acl_allows(acl, principal, permission)),
+        AuthDecision::NoMatch => acl_grants(acl, principal, action),
     }
+}
+
+/// Whether `acl` grants `principal` the ACL permission that `action` maps to.
+pub fn acl_grants(acl: Option<&Acl>, principal: &Principal, action: &str) -> bool {
+    acl.zip(action_to_acl_permission(action))
+        .is_some_and(|(acl, permission)| acl_allows(acl, principal, permission))
 }
