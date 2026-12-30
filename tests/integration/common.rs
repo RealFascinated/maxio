@@ -218,6 +218,65 @@ pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
     (handle, storage)
 }
 
+/// Like `start_server`, with the write-back object cache on. Returns the cache directory too,
+/// so tests can check temp payloads left in the cache as well as in the data directory.
+pub async fn start_server_with_writeback_cache() -> (ServerHandle, String) {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
+    let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    maxio::db::run_migrations(&database_url).await.unwrap();
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let meta: Arc<dyn MetadataStore> = Arc::new(PgMetadataStore::new(
+        Arc::new(pool),
+        maxio::config::MemoryCacheLimits::default(),
+    ));
+    let cache = maxio::storage::cache::CacheLayer::new(
+        &cache_dir,
+        std::path::PathBuf::from(&data_dir).join("buckets"),
+        1024 * 1024 * 1024,
+        true,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    let blobs = BlobStorage::new(&data_dir)
+        .await
+        .unwrap()
+        .with_cache(Arc::new(cache));
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
+
+    let mut config = test_config(data_dir.clone(), database_url, "");
+    config.cache_dir = Some(cache_dir.clone());
+    config.cache_writeback = true;
+    let state = test_app_state(storage, Arc::new(config)).await;
+
+    let app = server::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let handle = ServerHandle {
+        url: format!("http://{}", addr),
+        data_dir,
+        _keep_alive: TestKeepAlive {
+            _dir: tmp,
+            _postgres: postgres,
+        },
+    };
+    (handle, cache_dir)
+}
+
 pub async fn start_server_with_metrics_token() -> ServerHandle {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
@@ -636,6 +695,32 @@ pub async fn s3_put_chunked(url: &str, data: &[u8]) -> reqwest::Response {
 
 /// Build a PUT with STREAMING-UNSIGNED-PAYLOAD-TRAILER (mcli --checksum format).
 pub async fn s3_put_chunked_trailer(url: &str, data: &[u8], trailer: &str) -> reqwest::Response {
+    let mut chunked_body = Vec::new();
+    chunked_body.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+    chunked_body.extend_from_slice(data);
+    chunked_body.extend_from_slice(b"\r\n");
+    chunked_body.extend_from_slice(b"0\r\n");
+    chunked_body.extend_from_slice(format!("{trailer}\r\n").as_bytes());
+    chunked_body.extend_from_slice(b"\r\n");
+    s3_put_aws_chunked_raw(
+        url,
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        Some(trailer),
+        data.len(),
+        chunked_body,
+    )
+    .await
+}
+
+/// PUTs `body` exactly as given, signed with the streaming `payload_hash`. `trailer_header`
+/// becomes the `x-amz-trailer` header when set; `decoded_length` is the declared payload size.
+pub async fn s3_put_aws_chunked_raw(
+    url: &str,
+    payload_hash: &str,
+    trailer_header: Option<&str>,
+    decoded_length: usize,
+    body: Vec<u8>,
+) -> reqwest::Response {
     let parsed = reqwest::Url::parse(url).unwrap();
     let host = parsed.host_str().unwrap();
     let port = parsed.port().unwrap();
@@ -646,8 +731,6 @@ pub async fn s3_put_chunked_trailer(url: &str, data: &[u8], trailer: &str) -> re
     let now = chrono::Utc::now();
     let date_stamp = now.format("%Y%m%d").to_string();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-
-    let payload_hash = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
     let mut sign_headers = vec![
         ("content-encoding".to_string(), "aws-chunked".to_string()),
@@ -660,10 +743,12 @@ pub async fn s3_put_chunked_trailer(url: &str, data: &[u8], trailer: &str) -> re
         ("x-amz-date".to_string(), amz_date.clone()),
         (
             "x-amz-decoded-content-length".to_string(),
-            data.len().to_string(),
+            decoded_length.to_string(),
         ),
-        ("x-amz-trailer".to_string(), trailer.to_string()),
     ];
+    if let Some(value) = trailer_header {
+        sign_headers.push(("x-amz-trailer".to_string(), value.to_string()));
+    }
     sign_headers.sort_by(|a, b| a.0.cmp(&b.0));
 
     let signed_headers: Vec<&str> = sign_headers.iter().map(|(k, _)| k.as_str()).collect();
@@ -710,28 +795,19 @@ pub async fn s3_put_chunked_trailer(url: &str, data: &[u8], trailer: &str) -> re
         ACCESS_KEY, scope, signed_headers_str, seed_signature
     );
 
-    let mut chunked_body = Vec::new();
-    chunked_body.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
-    chunked_body.extend_from_slice(data);
-    chunked_body.extend_from_slice(b"\r\n");
-    chunked_body.extend_from_slice(b"0\r\n");
-    chunked_body.extend_from_slice(format!("{trailer}\r\n").as_bytes());
-    chunked_body.extend_from_slice(b"\r\n");
-
-    client()
+    let mut request = client()
         .put(url)
         .header("host", &host_header)
         .header("x-amz-date", &amz_date)
         .header("x-amz-content-sha256", payload_hash)
-        .header("x-amz-decoded-content-length", data.len().to_string())
+        .header("x-amz-decoded-content-length", decoded_length.to_string())
         .header("content-encoding", "aws-chunked")
-        .header("x-amz-trailer", trailer)
         .header("authorization", &auth)
-        .header("content-type", "application/octet-stream")
-        .body(chunked_body)
-        .send()
-        .await
-        .unwrap()
+        .header("content-type", "application/octet-stream");
+    if let Some(value) = trailer_header {
+        request = request.header("x-amz-trailer", value);
+    }
+    request.body(body).send().await.unwrap()
 }
 
 pub async fn s3_request_as(
@@ -832,4 +908,116 @@ pub fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
     let from = body.find(&start)? + start.len();
     let to = body[from..].find(&end)? + from;
     Some(body[from..to].to_string())
+}
+
+/// Content-MD5 that never matches a real payload, for rejected-upload tests.
+pub const WRONG_CONTENT_MD5: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+/// Counts `.maxio-tmp-*` files left anywhere under `directory`.
+pub fn count_leftover_temp_files(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                count_leftover_temp_files(&path)
+            } else {
+                usize::from(
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".maxio-tmp-"),
+                )
+            }
+        })
+        .sum()
+}
+
+/// Creates `bucket` (versioned when asked), stores `original` at `key`, and returns its ETag.
+pub async fn seed_existing_object(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+    original: &[u8],
+    versioned: bool,
+) -> String {
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    if versioned {
+        let enable = s3_request(
+            "PUT",
+            &format!("{}/{bucket}?versioning", base_url),
+            br#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#.to_vec(),
+        )
+        .await;
+        assert_eq!(enable.status(), 200);
+    }
+    let put = s3_request(
+        "PUT",
+        &format!("{}/{bucket}/{key}", base_url),
+        original.to_vec(),
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+    put.headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The object an overwrite test seeds before sending the rejected upload.
+#[derive(Clone, Copy)]
+pub struct ExistingObject<'a> {
+    pub base_url: &'a str,
+    pub data_dir: &'a str,
+    pub bucket: &'a str,
+    pub key: &'a str,
+    pub original: &'a [u8],
+    pub etag: &'a str,
+    pub versioned: bool,
+}
+
+/// Asserts a rejected overwrite left the original object, its ETag, and (when versioned) its
+/// version history untouched, and left no temp payload behind.
+pub async fn assert_rejected_overwrite_keeps_existing_object(
+    existing: ExistingObject<'_>,
+    rejected_put: reqwest::Response,
+    expected_error_code: &str,
+) {
+    let ExistingObject {
+        base_url,
+        data_dir,
+        bucket,
+        key,
+        original,
+        etag: original_etag,
+        versioned,
+    } = existing;
+    assert_eq!(rejected_put.status(), 400);
+    let body = rejected_put.text().await.unwrap();
+    assert!(body.contains(expected_error_code), "{}", body);
+
+    let get = s3_request("GET", &format!("{}/{bucket}/{key}", base_url), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(get.headers().get("etag").unwrap(), original_etag);
+    assert_eq!(get.bytes().await.unwrap().as_ref(), original);
+
+    if versioned {
+        let versions = s3_request("GET", &format!("{}/{bucket}?versions", base_url), vec![]).await;
+        let listing = versions.text().await.unwrap();
+        assert_eq!(listing.matches("<Version>").count(), 1, "{}", listing);
+        assert!(!listing.contains("<DeleteMarker>"), "{}", listing);
+    }
+
+    assert_eq!(
+        count_leftover_temp_files(std::path::Path::new(data_dir)),
+        0,
+        "rejected upload left a temp payload behind"
+    );
 }

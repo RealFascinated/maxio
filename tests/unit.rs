@@ -25,6 +25,8 @@ mod listing;
 mod metrics;
 #[path = "unit/metrics_history.rs"]
 mod metrics_history;
+#[path = "unit/multipart_parts.rs"]
+mod multipart_parts;
 #[path = "unit/object.rs"]
 mod object;
 #[path = "unit/signature_v4.rs"]
