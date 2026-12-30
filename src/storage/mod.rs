@@ -21,6 +21,7 @@ pub use object_storage::ObjectStorage;
 pub use pg_metadata::PgMetadataStore;
 pub use traits::Storage;
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
 use tokio::io::AsyncRead;
@@ -182,7 +183,6 @@ pub struct MultipartUploadMeta {
     pub initiated: String,
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
     /// Tags and ACL the create request asked for; applied to the object when the upload completes.
-    #[serde(default)]
     pub side_rows: ObjectSideRows,
 }
 
