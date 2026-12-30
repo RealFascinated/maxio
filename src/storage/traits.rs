@@ -202,6 +202,7 @@ pub trait Storage: Send + Sync {
     async fn complete_multipart_upload(
         &self,
         bucket: &str,
+        key: &str,
         upload_id: &str,
         parts: &[(u32, String)],
     ) -> Result<PutResult, StorageError>;
