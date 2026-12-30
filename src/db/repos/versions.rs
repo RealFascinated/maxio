@@ -6,12 +6,16 @@ use crate::db::schema::{
     objects,
 };
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use diesel::dsl::sql;
 use diesel::prelude::*;
+use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 
-use super::objects::write_through_read_cache;
+use super::objects::{
+    ObjectRow, do_upsert_object, row_into_meta, row_into_read_meta, write_through_read_cache,
+};
 use super::{
     AclGrantRow, db_err, encode_grantee, format_ts, get_conn, grants_to_acl, parse_ts,
     part_sizes_from_db, part_sizes_to_db, permission_to_db, prefix_upper_bound, resolve_bucket_id,
@@ -19,45 +23,99 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub struct VersionsPage {
-    pub items: Vec<ObjectMeta>,
+    pub items: Vec<ListedVersion>,
     pub is_truncated: bool,
     pub next_key_marker: Option<String>,
     pub next_version_id_marker: Option<String>,
 }
 
-pub async fn insert_version(
-    ctx: &DbContext,
-    bucket_name: &str,
-    meta: &ObjectMeta,
-    is_current: bool,
-) -> Result<Uuid, StorageError> {
-    let version_id = meta
-        .version_id
-        .as_ref()
-        .ok_or_else(|| db_err("version insert requires version_id"))?;
+/// One entry of a ListObjectVersions page. `is_latest` marks the key's current entry.
+#[derive(Debug, Clone)]
+pub struct ListedVersion {
+    pub meta: ObjectMeta,
+    pub is_latest: bool,
+}
 
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
-    let last_modified = parse_ts(&meta.last_modified)?;
-    let now = Utc::now();
+/// A write to one key, committed by `commit_key_write`. A real-id delete marker is a `Version`
+/// whose meta has `is_delete_marker` set: it takes the same path as a regular version.
+#[derive(Debug, Clone, Copy)]
+pub enum KeyWrite<'a> {
+    Version(&'a ObjectMeta),
+    /// The current null object: a PUT in an unversioned or suspended bucket. Its version id is `None`.
+    NullObject(&'a ObjectMeta),
+    /// The `null` delete marker a DELETE leaves in a suspended bucket.
+    NullDeleteMarker(&'a ObjectMeta),
+}
 
-    if is_current {
-        diesel::update(
-            object_versions::table
-                .filter(object_versions::bucket_id.eq(bucket_id))
-                .filter(object_versions::key.eq(&meta.key))
-                .filter(object_versions::is_current.eq(true)),
-        )
-        .set((
-            object_versions::is_current.eq(false),
-            object_versions::noncurrent_since.eq(Some(now)),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(db_err)?;
+impl KeyWrite<'_> {
+    fn meta(&self) -> &ObjectMeta {
+        match *self {
+            KeyWrite::Version(meta)
+            | KeyWrite::NullObject(meta)
+            | KeyWrite::NullDeleteMarker(meta) => meta,
+        }
     }
+}
 
-    let noncurrent_since = if is_current { None } else { Some(now) };
+/// What the blob side of a committed write must do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitOutcome {
+    /// A noncurrent `null` version was removed, so its `null.data` file is no longer referenced.
+    pub removed_null_version: bool,
+}
+
+/// A row removed by `delete_object_versions_batch`.
+#[derive(Debug, Clone)]
+pub struct DeletedVersion {
+    pub key: String,
+    pub version_id: String,
+    /// The removed row was the key's current entry, so the key was repointed.
+    pub current_changed: bool,
+    pub is_delete_marker: bool,
+}
+
+/// Where an entry sorts among its key's entries. The derived order puts `CurrentNull` above every
+/// `Entry`, so the current null object heads its key, as a current row does.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionOrder {
+    Entry(String),
+    CurrentNull,
+}
+
+/// Newest-first order of a key's `object_versions` rows, in SQL. Matches the expression of
+/// `object_versions_bucket_key_order_idx`, so lookups by it use that index.
+fn version_order_sql() -> diesel::expression::SqlLiteral<Text> {
+    sql::<Text>(r#"COALESCE(null_order, version_id COLLATE "C")"#)
+}
+
+/// `null_order` for a null row whose data was written at `last_modified`. It has the same shape as
+/// a version id, so it sorts among real versions by time.
+fn null_order_for(last_modified: DateTime<Utc>) -> String {
+    format!("{:016}-00000000", last_modified.timestamp_micros())
+}
+
+/// Which entries of a marker's key come after the marker in a listing.
+enum KeyFollowers {
+    /// The marker has no version id, so the rest of its key is skipped.
+    Nothing,
+    /// The entries whose order is below this value.
+    Below(String),
+    /// Every entry of the key. Used when the marker is the current null object, which heads its key.
+    All,
+}
+
+/// Inserts a version row with its tag, ACL and checksum rows. `version_id` is passed separately
+/// because a null object carries no version id on its `objects` row.
+async fn insert_version_row(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    meta: &ObjectMeta,
+    version_id: &str,
+    is_current: bool,
+    null_order: Option<&str>,
+) -> Result<Uuid, StorageError> {
+    let last_modified = parse_ts(&meta.last_modified)?;
+    let noncurrent_since = if is_current { None } else { Some(Utc::now()) };
 
     let row_id: Uuid = diesel::insert_into(object_versions::table)
         .values((
@@ -77,6 +135,7 @@ pub async fn insert_version(
             object_versions::compressed_size.eq(meta.compressed_size.map(|s| s as i64)),
             object_versions::is_current.eq(is_current),
             object_versions::noncurrent_since.eq(noncurrent_since),
+            object_versions::null_order.eq(null_order),
         ))
         .on_conflict((
             object_versions::bucket_id,
@@ -98,19 +157,19 @@ pub async fn insert_version(
             object_versions::is_current.eq(is_current),
         ))
         .returning(object_versions::id)
-        .get_result(&mut conn)
+        .get_result(conn)
         .await
         .map_err(db_err)?;
 
     if meta.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        replace_version_tags(&mut conn, row_id, meta.tags.as_ref()).await?;
+        replace_version_tags(conn, row_id, meta.tags.as_ref()).await?;
     }
     if meta.acl.is_some() {
-        replace_version_acl(&mut conn, row_id, meta.acl.as_ref()).await?;
+        replace_version_acl(conn, row_id, meta.acl.as_ref()).await?;
     }
     if meta.checksum_algorithm.is_some() && meta.checksum_value.is_some() {
         replace_version_checksum(
-            &mut conn,
+            conn,
             row_id,
             meta.checksum_algorithm,
             meta.checksum_value.as_deref(),
@@ -121,18 +180,177 @@ pub async fn insert_version(
     Ok(row_id)
 }
 
+/// Clears the current flag on the key's version rows. The `objects` row is not touched.
+async fn demote_current_entries(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+) -> Result<(), StorageError> {
+    diesel::update(
+        object_versions::table
+            .filter(object_versions::bucket_id.eq(bucket_id))
+            .filter(object_versions::key.eq(key))
+            .filter(object_versions::is_current.eq(true)),
+    )
+    .set((
+        object_versions::is_current.eq(false),
+        object_versions::noncurrent_since.eq(Some(Utc::now())),
+    ))
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Keeps the current null object as the key's `null` row before a versioned write replaces it.
+/// Its tags, ACL and checksum move with it. The caller overwrites the `objects` row.
+async fn demote_null_object(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    row: ObjectRow,
+) -> Result<(), StorageError> {
+    let null_order = null_order_for(row.last_modified);
+    let meta = row_into_meta(conn, row).await?;
+    insert_version_row(conn, bucket_id, &meta, "null", false, Some(&null_order)).await?;
+    Ok(())
+}
+
+/// Removes the key's `null` row, if any, and reports whether one existed.
+async fn delete_null_version_row(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+) -> Result<bool, StorageError> {
+    let deleted = diesel::delete(
+        object_versions::table
+            .filter(object_versions::bucket_id.eq(bucket_id))
+            .filter(object_versions::key.eq(key))
+            .filter(object_versions::version_id.eq("null")),
+    )
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(deleted > 0)
+}
+
+pub async fn insert_version(
+    ctx: &DbContext,
+    bucket_name: &str,
+    meta: &ObjectMeta,
+    is_current: bool,
+) -> Result<Uuid, StorageError> {
+    let version_id = meta
+        .version_id
+        .as_deref()
+        .ok_or_else(|| db_err("version insert requires version_id"))?;
+
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+    if is_current {
+        demote_current_entries(&mut conn, bucket_id, &meta.key).await?;
+    }
+    insert_version_row(&mut conn, bucket_id, meta, version_id, is_current, None).await
+}
+
+/// Applies one write to a key in one transaction. The `objects` row is locked first, so the
+/// current entry read here is the one the write replaces.
+pub async fn commit_key_write(
+    ctx: &DbContext,
+    bucket_name: &str,
+    write: KeyWrite<'_>,
+) -> Result<CommitOutcome, StorageError> {
+    let key = write.meta().key.as_str();
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    let (outcome, updates) = conn
+        .transaction::<_, StorageError, _>(async |conn| {
+            let mut updates = Vec::new();
+            let current: Option<ObjectRow> = objects::table
+                .filter(objects::bucket_id.eq(bucket_id))
+                .filter(objects::key.eq(key))
+                .for_update()
+                .select(ObjectRow::as_select())
+                .first(conn)
+                .await
+                .optional()
+                .map_err(db_err)?;
+
+            let outcome = match write {
+                KeyWrite::Version(meta) => {
+                    let version_id = meta
+                        .version_id
+                        .as_deref()
+                        .ok_or_else(|| db_err("version write requires version_id"))?;
+                    if let Some(row) = current.filter(|row| row.version_id.is_none()) {
+                        demote_null_object(conn, bucket_id, row).await?;
+                    }
+                    demote_current_entries(conn, bucket_id, key).await?;
+                    let last_modified = parse_ts(&meta.last_modified)?;
+                    do_upsert_object(conn, bucket_id, meta, last_modified).await?;
+                    insert_version_row(conn, bucket_id, meta, version_id, true, None).await?;
+                    updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
+                    CommitOutcome {
+                        removed_null_version: false,
+                    }
+                }
+                KeyWrite::NullObject(meta) => {
+                    let removed_null_version =
+                        delete_null_version_row(conn, bucket_id, key).await?;
+                    demote_current_entries(conn, bucket_id, key).await?;
+                    let last_modified = parse_ts(&meta.last_modified)?;
+                    do_upsert_object(conn, bucket_id, meta, last_modified).await?;
+                    updates.push(ReadCacheUpdate::Current(Box::new(meta.clone())));
+                    CommitOutcome {
+                        removed_null_version,
+                    }
+                }
+                KeyWrite::NullDeleteMarker(meta) => {
+                    let removed_null_version =
+                        delete_null_version_row(conn, bucket_id, key).await?;
+                    demote_current_entries(conn, bucket_id, key).await?;
+                    clear_object_row(conn, bucket_id, key).await?;
+                    let last_modified = parse_ts(&meta.last_modified)?;
+                    let null_order = null_order_for(last_modified);
+                    insert_version_row(conn, bucket_id, meta, "null", true, Some(&null_order))
+                        .await?;
+                    updates.push(ReadCacheUpdate::Absent(key.to_string()));
+                    CommitOutcome {
+                        removed_null_version,
+                    }
+                }
+            };
+            Ok((outcome, updates))
+        })
+        .await?;
+
+    apply_read_cache_updates(ctx, bucket_name, updates);
+    Ok(outcome)
+}
+
 pub async fn get_object_version_meta(
     ctx: &DbContext,
     bucket_name: &str,
     key: &str,
     version_id: &str,
 ) -> Result<ObjectMeta, StorageError> {
-    if version_id == "null" {
-        return super::get_object_meta(ctx, bucket_name, key).await;
-    }
-
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    if version_id == "null" {
+        let current_null: Option<ObjectRow> = objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .filter(objects::key.eq(key))
+            .filter(objects::version_id.is_null())
+            .select(ObjectRow::as_select())
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(db_err)?;
+        if let Some(row) = current_null {
+            return row_into_meta(&mut conn, row).await;
+        }
+    }
 
     let row: VersionRow = object_versions::table
         .filter(object_versions::bucket_id.eq(bucket_id))
@@ -158,7 +376,7 @@ pub async fn list_object_versions(
 ) -> Result<Vec<ObjectMeta>, StorageError> {
     const MAX_KEYS: usize = 10_000;
     let page = list_object_versions_page(ctx, bucket_name, prefix, None, None, MAX_KEYS).await?;
-    Ok(page.items)
+    Ok(page.items.into_iter().map(|listed| listed.meta).collect())
 }
 
 pub async fn list_object_versions_page(
@@ -192,7 +410,13 @@ pub async fn list_object_versions_page(
         )
         .await?;
         return Ok(VersionsPage {
-            items: objects,
+            items: objects
+                .into_iter()
+                .map(|meta| ListedVersion {
+                    meta,
+                    is_latest: true,
+                })
+                .collect(),
             is_truncated,
             next_key_marker: next,
             next_version_id_marker: None,
@@ -201,13 +425,11 @@ pub async fn list_object_versions_page(
 
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+    let key_marker = key_marker.filter(|marker| !marker.is_empty());
 
     let mut version_query = object_versions::table
         .filter(object_versions::bucket_id.eq(bucket_id))
-        .order((
-            object_versions::key.asc(),
-            object_versions::version_id.desc(),
-        ))
+        .order((object_versions::key.asc(), version_order_sql().desc()))
         .into_boxed();
 
     if !prefix.is_empty() {
@@ -218,14 +440,22 @@ pub async fn list_object_versions_page(
     }
 
     if let Some(marker) = key_marker {
-        if !marker.is_empty() {
-            let vid = version_id_marker.unwrap_or("");
-            version_query = version_query.filter(
+        let followers = resolve_key_followers(
+            &mut conn,
+            bucket_id,
+            marker,
+            version_id_marker.unwrap_or(""),
+        )
+        .await?;
+        version_query = match followers {
+            KeyFollowers::Nothing => version_query.filter(object_versions::key.gt(marker)),
+            KeyFollowers::All => version_query.filter(object_versions::key.ge(marker)),
+            KeyFollowers::Below(order) => version_query.filter(
                 object_versions::key.gt(marker).or(object_versions::key
                     .eq(marker)
-                    .and(object_versions::version_id.lt(vid))),
-            );
-        }
+                    .and(version_order_sql().lt(order))),
+            ),
+        };
     }
 
     let fetch_limit = max_keys.saturating_add(1) as i64;
@@ -237,15 +467,28 @@ pub async fn list_object_versions_page(
         .map_err(db_err)?;
     let versions_exhausted = version_rows.len() > max_keys;
 
-    let mut items: Vec<ObjectMeta> = version_rows
+    let mut entries: Vec<(VersionOrder, ListedVersion)> = version_rows
         .into_iter()
         .take(max_keys)
-        .map(version_row_into_read_meta)
+        .map(|row| {
+            let order = VersionOrder::Entry(
+                row.null_order
+                    .clone()
+                    .unwrap_or_else(|| row.version_id.clone()),
+            );
+            let is_latest = row.is_current;
+            (
+                order,
+                ListedVersion {
+                    meta: version_row_into_read_meta(row),
+                    is_latest,
+                },
+            )
+        })
         .collect();
 
-    // Null-version current objects sort after the versions of their key (see `version_sort_key`),
-    // so they are past a marker on the same key unless the marker is itself a null version.
-    // They are filtered on every page, otherwise a page cut before them would drop them.
+    // The current null object lives in `objects`, so it is listed from there. It is filtered on every
+    // page with `key > marker`: it heads its key, so any marker on that key lies after it.
     let mut current_query = objects::table
         .filter(objects::bucket_id.eq(bucket_id))
         .filter(objects::version_id.is_null())
@@ -258,32 +501,42 @@ pub async fn list_object_versions_page(
             current_query = current_query.filter(objects::key.lt(upper));
         }
     }
-    if let Some(marker) = key_marker.filter(|m| !m.is_empty()) {
-        current_query = if version_id_marker.unwrap_or("").is_empty() {
-            current_query.filter(objects::key.gt(marker))
-        } else {
-            current_query.filter(objects::key.ge(marker))
-        };
+    if let Some(marker) = key_marker {
+        current_query = current_query.filter(objects::key.gt(marker));
     }
-    let current_rows: Vec<super::objects::ObjectRow> = current_query
-        .select(super::objects::ObjectRow::as_select())
+    let current_rows: Vec<ObjectRow> = current_query
+        .select(ObjectRow::as_select())
         .load(&mut conn)
         .await
         .map_err(db_err)?;
-    items.extend(
-        current_rows
-            .into_iter()
-            .map(super::objects::row_into_read_meta),
-    );
-    items.sort_by(version_sort_key);
+    entries.extend(current_rows.into_iter().map(|row| {
+        (
+            VersionOrder::CurrentNull,
+            ListedVersion {
+                meta: row_into_read_meta(row),
+                is_latest: true,
+            },
+        )
+    }));
+    entries.sort_by(|(order_a, entry_a), (order_b, entry_b)| {
+        entry_a
+            .meta
+            .key
+            .cmp(&entry_b.meta.key)
+            .then_with(|| order_b.cmp(order_a))
+    });
 
-    let truncated = items.len() > max_keys || versions_exhausted;
-    items.truncate(max_keys);
+    let truncated = entries.len() > max_keys || versions_exhausted;
+    entries.truncate(max_keys);
     let next = if truncated {
-        items.last().map(|last| {
+        entries.last().map(|(_, entry)| {
             (
-                last.key.clone(),
-                last.version_id.clone().unwrap_or_default(),
+                entry.meta.key.clone(),
+                entry
+                    .meta
+                    .version_id
+                    .clone()
+                    .unwrap_or_else(|| "null".to_string()),
             )
         })
     } else {
@@ -291,19 +544,56 @@ pub async fn list_object_versions_page(
     };
 
     Ok(VersionsPage {
-        items,
+        items: entries.into_iter().map(|(_, entry)| entry).collect(),
         is_truncated: truncated,
-        next_key_marker: next.as_ref().map(|(k, _)| k.clone()),
-        next_version_id_marker: next.map(|(_, v)| v),
+        next_key_marker: next.as_ref().map(|(key, _)| key.clone()),
+        next_version_id_marker: next.map(|(_, version_id)| version_id),
     })
 }
 
-fn version_sort_key(a: &ObjectMeta, b: &ObjectMeta) -> std::cmp::Ordering {
-    a.key.cmp(&b.key).then_with(|| {
-        let va = a.version_id.as_deref().unwrap_or("");
-        let vb = b.version_id.as_deref().unwrap_or("");
-        vb.cmp(va)
-    })
+/// Works out which entries of the marker's key follow it. A `null` marker is the current null
+/// object when `objects` holds one, otherwise the `null` row.
+async fn resolve_key_followers(
+    conn: &mut AsyncPgConnection,
+    bucket_id: Uuid,
+    key: &str,
+    version_id: &str,
+) -> Result<KeyFollowers, StorageError> {
+    if version_id.is_empty() {
+        return Ok(KeyFollowers::Nothing);
+    }
+    if version_id != "null" {
+        return Ok(KeyFollowers::Below(version_id.to_string()));
+    }
+
+    let current_null_exists = objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq(key))
+        .filter(objects::version_id.is_null())
+        .select(objects::id)
+        .first::<Uuid>(conn)
+        .await
+        .optional()
+        .map_err(db_err)?
+        .is_some();
+    if current_null_exists {
+        return Ok(KeyFollowers::All);
+    }
+
+    let null_order: Option<Option<String>> = object_versions::table
+        .filter(object_versions::bucket_id.eq(bucket_id))
+        .filter(object_versions::key.eq(key))
+        .filter(object_versions::version_id.eq("null"))
+        .select(object_versions::null_order)
+        .first(conn)
+        .await
+        .optional()
+        .map_err(db_err)?;
+    // A marker whose row a concurrent write removed falls back to the literal "null", so the page
+    // restarts from the top of its key rather than skipping it.
+    Ok(KeyFollowers::Below(
+        null_order.flatten().unwrap_or_else(|| "null".to_string()),
+    ))
 }
 
 /// Read-cache change recorded inside a transaction and applied only after it commits, so a
@@ -338,18 +628,19 @@ pub async fn delete_object_version(
     .await?;
     removed
         .first()
-        .map(|(_, _, current_changed)| *current_changed)
+        .map(|deleted| deleted.current_changed)
         .ok_or_else(|| StorageError::VersionNotFound(version_id.to_string()))
 }
 
-/// Deletes explicit versions in one transaction. Returns `(key, version_id, current_changed)` for
-/// rows that existed; missing rows are skipped. Keys whose current entry was removed are repointed
-/// to their newest remaining entry in the same transaction.
+/// Deletes explicit versions in one transaction. Returns the rows that existed; missing rows are
+/// skipped. Keys whose current entry was removed are repointed to their newest remaining entry in
+/// the same transaction. The `null` version is either the key's `null` row or the current null
+/// object in `objects`.
 pub async fn delete_object_versions_batch(
     ctx: &DbContext,
     bucket_name: &str,
     pairs: &[(String, String)],
-) -> Result<Vec<(String, String, bool)>, StorageError> {
+) -> Result<Vec<DeletedVersion>, StorageError> {
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
@@ -383,6 +674,7 @@ pub async fn delete_object_versions_batch(
                 .load(conn)
                 .await
                 .map_err(db_err)?;
+            // `None` inside the map is a current null object (objects.version_id IS NULL).
             let objects_versions: HashMap<String, Option<String>> = objects::table
                 .filter(objects::bucket_id.eq(bucket_id))
                 .filter(objects::key.eq_any(&keys))
@@ -396,10 +688,7 @@ pub async fn delete_object_versions_batch(
                 .filter(object_versions::bucket_id.eq(bucket_id))
                 .filter(object_versions::key.eq_any(&keys))
                 .distinct_on(object_versions::key)
-                .order((
-                    object_versions::key.asc(),
-                    object_versions::version_id.desc(),
-                ))
+                .order((object_versions::key.asc(), version_order_sql().desc()))
                 .select((object_versions::key, object_versions::version_id))
                 .load::<(String, String)>(conn)
                 .await
@@ -419,23 +708,46 @@ pub async fn delete_object_versions_batch(
                 // reveals an entry beneath it; removing a regular newest entry must not resurrect
                 // the object that was deleted while the bucket was suspended.
                 let current_changed = match objects_versions.get(&key) {
-                    Some(current) => current.as_deref() == Some(version_id.as_str()),
+                    Some(current) => current.as_deref().unwrap_or("null") == version_id,
                     None => is_delete_marker && newest_versions.get(&key) == Some(&version_id),
                 };
                 if current_changed {
                     repoint_keys.insert(key.clone());
                 }
                 removed_ids.push(row_id);
-                removed.push((key, version_id, current_changed));
+                removed.push(DeletedVersion {
+                    key,
+                    version_id,
+                    current_changed,
+                    is_delete_marker,
+                });
+            }
+
+            // The current null object has no version row to delete, so it is removed from `objects`.
+            for (key, current) in &objects_versions {
+                if current.is_none() && requested.contains(&(key.as_str(), "null")) {
+                    clear_object_row(conn, bucket_id, key).await?;
+                    repoint_keys.insert(key.clone());
+                    removed.push(DeletedVersion {
+                        key: key.clone(),
+                        version_id: "null".to_string(),
+                        current_changed: true,
+                        is_delete_marker: false,
+                    });
+                }
             }
             if removed.is_empty() {
                 return Ok((removed, updates));
             }
 
-            diesel::delete(object_versions::table.filter(object_versions::id.eq_any(&removed_ids)))
+            if !removed_ids.is_empty() {
+                diesel::delete(
+                    object_versions::table.filter(object_versions::id.eq_any(&removed_ids)),
+                )
                 .execute(conn)
                 .await
                 .map_err(db_err)?;
+            }
             for key in &repoint_keys {
                 repoint_current(conn, bucket_id, key, &mut updates).await?;
             }
@@ -468,7 +780,8 @@ pub async fn remove_current_object(
 }
 
 /// Points the current object at the newest entry for `key`, delete markers included. A regular
-/// version is written to the objects row; a delete marker or no entry leaves the key absent.
+/// version is written to the objects row; a `null` row becomes the current null object and leaves
+/// `object_versions`; a delete marker or no entry leaves the key absent.
 async fn repoint_current(
     conn: &mut AsyncPgConnection,
     bucket_id: Uuid,
@@ -478,7 +791,7 @@ async fn repoint_current(
     let newest: Option<VersionRow> = object_versions::table
         .filter(object_versions::bucket_id.eq(bucket_id))
         .filter(object_versions::key.eq(key))
-        .order(object_versions::version_id.desc())
+        .order(version_order_sql().desc())
         .select(VersionRow::as_select())
         .first(conn)
         .await
@@ -488,10 +801,22 @@ async fn repoint_current(
     match newest {
         Some(row) if !row.is_delete_marker => {
             let newest_row_id = row.id;
-            let meta = version_row_into_meta(conn, row).await?;
+            let is_null_row = row.version_id == "null";
+            let mut meta = version_row_into_meta(conn, row).await?;
             let last_modified = parse_ts(&meta.last_modified)?;
-            super::objects::do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
-            set_current_entry(conn, bucket_id, key, newest_row_id).await?;
+            if is_null_row {
+                meta.version_id = None;
+                do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
+                diesel::delete(
+                    object_versions::table.filter(object_versions::id.eq(newest_row_id)),
+                )
+                .execute(conn)
+                .await
+                .map_err(db_err)?;
+            } else {
+                do_upsert_object(conn, bucket_id, &meta, last_modified).await?;
+                set_current_entry(conn, bucket_id, key, newest_row_id).await?;
+            }
             updates.push(ReadCacheUpdate::Current(Box::new(meta)));
         }
         Some(marker) => {
@@ -572,6 +897,8 @@ struct VersionRow {
     is_delete_marker: bool,
     part_sizes: Option<Vec<i64>>,
     compressed_size: Option<i64>,
+    is_current: bool,
+    null_order: Option<String>,
 }
 
 fn version_row_into_read_meta(row: VersionRow) -> ObjectMeta {

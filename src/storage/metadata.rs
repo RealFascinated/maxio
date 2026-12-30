@@ -226,11 +226,17 @@ pub trait MetadataStore: Send + Sync {
         key: &str,
         version_id: &str,
     ) -> Result<bool, StorageError>;
+    /// Commits one write to a key: the object row and the version rows it implies, in one transaction.
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: crate::db::repos::KeyWrite<'_>,
+    ) -> Result<crate::db::repos::CommitOutcome, StorageError>;
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError>;
+    ) -> Result<Vec<crate::db::repos::DeletedVersion>, StorageError>;
     async fn list_object_versions(
         &self,
         bucket: &str,

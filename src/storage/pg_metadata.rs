@@ -655,11 +655,23 @@ impl MetadataStore for PgMetadataStore {
         )
     }
 
+    async fn commit_key_write(
+        &self,
+        bucket: &str,
+        write: repos::KeyWrite<'_>,
+    ) -> Result<repos::CommitOutcome, StorageError> {
+        meta_op!(
+            self,
+            "commit_key_write",
+            repos::commit_key_write(&self.ctx, bucket, write).await
+        )
+    }
+
     async fn delete_object_versions_batch(
         &self,
         bucket: &str,
         pairs: &[(String, String)],
-    ) -> Result<Vec<(String, String, bool)>, StorageError> {
+    ) -> Result<Vec<repos::DeletedVersion>, StorageError> {
         meta_op!(
             self,
             "delete_object_versions_batch",

@@ -318,7 +318,8 @@ async fn list_object_versions(
     let mut delete_markers = Vec::new();
     let mut keys_seen = HashSet::new();
 
-    for v in &page.items {
+    for listed in &page.items {
+        let v = &listed.meta;
         let vid = v.version_id.as_deref().unwrap_or("null");
         let is_latest = keys_seen.insert(v.key.as_str());
         if v.is_delete_marker {

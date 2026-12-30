@@ -66,6 +66,8 @@ mod listing_cursors;
 mod metrics;
 #[path = "integration/multipart.rs"]
 mod multipart;
+#[path = "integration/null_versions.rs"]
+mod null_versions;
 #[path = "integration/object.rs"]
 mod object;
 #[path = "integration/overwrite.rs"]

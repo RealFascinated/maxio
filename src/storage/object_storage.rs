@@ -552,19 +552,20 @@ impl ObjectStorage {
                         .await?;
                     let deleted_set: HashSet<(String, String)> = deleted
                         .iter()
-                        .map(|(k, v, _)| (k.clone(), v.clone()))
+                        .map(|deleted| (deleted.key.clone(), deleted.version_id.clone()))
                         .collect();
 
                     let mut current_keys = HashSet::new();
                     let unlink_pairs: Vec<(String, String)> = deleted
                         .iter()
-                        .map(|(k, v, _)| (k.clone(), v.clone()))
+                        .map(|deleted| (deleted.key.clone(), deleted.version_id.clone()))
                         .collect();
                     self.blobs
                         .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
                         .await?;
-                    for (key, vid, current_changed) in &deleted {
-                        if *current_changed {
+                    for deleted in &deleted {
+                        let (key, vid) = (&deleted.key, &deleted.version_id);
+                        if deleted.current_changed {
                             current_keys.insert(key.clone());
                         }
                         results.insert(
