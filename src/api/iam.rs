@@ -4,8 +4,9 @@ use axum::{body::Body, extract::State, http::StatusCode, response::Response};
 
 use crate::error::S3Error;
 use crate::iam::format::xml;
+use crate::iam::policy::parse_writable_policy;
 use crate::iam::principal::Principal;
-use crate::iam::types::{KeyStatus, PolicyDocumentRaw};
+use crate::iam::types::KeyStatus;
 use crate::server::AppState;
 
 pub async fn iam_handler(
@@ -222,8 +223,7 @@ async fn put_user_policy(
     let document = form
         .get("PolicyDocument")
         .ok_or_else(|| S3Error::invalid_argument("Missing PolicyDocument"))?;
-    let doc: PolicyDocumentRaw = serde_json::from_str(document)
-        .map_err(|_| S3Error::invalid_argument("MalformedPolicyDocument"))?;
+    let doc = parse_writable_policy(document).map_err(|e| S3Error::invalid_argument(&e))?;
     state
         .user_store
         .put_user_policy(username, policy_name, doc)
@@ -301,8 +301,7 @@ async fn create_policy(
     let document = form
         .get("PolicyDocument")
         .ok_or_else(|| S3Error::invalid_argument("Missing PolicyDocument"))?;
-    let doc: PolicyDocumentRaw = serde_json::from_str(document)
-        .map_err(|_| S3Error::invalid_argument("MalformedPolicyDocument"))?;
+    let doc = parse_writable_policy(document).map_err(|e| S3Error::invalid_argument(&e))?;
     let policy = state
         .user_store
         .create_managed_policy(name, doc)

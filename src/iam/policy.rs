@@ -1,5 +1,19 @@
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex};
+
 use super::principal::Principal;
 use super::types::{PolicyDocumentRaw, PrincipalSpec, StatementRaw};
+
+/// Statement elements MaxIO evaluates. Writes containing any other element are refused,
+/// because ignoring it would silently widen or narrow the grant.
+const EVALUATED_STATEMENT_ELEMENTS: [&str; 5] =
+    ["Sid", "Effect", "Action", "Resource", "Principal"];
+
+/// Fingerprints of stored policies already warned about, so per-request parsing logs once per policy.
+static WARNED_POLICY_FINGERPRINTS: LazyLock<Mutex<HashSet<u64>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
@@ -27,31 +41,89 @@ pub enum AuthDecision {
     NoMatch,
 }
 
+/// Parses a stored policy. An Allow with a Condition is dropped, since conditions are not
+/// evaluated and an unconditional grant would be wrong; a Deny with a Condition stays and denies always.
 pub fn parse_policy_document(raw: &PolicyDocumentRaw) -> Result<PolicyDocument, String> {
-    let statements = raw
-        .statement
-        .iter()
-        .map(|s| {
-            let effect = match s.effect.to_ascii_lowercase().as_str() {
-                "allow" => Effect::Allow,
-                "deny" => Effect::Deny,
-                other => return Err(format!("invalid Effect: {other}")),
-            };
-            Ok(Statement {
-                effect,
-                actions: s.action.clone(),
-                resources: s.resource.clone(),
-                principal: s.principal.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut statements = Vec::with_capacity(raw.statement.len());
+    let mut skipped_conditional_allows = 0;
+    for s in &raw.statement {
+        let effect = match s.effect.to_ascii_lowercase().as_str() {
+            "allow" => Effect::Allow,
+            "deny" => Effect::Deny,
+            other => return Err(format!("invalid Effect: {other}")),
+        };
+        if effect == Effect::Allow && s.condition.is_some() {
+            skipped_conditional_allows += 1;
+            continue;
+        }
+        statements.push(Statement {
+            effect,
+            actions: s.action.clone(),
+            resources: s.resource.clone(),
+            principal: s.principal.clone(),
+        });
+    }
+    if skipped_conditional_allows > 0 {
+        warn_skipped_conditional_allows(raw, skipped_conditional_allows);
+    }
     Ok(PolicyDocument { statements })
+}
+
+/// Logs once per distinct policy that has Allow statements MaxIO ignores.
+/// Parsing runs on every request that reads a bucket policy, so this must not log each time.
+fn warn_skipped_conditional_allows(raw: &PolicyDocumentRaw, skipped: usize) {
+    let fingerprint = {
+        let mut hasher = DefaultHasher::new();
+        serde_json::to_string(raw)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    };
+    let mut warned = WARNED_POLICY_FINGERPRINTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.insert(fingerprint) {
+        tracing::warn!(
+            skipped,
+            "stored policy has Allow statements with a Condition; MaxIO does not evaluate conditions, so they grant nothing"
+        );
+    }
 }
 
 pub fn parse_policy_json(json: &str) -> Result<PolicyDocument, String> {
     let raw: PolicyDocumentRaw =
         serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
     parse_policy_document(&raw)
+}
+
+/// Parses a policy document submitted through a write path, refusing any statement element
+/// MaxIO does not evaluate (non-null Condition, NotAction/NotResource/NotPrincipal, unknown keys).
+pub fn parse_writable_policy(json: &str) -> Result<PolicyDocumentRaw, String> {
+    let document: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    if let Some(statements) = document
+        .get("Statement")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (index, statement) in statements.iter().enumerate() {
+            let Some(elements) = statement.as_object() else {
+                continue;
+            };
+            for (name, value) in elements {
+                let supported = if name == "Condition" {
+                    value.is_null()
+                } else {
+                    EVALUATED_STATEMENT_ELEMENTS.contains(&name.as_str())
+                };
+                if !supported {
+                    return Err(format!(
+                        "Statement[{index}]: {name} is not supported by MaxIO"
+                    ));
+                }
+            }
+        }
+    }
+    serde_json::from_value(document).map_err(|e| format!("invalid policy JSON: {e}"))
 }
 
 fn is_supported_policy_version(version: &str) -> bool {
@@ -108,8 +180,7 @@ pub fn resource_allowed_for_bucket(resource: &str, bucket: &str) -> bool {
 
 /// Validate a bucket policy document before PutBucketPolicy.
 pub fn validate_bucket_policy_for_put(json: &str, bucket: &str) -> Result<PolicyDocument, String> {
-    let raw: PolicyDocumentRaw =
-        serde_json::from_str(json).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    let raw = parse_writable_policy(json)?;
 
     if !is_supported_policy_version(&raw.version) {
         return Err(format!(
@@ -137,11 +208,6 @@ pub fn validate_bucket_policy_for_put(json: &str, bucket: &str) -> Result<Policy
                 return Err(format!(
                     "Statement[{i}]: Resource {resource} is not allowed for bucket {bucket}"
                 ));
-            }
-        }
-        if let Some(condition) = &stmt.condition {
-            if !condition.is_object() {
-                return Err(format!("Statement[{i}]: Condition must be a JSON object"));
             }
         }
     }
