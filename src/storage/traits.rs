@@ -114,6 +114,7 @@ pub trait Storage: Send + Sync {
     /// every case declined here (missing or folder keys, multipart or composite checksums, a
     /// different stored form). `content_type` replaces the source's when `Some`;
     /// `requested_checksum` is the algorithm the request asked for, `None` when it asked for none.
+    /// `side_rows` are the destination's tags; the source's ACL is never copied.
     async fn copy_stored_object(
         &self,
         source_bucket: &str,
@@ -123,6 +124,7 @@ pub trait Storage: Send + Sync {
         destination_key: &str,
         content_type: Option<&str>,
         requested_checksum: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<Option<PutResult>, StorageError>;
     async fn get_object(
         &self,
@@ -151,6 +153,14 @@ pub trait Storage: Send + Sync {
         &self,
         bucket: &str,
         key: &str,
+    ) -> Result<HashMap<String, String>, StorageError>;
+    /// Tags of one stored version, or of the current object's `null` version when that is the
+    /// current object.
+    async fn get_object_version_tagging(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
     ) -> Result<HashMap<String, String>, StorageError>;
     async fn put_object_tagging(
         &self,

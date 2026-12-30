@@ -10,7 +10,9 @@ use super::blob::{
 };
 use super::compression::Compression;
 use super::object_storage::ObjectStorage;
-use super::{ChecksumAlgorithm, ObjectMeta, PutResult, StorageError, validate_bucket_name};
+use super::{
+    ChecksumAlgorithm, ObjectMeta, ObjectSideRows, PutResult, StorageError, validate_bucket_name,
+};
 
 /// Whether `key` names a file: not a folder key, and spelled the way `canonical_key` would
 /// return, so no other key maps to the same file.
@@ -68,6 +70,7 @@ impl ObjectStorage {
         destination_key: &str,
         content_type: Option<&str>,
         requested_checksum: Option<ChecksumAlgorithm>,
+        side_rows: ObjectSideRows,
     ) -> Result<Option<PutResult>, StorageError> {
         if validate_bucket_name(source_bucket).is_err()
             || validate_bucket_name(destination_bucket).is_err()
@@ -182,7 +185,7 @@ impl ObjectStorage {
             is_delete_marker: false,
             checksum_algorithm: meta.checksum_algorithm,
             checksum_value: meta.checksum_value,
-            tags: None,
+            tags: side_rows.tags,
             part_sizes: None,
             compressed_size,
         };
