@@ -120,7 +120,12 @@ async fn resolve_credentials(
         return Ok((state.config.secret_key.clone(), Principal::root()));
     }
 
-    if let Some((user, key)) = state.user_store.lookup_by_access_key(access_key).await {
+    if let Some((user, key)) = state
+        .user_store
+        .lookup_by_access_key(access_key)
+        .await
+        .map_err(S3Error::internal)?
+    {
         if key.status == KeyStatus::Active {
             return Ok((key.secret_access_key.clone(), Principal::from_user(&user)));
         }

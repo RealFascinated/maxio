@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
-use maxio::storage::blob::{BlobStorage, IO_BUFFER_SIZE, stream_to_writer};
+use maxio::storage::blob::{BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, stream_to_writer};
 use maxio::storage::cache::{CacheLayer, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
 use maxio::storage::disk_cache_state::DiskCacheState;
@@ -651,6 +651,10 @@ async fn blob_small_flat_write_uses_buffered_path() {
         .unwrap();
 
     assert_eq!(written.size, 4096);
+    assert_eq!(
+        written.tmp_path.parent(),
+        Some(blobs.uploads_dir("bucket-a").as_path())
+    );
     let data = tokio::fs::read(&written.tmp_path).await.unwrap();
     assert_eq!(data, payload);
     let _ = tokio::fs::remove_file(&written.tmp_path).await;
@@ -703,7 +707,192 @@ async fn assemble_multipart_single_part_renames_without_copy() {
 
     assert_eq!(written.size, payload.len() as u64);
     assert!(!tokio::fs::try_exists(&part_path).await.unwrap());
+    assert_eq!(
+        written.tmp_path.parent(),
+        Some(blobs.uploads_dir(bucket).as_path())
+    );
     let data = tokio::fs::read(&written.tmp_path).await.unwrap();
     assert_eq!(data, payload);
     let _ = tokio::fs::remove_file(&written.tmp_path).await;
+}
+
+/// Backdates a temp file past the sweep's minimum age, as if its writer crashed long ago.
+fn backdate_temp_file(path: &std::path::Path) {
+    let old_modified =
+        std::time::SystemTime::now() - (TEMP_SWEEP_MIN_AGE + Duration::from_secs(60));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old_modified)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn blob_sweep_keeps_fresh_bucket_root_temp() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
+    let temp_path = bucket_dir.join(".maxio-tmp-in-flight");
+    tokio::fs::write(&temp_path, b"partial").await.unwrap();
+
+    let removed = blobs.housekeeping_temp_sweep().await;
+
+    assert_eq!(removed, 0);
+    assert!(
+        tokio::fs::try_exists(&temp_path).await.unwrap(),
+        "a temp written moments ago may belong to an upload in progress"
+    );
+}
+
+#[tokio::test]
+async fn blob_sweep_removes_old_bucket_root_temp() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
+    let temp_path = bucket_dir.join(".maxio-tmp-crashed");
+    tokio::fs::write(&temp_path, b"partial").await.unwrap();
+    backdate_temp_file(&temp_path);
+
+    let removed = blobs.housekeeping_temp_sweep().await;
+
+    assert_eq!(removed, 1);
+    assert!(!tokio::fs::try_exists(&temp_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_nested_key_crash_leftover_is_swept_once_old() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+
+    let written = blobs
+        .write_flat_object_temp(
+            "bucket",
+            "photos/2024/a.bin",
+            Box::pin(std::io::Cursor::new(vec![0xCD; 4096])),
+            None,
+            Some(4096),
+            Compression::None,
+        )
+        .await
+        .unwrap();
+    // Dropping `written` without publishing it stands in for a crash mid-write.
+    let temp_path = written.tmp_path;
+    assert!(tokio::fs::try_exists(&temp_path).await.unwrap());
+
+    assert_eq!(blobs.housekeeping_temp_sweep().await, 0);
+    assert!(tokio::fs::try_exists(&temp_path).await.unwrap());
+
+    backdate_temp_file(&temp_path);
+    assert_eq!(blobs.housekeeping_temp_sweep().await, 1);
+    assert!(!tokio::fs::try_exists(&temp_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_fresh_multipart_temp_survives_sweep_and_publishes() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket = "bucket-a";
+    let upload_id = "upload-1";
+    let first_part = vec![0x11; 1024];
+    let second_part = vec![0x22; 1024];
+
+    blobs.ensure_upload_dir(bucket, upload_id).await.unwrap();
+    let mut part_metas = Vec::new();
+    for (part_number, payload) in [(1, &first_part), (2, &second_part)] {
+        let (etag, size, _, _) = blobs
+            .write_part(
+                bucket,
+                upload_id,
+                part_number,
+                Box::pin(std::io::Cursor::new(payload.clone())),
+                None,
+            )
+            .await
+            .unwrap();
+        part_metas.push(PartMeta {
+            part_number,
+            etag,
+            size,
+            last_modified: "2025-01-01T00:00:00.000Z".to_string(),
+            checksum_algorithm: None,
+            checksum_value: None,
+        });
+    }
+    let written = blobs
+        .assemble_multipart_temp(bucket, "obj.bin", upload_id, &part_metas, Compression::None)
+        .await
+        .unwrap();
+
+    assert_eq!(blobs.housekeeping_temp_sweep().await, 0);
+    assert!(tokio::fs::try_exists(&written.tmp_path).await.unwrap());
+
+    BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path)
+        .await
+        .unwrap();
+    blobs.remove_upload_dir(bucket, upload_id).await.unwrap();
+
+    let mut expected = first_part;
+    expected.extend_from_slice(&second_part);
+    let published = tokio::fs::read(data_root.path().join("buckets/bucket-a/obj.bin"))
+        .await
+        .unwrap();
+    assert_eq!(published, expected);
+}
+
+#[tokio::test]
+async fn blob_write_recreates_missing_uploads_dir() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
+
+    let buffered = blobs
+        .write_flat_object_temp(
+            "bucket",
+            "small.bin",
+            Box::pin(std::io::Cursor::new(vec![0x01; 4096])),
+            None,
+            Some(4096),
+            Compression::None,
+        )
+        .await
+        .unwrap();
+    assert!(tokio::fs::try_exists(&buffered.tmp_path).await.unwrap());
+
+    // Pruning removes an empty `.uploads`; the next write must recreate it, not fail.
+    tokio::fs::remove_file(&buffered.tmp_path).await.unwrap();
+    tokio::fs::remove_dir(blobs.uploads_dir("bucket"))
+        .await
+        .unwrap();
+
+    let streamed = blobs
+        .write_flat_object_temp(
+            "bucket",
+            "large.bin",
+            Box::pin(std::io::Cursor::new(vec![0x02; 300 * 1024])),
+            None,
+            Some(300 * 1024),
+            Compression::None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(streamed.size, 300 * 1024);
+    assert!(tokio::fs::try_exists(&streamed.tmp_path).await.unwrap());
+    assert_eq!(
+        streamed.tmp_path.parent(),
+        Some(blobs.uploads_dir("bucket").as_path())
+    );
 }
