@@ -137,11 +137,11 @@ impl MetadataStore for PgMetadataStore {
     }
 
     async fn get_bucket_cors(&self, bucket: &str) -> Result<Vec<CorsRule>, StorageError> {
-        meta_op!(self, "get_bucket_cors", {
-            Ok(repos::get_bucket_cors(&self.ctx, bucket)
-                .await?
-                .unwrap_or_default())
-        })
+        meta_op!(
+            self,
+            "get_bucket_cors",
+            repos::get_bucket_cors(&self.ctx, bucket).await
+        )
     }
 
     async fn delete_bucket_cors(&self, bucket: &str) -> Result<(), StorageError> {

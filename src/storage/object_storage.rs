@@ -17,19 +17,19 @@ use super::blob::{
     verify_folder_marker_body,
 };
 use super::checksum::DeclaredDigests;
-use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
-use super::metadata::{MetadataStore, PutBucketContext};
+use super::lifecycle::{action_cutoff, rule_prefix};
+use super::metadata::MetadataStore;
 use super::traits::{ListPage, Storage};
 use super::upload_locks::UploadLocks;
 use super::{
     BatchDeleteObject, BucketMeta, ByteStream, ChecksumAlgorithm, CorsRule, DeleteResult,
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
-    StorageError, VersioningState, normalize_object_meta, validate_bucket_name,
+    StorageError, VersioningState, validate_bucket_name,
 };
 use crate::cache::MetricsLruCache;
 use crate::db::repos::{
     BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, KeyWrite, LifecycleProbe,
-    LifecycleTarget, ReplacedEntries,
+    LifecycleTarget, PutBucketContext, ReplacedEntries,
 };
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
@@ -149,7 +149,7 @@ where
 /// (see `ObjectMeta::version_file_id`), so the new write must come after the existing null, or
 /// the two would share one file name.
 fn versioned_last_modified(existing_null: Option<&ObjectMeta>) -> String {
-    let now = ObjectStorage::now_ts();
+    let now = crate::db::repos::format_ts(chrono::Utc::now());
     match existing_null {
         Some(null) if null.last_modified >= now => {
             let bumped = chrono::DateTime::parse_from_rfc3339(&null.last_modified)
@@ -321,10 +321,63 @@ impl ObjectStorage {
             != crate::storage::VersioningState::Unversioned)
     }
 
-    pub(super) fn now_ts() -> String {
-        chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
+    /// Validates the names and reads the current row for a read path. A delete marker reads as
+    /// `NotFound`, the same as a missing key.
+    async fn readable_meta(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
+        validate_bucket_name(bucket)?;
+        validate_key(key)?;
+        let meta = self.meta.get_object_for_read(bucket, key).await?;
+        if meta.is_delete_marker {
+            return Err(StorageError::NotFound(key.to_string()));
+        }
+        Ok(meta)
+    }
+
+    /// Re-reads the row after its payload failed to open with `NotFound` or `VersionNotFound`. A
+    /// compression swap or a newer write causes that, and a stale row from the object read cache
+    /// can be the cause. The re-read bypasses the cache and feeds the caller's single retry.
+    ///
+    /// Returns `None` when the original `error` should stand: it is not a missing payload, the
+    /// fresh row is a delete marker, or `require_same_write` is set and the fresh row is a different
+    /// write. Callers with `require_same_write` have already sent headers from `stale`. `version_id`
+    /// selects the version row, or the current row when `None`.
+    async fn fresh_row_after_missing_payload(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+        stale: &ObjectMeta,
+        error: &StorageError,
+        require_same_write: bool,
+    ) -> Result<Option<ObjectMeta>, StorageError> {
+        if !matches!(
+            error,
+            StorageError::NotFound(_) | StorageError::VersionNotFound(_)
+        ) {
+            return Ok(None);
+        }
+        self.meta.invalidate_object(bucket, key).await;
+        let fresh = match version_id {
+            Some(version_id) => {
+                self.meta
+                    .get_object_version_meta(bucket, key, version_id)
+                    .await?
+            }
+            None => self.meta.get_object_for_read(bucket, key).await?,
+        };
+        if fresh.is_delete_marker {
+            return Ok(None);
+        }
+        // A current null has version_id None, while a later null row carries Some("null"); the
+        // comparison is exact so those two are never taken for the same write.
+        let same_write = stale.size == fresh.size
+            && stale.etag == fresh.etag
+            && stale.last_modified == fresh.last_modified
+            && stale.version_id == fresh.version_id;
+        if require_same_write && !same_write {
+            return Ok(None);
+        }
+        Ok(Some(fresh))
     }
 
     /// Publishes a written payload and records its row, keeping the previous file until the row is
@@ -564,11 +617,7 @@ impl ObjectStorage {
         }
         Ok(())
     }
-}
 
-// Private async helpers extracted from trait impl methods so timing wrappers
-// in the trait impl can delegate to them from an inherent impl block.
-impl ObjectStorage {
     async fn put_object_inner(
         &self,
         bucket: &str,
@@ -588,7 +637,7 @@ impl ObjectStorage {
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();
-            let last_modified = Self::now_ts();
+            let last_modified = crate::db::repos::format_ts(chrono::Utc::now());
             let mut meta = ObjectMeta {
                 key: key.to_string(),
                 size: 0,
@@ -606,7 +655,6 @@ impl ObjectStorage {
                 part_sizes: None,
                 compressed_size: None,
             };
-            normalize_object_meta(&mut meta, &prep.owner_id, &prep.owner_display_name);
             let version_id = if prep.versioning == VersioningState::Unversioned {
                 self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
                 None
@@ -648,7 +696,7 @@ impl ObjectStorage {
             .await?;
 
         // The version id and last_modified are assigned by `finalize_written_object` under the key lock.
-        let mut object_meta = ObjectMeta {
+        let object_meta = ObjectMeta {
             key: key.to_string(),
             size: written.size,
             etag: written.etag.clone(),
@@ -665,9 +713,6 @@ impl ObjectStorage {
             part_sizes: None,
             compressed_size: written.compressed_size,
         };
-        let owner_id = object_meta.owner_id.clone();
-        let owner_name = object_meta.owner_display_name.clone();
-        normalize_object_meta(&mut object_meta, &owner_id, &owner_name);
 
         self.finalize_written_object(bucket, key, object_meta, written, prep)
             .await
@@ -1385,7 +1430,7 @@ impl ObjectStorage {
             part_number,
             etag: staged.etag.clone(),
             size: staged.size,
-            last_modified: Self::now_ts(),
+            last_modified: crate::db::repos::format_ts(chrono::Utc::now()),
             checksum_algorithm: staged.checksum_algorithm,
             checksum_value: staged.checksum_value.clone(),
         };
@@ -1605,7 +1650,7 @@ impl ObjectStorage {
                         );
                         return false;
                     }
-                    rule_matches_prefix(task.rule, key)
+                    true
                 })
                 .collect();
             outcome.absorb(self.expire_objects_page(task, candidate_keys).await);
@@ -1724,7 +1769,7 @@ impl ObjectStorage {
                         );
                         return false;
                     }
-                    rule_matches_prefix(task.rule, &version.key)
+                    true
                 })
                 .collect();
             outcome.absorb(self.expire_noncurrent_page(task, candidate_versions).await);
@@ -2086,18 +2131,24 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         let t = std::time::Instant::now();
         let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
+            let meta = self.readable_meta(bucket, key).await?;
             let versioned = self.bucket_is_versioned(bucket).await?;
-            let stream = self
-                .blobs
-                .open_object(bucket, key, &meta, versioned)
-                .await?;
-            Ok((stream, meta))
+            match self.blobs.open_object(bucket, key, &meta, versioned).await {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object(bucket, key, &fresh, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = result.as_ref().map(|(_, meta)| meta.size).unwrap_or(0);
@@ -2116,18 +2167,28 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         let t = std::time::Instant::now();
         let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
+            let meta = self.readable_meta(bucket, key).await?;
             let versioned = self.bucket_is_versioned(bucket).await?;
-            let stream = self
+            match self
                 .blobs
                 .open_object_range(bucket, key, &meta, offset, length, versioned)
-                .await?;
-            Ok((stream, meta))
+                .await
+            {
+                Ok(stream) => Ok((stream, meta)),
+                Err(error) => {
+                    let Some(fresh) = self
+                        .fresh_row_after_missing_payload(bucket, key, None, &meta, &error, false)
+                        .await?
+                    else {
+                        return Err(error);
+                    };
+                    let stream = self
+                        .blobs
+                        .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                        .await?;
+                    Ok((stream, fresh))
+                }
+            }
         }
         .await;
         let bytes = if result.is_ok() { length } else { 0 };
@@ -2137,16 +2198,7 @@ impl Storage for ObjectStorage {
 
     async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectMeta, StorageError> {
         let t = std::time::Instant::now();
-        let result = async {
-            validate_bucket_name(bucket)?;
-            validate_key(key)?;
-            let meta = self.meta.get_object_for_read(bucket, key).await?;
-            if meta.is_delete_marker {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
-            Ok(meta)
-        }
-        .await;
+        let result = self.readable_meta(bucket, key).await;
         self.record("head_object", t.elapsed(), 0);
         result
     }
@@ -2160,9 +2212,24 @@ impl Storage for ObjectStorage {
         length: u64,
     ) -> Result<ByteStream, StorageError> {
         let versioned = self.bucket_is_versioned(bucket).await?;
-        self.blobs
+        match self
+            .blobs
             .open_object_range(bucket, key, meta, offset, length, versioned)
             .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(bucket, key, None, meta, &error, true)
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_object_range(bucket, key, &fresh, offset, length, versioned)
+                    .await
+            }
+        }
     }
 
     async fn get_object_tagging(
@@ -2316,7 +2383,7 @@ impl Storage for ObjectStorage {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 content_type: content_type.to_string(),
-                initiated: Self::now_ts(),
+                initiated: crate::db::repos::format_ts(chrono::Utc::now()),
                 checksum_algorithm,
                 side_rows,
             };
@@ -2460,11 +2527,33 @@ impl Storage for ObjectStorage {
         if meta.version_id.is_none() {
             return self.get_object(bucket, key).await;
         }
-        let stream = self
+        match self
             .blobs
             .open_version(bucket, key, &meta.version_file_id(), &meta)
-            .await?;
-        Ok((stream, meta))
+            .await
+        {
+            Ok(stream) => Ok((stream, meta)),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        &meta,
+                        &error,
+                        false,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                let stream = self
+                    .blobs
+                    .open_version(bucket, key, &fresh.version_file_id(), &fresh)
+                    .await?;
+                Ok((stream, fresh))
+            }
+        }
     }
 
     async fn open_version_range(
@@ -2478,12 +2567,41 @@ impl Storage for ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         // A current null has no version id, so its bytes are the current object's.
-        if meta.version_id.is_none() {
+        let Some(version_id) = meta.version_id.as_deref() else {
             return self.open_range(bucket, key, meta, offset, length).await;
-        }
-        self.blobs
+        };
+        match self
+            .blobs
             .open_version_range(bucket, key, &meta.version_file_id(), meta, offset, length)
             .await
+        {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                let Some(fresh) = self
+                    .fresh_row_after_missing_payload(
+                        bucket,
+                        key,
+                        Some(version_id),
+                        meta,
+                        &error,
+                        true,
+                    )
+                    .await?
+                else {
+                    return Err(error);
+                };
+                self.blobs
+                    .open_version_range(
+                        bucket,
+                        key,
+                        &fresh.version_file_id(),
+                        &fresh,
+                        offset,
+                        length,
+                    )
+                    .await
+            }
+        }
     }
 
     async fn head_object_version(
@@ -2568,6 +2686,33 @@ impl Storage for ObjectStorage {
                         "housekeeping: removing stale upload {bucket}/{upload_id} failed: {error}"
                     );
                 }
+            }
+        }
+        // Upload directories with no row are left by older versions. Each is re-checked under the
+        // upload's lock, and only a database answer of "no such upload" lets it go.
+        let stale_dir_before = std::time::SystemTime::from(stale_before);
+        for (bucket, upload_id) in self
+            .blobs
+            .stale_upload_dir_candidates(stale_dir_before)
+            .await
+        {
+            let _upload_guard = self.upload_locks.write(&upload_id).await;
+            match self.meta.get_multipart_upload(&upload_id).await {
+                Err(StorageError::UploadNotFound(_)) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: looking up upload {upload_id} failed, keeping its directory: {error}"
+                    );
+                    continue;
+                }
+            }
+            if self
+                .blobs
+                .remove_stale_upload_dirs(&bucket, &upload_id, stale_dir_before)
+                .await
+            {
+                uploads_removed += 1;
             }
         }
         let temp_removed = self.blobs.housekeeping_temp_sweep().await;

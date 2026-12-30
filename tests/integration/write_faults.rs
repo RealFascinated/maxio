@@ -17,7 +17,7 @@ use maxio::storage::{
     Storage, StorageError, VersioningState,
 };
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
 
 use crate::common::*;
@@ -1426,6 +1426,232 @@ async fn compression_job_skips_rows_with_a_non_canonical_key() {
             .unwrap(),
         CompressOutcome::Skipped
     );
+}
+
+/// Runs the compression job on `KEY`, or on `version_id` if given, to completion.
+async fn compress_to_completion(
+    storage: &Arc<dyn Storage>,
+    version_id: Option<&str>,
+) -> CompressOutcome {
+    COMPRESSION_JOB
+        .scope((), async {
+            match version_id {
+                Some(version_id) => storage.compress_version(BUCKET, KEY, version_id).await,
+                None => storage.compress_object(BUCKET, KEY).await,
+            }
+        })
+        .await
+        .unwrap()
+}
+
+/// Reads a whole body into memory.
+async fn body_bytes(mut body: impl AsyncRead + Unpin) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    body.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+/// A reader holding the row from before the compression swap still gets the plain bytes.
+#[tokio::test]
+async fn open_range_with_a_pre_compression_row_serves_plain_bytes() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    let old_meta = storage.head_object(BUCKET, KEY).await.unwrap();
+
+    assert!(matches!(
+        compress_to_completion(&storage, None).await,
+        CompressOutcome::Compressed { .. }
+    ));
+    assert!(
+        storage
+            .head_object(BUCKET, KEY)
+            .await
+            .unwrap()
+            .compressed_size
+            .is_some()
+    );
+
+    let body = storage
+        .open_range(BUCKET, KEY, &old_meta, 0, old_meta.size)
+        .await
+        .unwrap();
+    assert_eq!(body_bytes(body).await, payload(1));
+}
+
+/// Version counterpart of `open_range_with_a_pre_compression_row_serves_plain_bytes`.
+#[tokio::test]
+async fn open_version_range_with_a_pre_compression_row_serves_plain_bytes() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    storage
+        .set_compression(BUCKET, Compression::None)
+        .await
+        .unwrap();
+    storage
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let old = write_key(Arc::clone(&storage), payload(1)).await.unwrap();
+    write_key(Arc::clone(&storage), payload(2)).await.unwrap();
+    let old_version = old.version_id.unwrap();
+    let old_meta = storage
+        .head_object_version(BUCKET, KEY, &old_version)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        compress_to_completion(&storage, Some(&old_version)).await,
+        CompressOutcome::Compressed { .. }
+    ));
+
+    let body = storage
+        .open_version_range(BUCKET, KEY, &old_meta, 0, old_meta.size)
+        .await
+        .unwrap();
+    assert_eq!(body_bytes(body).await, payload(1));
+}
+
+/// A GET after the swap must not fail when the object read cache held the raw row.
+#[tokio::test]
+async fn get_object_after_compression_with_a_cached_raw_row_serves_plain_bytes() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    raw_object(&storage, 1).await;
+    assert_eq!(read(&storage, KEY).await, payload(1));
+
+    assert!(matches!(
+        compress_to_completion(&storage, None).await,
+        CompressOutcome::Compressed { .. }
+    ));
+
+    assert_eq!(read(&storage, KEY).await, payload(1));
+}
+
+/// Stores `bytes` under `key` in the versioned test bucket.
+async fn put_bytes(storage: &Arc<dyn Storage>, key: &str, bytes: Vec<u8>) -> PutResult {
+    storage
+        .put_object(
+            BUCKET,
+            key,
+            "application/octet-stream",
+            Box::pin(std::io::Cursor::new(bytes)),
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Full, range and versioned GETs keep returning exact bytes while the job compresses the
+/// current objects and their old versions. Nothing sleeps: the readers and the job run as
+/// concurrent tasks for the whole test.
+#[tokio::test]
+async fn reads_stay_exact_while_objects_are_compressed() {
+    const KEYS: [&str; 2] = ["stress-0.bin", "stress-1.bin"];
+    const ROUNDS: usize = 3;
+    const READERS: usize = 3;
+    const RANGE_OFFSET: u64 = 1000;
+    const RANGE_LENGTH: u64 = 100_000;
+
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    storage
+        .set_compression(BUCKET, Compression::None)
+        .await
+        .unwrap();
+    storage
+        .set_versioning_state(BUCKET, VersioningState::Enabled)
+        .await
+        .unwrap();
+    // Each entry: key, old version id, old bytes, current bytes.
+    let mut objects = Vec::new();
+    for (index, key) in KEYS.iter().enumerate() {
+        let seed = index as u8 * 10;
+        let old = put_bytes(&storage, key, payload(seed + 1)).await;
+        put_bytes(&storage, key, payload(seed + 2)).await;
+        objects.push((
+            *key,
+            old.version_id.unwrap(),
+            payload(seed + 1),
+            payload(seed + 2),
+        ));
+    }
+    let objects = Arc::new(objects);
+
+    let compressor = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        let objects = Arc::clone(&objects);
+        async move {
+            for (key, old_version, _, _) in objects.iter() {
+                COMPRESSION_JOB
+                    .scope((), async {
+                        storage.compress_object(BUCKET, key).await.unwrap();
+                        storage
+                            .compress_version(BUCKET, key, old_version)
+                            .await
+                            .unwrap();
+                    })
+                    .await;
+            }
+        }
+    });
+    let mut readers = Vec::new();
+    for _ in 0..READERS {
+        readers.push(tokio::spawn({
+            let storage = Arc::clone(&storage);
+            let objects = Arc::clone(&objects);
+            async move {
+                for _ in 0..ROUNDS {
+                    for (key, old_version, old_bytes, current_bytes) in objects.iter() {
+                        let (body, _) = storage.get_object(BUCKET, key).await.unwrap();
+                        assert!(
+                            body_bytes(body).await == *current_bytes,
+                            "full GET of {key}"
+                        );
+
+                        let (body, _) = storage
+                            .get_object_range(BUCKET, key, RANGE_OFFSET, RANGE_LENGTH)
+                            .await
+                            .unwrap();
+                        let range_end = (RANGE_OFFSET + RANGE_LENGTH) as usize;
+                        assert!(
+                            body_bytes(body).await
+                                == current_bytes[RANGE_OFFSET as usize..range_end],
+                            "range GET of {key}"
+                        );
+
+                        let (body, _) = storage
+                            .get_object_version(BUCKET, key, old_version)
+                            .await
+                            .unwrap();
+                        assert!(
+                            body_bytes(body).await == *old_bytes,
+                            "versioned GET of {key}"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+
+    compressor.await.expect("compressor panicked");
+    for reader in readers {
+        reader.await.expect("reader saw a failed or wrong read");
+    }
+    for (key, _, _, _) in objects.iter() {
+        assert!(
+            storage
+                .head_object(BUCKET, key)
+                .await
+                .unwrap()
+                .compressed_size
+                .is_some(),
+            "{key} was never compressed"
+        );
+    }
 }
 
 /// Names of the payload files kept for `KEY` in `fixture`'s data dir, sorted.

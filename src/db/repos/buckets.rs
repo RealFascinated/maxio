@@ -316,14 +316,11 @@ pub async fn put_bucket_cors(
     Ok(())
 }
 
-pub async fn get_bucket_cors(
-    ctx: &DbContext,
-    bucket: &str,
-) -> Result<Option<Vec<CorsRule>>, StorageError> {
+pub async fn get_bucket_cors(ctx: &DbContext, bucket: &str) -> Result<Vec<CorsRule>, StorageError> {
     validate_bucket_name(bucket)?;
     if let Some(entry) = ctx.bucket_cache().get(bucket) {
         if entry.cors_loaded {
-            return Ok(Some(entry.cors_rules));
+            return Ok(entry.cors_rules);
         }
     } else {
         ctx.bucket_cache().record_miss();
@@ -331,7 +328,7 @@ pub async fn get_bucket_cors(
     let mut conn = get_conn(ctx.pool()).await?;
     let entry = load_bucket_cache_entry(&mut conn, bucket).await?;
     ctx.bucket_cache().insert(bucket, entry.clone());
-    Ok(Some(entry.cors_rules))
+    Ok(entry.cors_rules)
 }
 
 pub async fn delete_bucket_cors(ctx: &DbContext, bucket: &str) -> Result<(), StorageError> {

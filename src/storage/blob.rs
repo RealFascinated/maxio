@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::task::TaskTracker;
@@ -247,7 +247,8 @@ impl BlobStorage {
         }
     }
 
-    /// Locates the payload file and returns it with its length on disk. In a versioned bucket
+    /// Opens the payload file and returns it with its length on disk. The length is read from the
+    /// open handle, so it always describes the bytes that will be read. In a versioned bucket
     /// the object's version file wins over the cache and the flat file: it is never rewritten,
     /// while a crash can leave the flat file holding bytes from a write that never committed.
     async fn resolve_read_path(
@@ -256,34 +257,31 @@ impl BlobStorage {
         key: &str,
         meta: &ObjectMeta,
         versioned: bool,
-    ) -> Result<(PathBuf, u64), StorageError> {
+    ) -> Result<(fs::File, u64), StorageError> {
         if versioned && !key.ends_with('/') {
             let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
-            match fs::metadata(&version_path).await {
-                Ok(m) if meta.accepts_stored_len(m.len()) => {
+            if let Some((file, m)) = open_file_if_present(&version_path).await? {
+                if meta.accepts_stored_len(m.len()) {
                     return Ok(self
-                        .resolve_version_read_path(bucket, key, meta, version_path, &m)
+                        .resolve_version_read_path(bucket, key, meta, file, &m)
                         .await);
                 }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StorageError::Io(e)),
             }
         }
 
         if let Some(cache) = &self.cache {
             let cache_path = cache.object_path(bucket, key);
-            match fs::metadata(&cache_path).await {
-                Ok(m) if meta.accepts_stored_len(m.len()) => {
+            match open_file_if_present(&cache_path).await {
+                Ok(Some((file, m))) if meta.accepts_stored_len(m.len()) => {
                     cache.record_read_hit(bucket, key, m.len()).await;
-                    return Ok((cache_path, m.len()));
+                    return Ok((file, m.len()));
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     // Partial/stale cache file from an interrupted write. Dirty and publishing
                     // files may hold the only copy of their bytes, so they are kept.
                     cache.discard_stale_entry(bucket, key).await;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None) => {
                     // Not `remove_entry`: a write may have published this key since the lookup,
                     // and its queued removal could drop that write's dirty mark.
                     cache.discard_stale_entry(bucket, key).await;
@@ -293,20 +291,16 @@ impl BlobStorage {
         }
 
         let data_path = self.object_path(bucket, key);
-        let len = match fs::metadata(&data_path).await {
-            Ok(m) if meta.accepts_stored_len(m.len()) => m.len(),
-            Ok(_) => return Err(StorageError::NotFound(key.to_string())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StorageError::NotFound(key.to_string()));
-            }
-            Err(e) => return Err(StorageError::Io(e)),
+        let (file, len) = match open_file_if_present(&data_path).await? {
+            Some((file, m)) if meta.accepts_stored_len(m.len()) => (file, m.len()),
+            _ => return Err(StorageError::NotFound(key.to_string())),
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path.clone());
+            cache.fill_in_background(bucket, key, data_path);
         }
 
-        Ok((data_path, len))
+        Ok((file, len))
     }
 
     /// Serves a versioned object from its cache file when that file is a copy of the version
@@ -321,26 +315,26 @@ impl BlobStorage {
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
-        version_path: PathBuf,
+        version_file: fs::File,
         version_meta: &std::fs::Metadata,
-    ) -> (PathBuf, u64) {
+    ) -> (fs::File, u64) {
         let version_len = version_meta.len();
         let Some(cache) = &self.cache else {
-            return (version_path, version_len);
+            return (version_file, version_len);
         };
         let cache_path = cache.object_path(bucket, key);
-        match fs::metadata(&cache_path).await {
-            Ok(cache_meta)
+        match open_file_if_present(&cache_path).await {
+            Ok(Some((cache_file, cache_meta)))
                 if meta.accepts_stored_len(cache_meta.len())
                     && is_copy(&cache_meta, version_meta) =>
             {
                 cache.record_read_hit(bucket, key, cache_meta.len()).await;
-                return (cache_path, cache_meta.len());
+                return (cache_file, cache_meta.len());
             }
-            // Other stat errors leave the cache alone. A missing or mismatched entry is dropped
-            // unless dirty or publishing, and only a dropped entry is refilled.
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
-            Ok(_) | Err(_) => {
+            // Other open or stat errors leave the cache alone. A missing or mismatched entry is
+            // dropped unless dirty or publishing, and only a dropped entry is refilled.
+            Err(_) => {}
+            Ok(_) => {
                 let object_path = self.object_path(bucket, key);
                 let is_current = fs::metadata(&object_path)
                     .await
@@ -350,7 +344,7 @@ impl BlobStorage {
                 }
             }
         }
-        (version_path, version_len)
+        (version_file, version_len)
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
@@ -419,8 +413,8 @@ impl BlobStorage {
         let obj_path = object_path_in(write_base, bucket, key);
         let write_path = temp_payload_path(write_base, bucket);
 
-        if let Some(size) = content_length {
-            if size > SMALL_OBJECT_THRESHOLD {
+        let data = match content_length {
+            Some(size) if size > SMALL_OBJECT_THRESHOLD => {
                 return self
                     .write_flat_object_temp_streaming(
                         bucket,
@@ -434,52 +428,46 @@ impl BlobStorage {
                     )
                     .await;
             }
-            let mut data = Vec::with_capacity(size as usize);
-            body.read_to_end(&mut data)
-                .await
-                .map_err(StorageError::Io)?;
-            return self
-                .write_flat_object_temp_buffered(
-                    bucket,
-                    obj_path,
-                    write_path,
-                    data,
-                    checksum,
-                    compression,
-                    declared,
-                )
-                .await;
-        }
-
-        let mut chunk = [0u8; SMALL_WRITE_READ_CHUNK];
-        let mut prefix = Vec::with_capacity(SMALL_WRITE_READ_CHUNK);
-        loop {
-            let n = body.read(&mut chunk).await?;
-            if n == 0 {
-                break;
+            Some(size) => {
+                let mut data = Vec::with_capacity(size as usize);
+                body.read_to_end(&mut data)
+                    .await
+                    .map_err(StorageError::Io)?;
+                data
             }
-            prefix.extend_from_slice(&chunk[..n]);
-            if prefix.len() as u64 > SMALL_OBJECT_THRESHOLD {
-                return self
-                    .write_flat_object_temp_streaming(
-                        bucket,
-                        obj_path,
-                        write_path,
-                        prefix,
-                        body,
-                        checksum,
-                        compression,
-                        declared,
-                    )
-                    .await;
+            None => {
+                let mut chunk = [0u8; SMALL_WRITE_READ_CHUNK];
+                let mut prefix = Vec::with_capacity(SMALL_WRITE_READ_CHUNK);
+                loop {
+                    let n = body.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    prefix.extend_from_slice(&chunk[..n]);
+                    if prefix.len() as u64 > SMALL_OBJECT_THRESHOLD {
+                        return self
+                            .write_flat_object_temp_streaming(
+                                bucket,
+                                obj_path,
+                                write_path,
+                                prefix,
+                                body,
+                                checksum,
+                                compression,
+                                declared,
+                            )
+                            .await;
+                    }
+                }
+                prefix
             }
-        }
+        };
 
         self.write_flat_object_temp_buffered(
             bucket,
             obj_path,
             write_path,
-            prefix,
+            data,
             checksum,
             compression,
             declared,
@@ -685,12 +673,25 @@ impl BlobStorage {
         meta: &ObjectMeta,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        match self.try_open_object(bucket, key, meta, versioned).await {
-            Err(error) if self.cache_file_vanished(&error) => {
-                self.try_open_object(bucket, key, meta, versioned).await
-            }
-            opened => opened,
+        let (file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        self.record_drive_read();
+        if meta.is_compressed_len(len) {
+            return compression::open_range(file, len, meta.size, 0, meta.size).await;
         }
+        if meta.size <= SMALL_OBJECT_THRESHOLD {
+            // One blocking call for the whole file: async reads would each make their own.
+            let mut file = file.into_std().await;
+            let data = tokio::task::spawn_blocking(move || {
+                let mut data = vec![0u8; len as usize];
+                std::io::Read::read_exact(&mut file, &mut data)?;
+                Ok::<_, std::io::Error>(data)
+            })
+            .await
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
+            .map_err(StorageError::Io)?;
+            return Ok(Box::pin(std::io::Cursor::new(data)));
+        }
+        Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, file)))
     }
 
     /// Range variant of `open_object`; `versioned` has the same meaning.
@@ -703,86 +704,24 @@ impl BlobStorage {
         length: u64,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        match self
-            .try_open_object_range(bucket, key, meta, offset, length, versioned)
+        let (mut file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        self.record_drive_read();
+        if meta.is_compressed_len(len) {
+            return compression::open_range(file, len, meta.size, offset, length).await;
+        }
+        file.seek(std::io::SeekFrom::Start(offset))
             .await
-        {
-            Err(error) if self.cache_file_vanished(&error) => {
-                self.try_open_object_range(bucket, key, meta, offset, length, versioned)
-                    .await
-            }
-            opened => opened,
-        }
-    }
-
-    /// Whether an open failed because the cache dropped the file after the read picked it. The
-    /// bytes are on the data drive by then, so picking the file again finds them.
-    fn cache_file_vanished(&self, error: &StorageError) -> bool {
-        self.cache.is_some()
-            && matches!(error, StorageError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
-    }
-
-    async fn try_open_object(
-        &self,
-        bucket: &str,
-        key: &str,
-        meta: &ObjectMeta,
-        versioned: bool,
-    ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
-        self.record_drive_read();
-        if meta.is_compressed_len(len) {
-            return compression::open_range(&obj_path, len, meta.size, 0, meta.size).await;
-        }
-        if meta.size <= SMALL_OBJECT_THRESHOLD {
-            let data = fs::read(&obj_path).await.map_err(StorageError::Io)?;
-            return Ok(Box::pin(std::io::Cursor::new(data)));
-        }
-        let file = fs::File::open(&obj_path).await.map_err(StorageError::Io)?;
-        Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, file)))
-    }
-
-    async fn try_open_object_range(
-        &self,
-        bucket: &str,
-        key: &str,
-        meta: &ObjectMeta,
-        offset: u64,
-        length: u64,
-        versioned: bool,
-    ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
-        self.record_drive_read();
-        if meta.is_compressed_len(len) {
-            return compression::open_range(&obj_path, len, meta.size, offset, length).await;
-        }
+            .map_err(StorageError::Io)?;
         if length <= SMALL_OBJECT_THRESHOLD {
-            let mut file = fs::File::open(&obj_path).await.map_err(StorageError::Io)?;
-            file.seek(std::io::SeekFrom::Start(offset))
-                .await
-                .map_err(StorageError::Io)?;
             let mut data = vec![0u8; length as usize];
             file.read_exact(&mut data).await.map_err(StorageError::Io)?;
             return Ok(Box::pin(std::io::Cursor::new(data)));
         }
-        let mut file = fs::File::open(&obj_path).await.map_err(StorageError::Io)?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(StorageError::Io)?;
         let limited = file.take(length);
         Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, limited)))
     }
 
     pub async fn unlink_object(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
-        self.unlink_object_inner(bucket, key, true).await
-    }
-
-    async fn unlink_object_inner(
-        &self,
-        bucket: &str,
-        key: &str,
-        cleanup_parents: bool,
-    ) -> Result<(), StorageError> {
         let obj_path = self.object_path(bucket, key);
         let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
 
@@ -790,15 +729,13 @@ impl BlobStorage {
             cache.remove_entry(bucket, key).await;
             let cache_path = cache.object_path(bucket, key);
             let _ = remove_file_if_exists(&cache_path).await;
-            if cleanup_parents {
-                let cache_bucket_dir = cache.buckets_dir().join(bucket);
-                if let Some(cache_parent) = cache_path.parent() {
-                    remove_emptied_ancestors(
-                        HashSet::from([cache_parent.to_path_buf()]),
-                        &cache_bucket_dir,
-                    )
-                    .await;
-                }
+            let cache_bucket_dir = cache.buckets_dir().join(bucket);
+            if let Some(cache_parent) = cache_path.parent() {
+                remove_emptied_ancestors(
+                    HashSet::from([cache_parent.to_path_buf()]),
+                    &cache_bucket_dir,
+                )
+                .await;
             }
         }
 
@@ -807,28 +744,14 @@ impl BlobStorage {
             let bucket_dir = self.buckets_dir.join(bucket);
             tokio::spawn(async move {
                 let _ = remove_file_if_exists(&obj_path).await;
-                if cleanup_parents {
-                    let mut dir = obj_path.parent().map(|p| p.to_path_buf());
-                    while let Some(d) = dir {
-                        if d == bucket_dir {
-                            break;
-                        }
-                        match fs::remove_dir(&d).await {
-                            Ok(()) => {}
-                            Err(_) => break,
-                        }
-                        dir = d.parent().map(|p| p.to_path_buf());
-                    }
-                }
+                remove_empty_parents(&obj_path, &bucket_dir).await;
             });
             return Ok(());
         }
 
         remove_file_if_exists(&obj_path).await?;
         self.record_drive_write();
-        if cleanup_parents {
-            self.cleanup_empty_parents(bucket, key).await;
-        }
+        remove_empty_parents(&obj_path, &self.buckets_dir.join(bucket)).await;
         Ok(())
     }
 
@@ -844,7 +767,6 @@ impl BlobStorage {
         if keys.is_empty() {
             return Ok(());
         }
-        use std::sync::Arc;
         use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
@@ -920,28 +842,7 @@ impl BlobStorage {
             });
             return Ok(());
         }
-        match fs::remove_dir_all(&path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(StorageError::Io(e)),
-        }
-        Ok(())
-    }
-
-    pub async fn cleanup_empty_parents(&self, bucket: &str, key: &str) {
-        let obj_path = self.object_path(bucket, key);
-        let bucket_dir = self.buckets_dir.join(bucket);
-        let mut dir = obj_path.parent().map(|p| p.to_path_buf());
-        while let Some(d) = dir {
-            if d == bucket_dir {
-                break;
-            }
-            match fs::remove_dir(&d).await {
-                Ok(()) => {}
-                Err(_) => break,
-            }
-            dir = d.parent().map(|p| p.to_path_buf());
-        }
+        remove_dir_all_if_exists(&path).await
     }
 
     /// Streams a part body into a temp file and verifies its checksum. The part file itself is
@@ -1312,10 +1213,6 @@ impl BlobStorage {
         pairs: &[(String, String)],
         concurrency: usize,
     ) -> Result<(), StorageError> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        use std::sync::Arc;
         use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
@@ -1371,20 +1268,16 @@ impl BlobStorage {
             return Ok(Box::pin(tokio::io::empty()));
         }
         let ver_data_path = self.version_data_path(bucket, key, version_id);
-        let len = fs::metadata(&ver_data_path)
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    StorageError::VersionNotFound(version_id.to_string())
-                } else {
-                    StorageError::Io(e)
-                }
-            })?
-            .len();
-        if meta.is_compressed_len(len) {
-            return compression::open_range(&ver_data_path, len, meta.size, offset, length).await;
+        let (mut file, len) = match open_file_if_present(&ver_data_path).await? {
+            Some((file, m)) => (file, m.len()),
+            None => return Err(StorageError::VersionNotFound(version_id.to_string())),
+        };
+        if !meta.accepts_stored_len(len) {
+            return Err(StorageError::VersionNotFound(version_id.to_string()));
         }
-        let mut file = fs::File::open(&ver_data_path).await?;
+        if meta.is_compressed_len(len) {
+            return compression::open_range(file, len, meta.size, offset, length).await;
+        }
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(StorageError::Io)?;
@@ -1464,6 +1357,147 @@ impl BlobStorage {
         }
         temp_removed
     }
+
+    /// Buckets dirs that can hold multipart upload directories: the object dir and, when
+    /// write-back caching is on, the cache's buckets dir where uploads are staged.
+    fn upload_base_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.buckets_dir.as_path())
+            .chain(self.cache.as_ref().map(|cache| cache.buckets_dir()))
+    }
+
+    /// `(bucket, upload_id)` pairs with a stale upload directory in any upload base dir. A pair is
+    /// only a candidate: the caller must confirm under the upload's lock that no row owns it.
+    pub async fn stale_upload_dir_candidates(
+        &self,
+        stale_before: SystemTime,
+    ) -> Vec<(String, String)> {
+        let mut candidates = BTreeSet::new();
+        for buckets_dir in self.upload_base_dirs() {
+            candidates.extend(list_stale_upload_dirs(buckets_dir, stale_before).await);
+        }
+        candidates.into_iter().collect()
+    }
+
+    /// Removes the upload directory of `(bucket, upload_id)` from each upload base dir where it is
+    /// still stale. Returns whether any directory was removed.
+    pub async fn remove_stale_upload_dirs(
+        &self,
+        bucket: &str,
+        upload_id: &str,
+        stale_before: SystemTime,
+    ) -> bool {
+        let mut removed_any = false;
+        for buckets_dir in self.upload_base_dirs() {
+            let bucket_dir = buckets_dir.join(bucket);
+            let uploads_dir = bucket_dir.join(".uploads");
+            let upload_dir = uploads_dir.join(upload_id);
+            if !is_real_dir(&bucket_dir).await
+                || !is_real_dir(&uploads_dir).await
+                || !is_stale_upload_dir(&upload_dir, stale_before).await
+            {
+                continue;
+            }
+            match fs::remove_dir_all(&upload_dir).await {
+                Ok(()) => {
+                    removed_any = true;
+                    tracing::info!(
+                        "housekeeping: removed orphan upload {}",
+                        upload_dir.display()
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "housekeeping: failed to remove orphan upload {}: {}",
+                        upload_dir.display(),
+                        error
+                    );
+                }
+            }
+        }
+        removed_any
+    }
+}
+
+/// `(bucket, upload_id)` for each stale, well-named upload directory under `buckets_dir`.
+async fn list_stale_upload_dirs(
+    buckets_dir: &Path,
+    stale_before: SystemTime,
+) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let Ok(mut bucket_entries) = fs::read_dir(buckets_dir).await else {
+        return found;
+    };
+    while let Ok(Some(bucket_entry)) = bucket_entries.next_entry().await {
+        if !matches!(bucket_entry.file_type().await, Ok(ft) if ft.is_dir()) {
+            continue;
+        }
+        let Ok(bucket) = bucket_entry.file_name().into_string() else {
+            continue;
+        };
+        let uploads_dir = bucket_entry.path().join(".uploads");
+        if !is_real_dir(&uploads_dir).await {
+            continue;
+        }
+        let Ok(mut upload_entries) = fs::read_dir(&uploads_dir).await else {
+            continue;
+        };
+        while let Ok(Some(upload_entry)) = upload_entries.next_entry().await {
+            let Ok(upload_id) = upload_entry.file_name().into_string() else {
+                continue;
+            };
+            if is_upload_id(&upload_id)
+                && is_stale_upload_dir(&upload_entry.path(), stale_before).await
+            {
+                found.push((bucket.clone(), upload_id));
+            }
+        }
+    }
+    found
+}
+
+/// True for names `create_multipart_upload` generates: a random (v4) UUID in lowercase hyphenated
+/// form. Anything else in `.uploads` is not ours to remove.
+fn is_upload_id(name: &str) -> bool {
+    uuid::Uuid::parse_str(name).is_ok_and(|uuid| {
+        uuid.get_version() == Some(uuid::Version::Random) && uuid.to_string() == name
+    })
+}
+
+/// True when `path` is a real directory (not a symlink) and it and every direct entry were last
+/// modified before `stale_before`. Any read error, or an mtime in the future, means not stale.
+async fn is_stale_upload_dir(upload_dir: &Path, stale_before: SystemTime) -> bool {
+    let now = SystemTime::now();
+    let is_old = |metadata: &std::fs::Metadata| {
+        metadata
+            .modified()
+            .is_ok_and(|modified| modified < stale_before && modified <= now)
+    };
+    let Ok(dir_metadata) = fs::symlink_metadata(upload_dir).await else {
+        return false;
+    };
+    if !dir_metadata.is_dir() || !is_old(&dir_metadata) {
+        return false;
+    }
+    let Ok(mut entries) = fs::read_dir(upload_dir).await else {
+        return false;
+    };
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => match entry.metadata().await {
+                Ok(metadata) if is_old(&metadata) => {}
+                _ => return false,
+            },
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// True when `path` is a directory and not a symlink to one.
+async fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Removes each of `leaf_dirs` and its ancestors while they stay empty. Goes deepest first, so a
@@ -1611,17 +1645,24 @@ pub async fn verify_folder_marker_body(
     Ok(())
 }
 
-/// Opens `path` and reads its metadata, or returns `None` when it does not exist.
+/// Opens `path` and reads its metadata, or returns `None` when it does not exist. Both happen in one
+/// blocking call, because every object read goes through here.
 async fn open_file_if_present(
     path: &Path,
 ) -> Result<Option<(fs::File, std::fs::Metadata)>, StorageError> {
-    let file = match fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::Io(error)),
-    };
-    let metadata = file.metadata().await.map_err(StorageError::Io)?;
-    Ok(Some((file, metadata)))
+    let path = path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok::<_, std::io::Error>((file, metadata))
+    })
+    .await
+    .map_err(|error| StorageError::Io(std::io::Error::other(error)))?;
+    match opened {
+        Ok((file, metadata)) => Ok(Some((fs::File::from_std(file), metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StorageError::Io(error)),
+    }
 }
 
 /// Whether the file at `path` exists with a length that `meta` accepts. A missing file is `false`.
@@ -2007,6 +2048,18 @@ async fn remove_dir_all_if_exists(path: &Path) -> Result<(), StorageError> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+/// Removes the directories between `obj_path` and `bucket_dir` that the unlink emptied, stopping
+/// at the first one that is not empty or at the bucket directory itself.
+async fn remove_empty_parents(obj_path: &Path, bucket_dir: &Path) {
+    let mut dir = obj_path.parent();
+    while let Some(d) = dir {
+        if d == bucket_dir || fs::remove_dir(d).await.is_err() {
+            break;
+        }
+        dir = d.parent();
     }
 }
 

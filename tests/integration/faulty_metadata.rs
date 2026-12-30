@@ -73,6 +73,8 @@ pub struct FaultPlan {
     object_upsert: Mutex<Option<WriteFault>>,
     part_upsert: Mutex<Option<WriteFault>>,
     multipart_abort: Mutex<Option<WriteFault>>,
+    /// Makes the next `get_multipart_upload` fail with an I/O error, as a lost database connection would.
+    multipart_lookup: Mutex<bool>,
     job_holds: Mutex<Vec<JobCallHold>>,
     /// Calls to `fetch_put_bucket_context` from any task; the first step of every bulk delete.
     put_context_calls: AtomicUsize,
@@ -89,6 +91,10 @@ impl FaultPlan {
 
     pub fn fail_next_abort(&self, fault: WriteFault) {
         *self.multipart_abort.lock().unwrap() = Some(fault);
+    }
+
+    pub fn fail_next_upload_lookup(&self) {
+        *self.multipart_lookup.lock().unwrap() = true;
     }
 
     /// Makes the `nth` (1-based) compression-job call to `method` wait until released.
@@ -676,6 +682,11 @@ impl MetadataStore for FaultyMetadataStore {
         &self,
         upload_id: &str,
     ) -> Result<MultipartUploadMeta, StorageError> {
+        if std::mem::take(&mut *self.plan.multipart_lookup.lock().unwrap()) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected: upload lookup failed",
+            )));
+        }
         self.inner.get_multipart_upload(upload_id).await
     }
 

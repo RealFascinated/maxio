@@ -21,10 +21,6 @@ pub fn rule_prefix(rule: &LifecycleRule) -> &str {
     rule.prefix.as_deref().unwrap_or("")
 }
 
-pub fn rule_matches_prefix(rule: &LifecycleRule, key: &str) -> bool {
-    key.starts_with(rule_prefix(rule))
-}
-
 pub fn action_cutoff(action: &LifecycleAction, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let days = match action {
         LifecycleAction::ExpireObjects { days } => *days,
@@ -149,18 +145,6 @@ pub fn lifecycle_rules_to_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rule_matches_prefix_works() {
-        let rule = LifecycleRule {
-            id: "r1".into(),
-            enabled: true,
-            prefix: Some("logs/".into()),
-            actions: vec![LifecycleAction::ExpireObjects { days: 30 }],
-        };
-        assert!(rule_matches_prefix(&rule, "logs/a.txt"));
-        assert!(!rule_matches_prefix(&rule, "data/a.txt"));
-    }
 
     #[test]
     fn action_cutoff_subtracts_days() {
