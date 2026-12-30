@@ -601,16 +601,14 @@ async fn blob_multipart_publish_after_folder_delete_succeeds() {
 
     let upload_id = "upload-1";
     blobs.ensure_upload_dir("bucket", upload_id).await.unwrap();
-    let (etag, size, _, _) = blobs
-        .write_part(
-            "bucket",
-            upload_id,
-            1,
-            Box::pin(std::io::Cursor::new(vec![0x33; 1024])),
-            None,
-        )
-        .await
-        .unwrap();
+    let (etag, size) = write_test_part(
+        &blobs,
+        "bucket",
+        upload_id,
+        1,
+        Box::pin(std::io::Cursor::new(vec![0x33; 1024])),
+    )
+    .await;
     let part = PartMeta {
         part_number: 1,
         etag,
