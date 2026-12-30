@@ -212,3 +212,201 @@ async fn test_console_bucket_policy_round_trip() {
     assert_eq!(get_after.status(), 200);
     assert!(get_after.json::<serde_json::Value>().await.unwrap()["document"].is_null());
 }
+
+const CONDITIONAL_ALLOW_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::cond-bucket/*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}"#;
+
+#[tokio::test]
+async fn test_bucket_policy_with_condition_rejected() {
+    let base_url = start_server().await;
+    let bucket = "cond-bucket";
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let put = s3_request(
+        "PUT",
+        &format!("{}/{bucket}?policy", base_url),
+        CONDITIONAL_ALLOW_POLICY.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(put.status(), 400);
+    let body = put.text().await.unwrap();
+    assert!(body.contains("MalformedPolicy"), "body: {body}");
+    assert!(body.contains("Condition"), "body: {body}");
+}
+
+#[tokio::test]
+async fn test_bucket_policy_with_not_action_rejected() {
+    let base_url = start_server().await;
+    let bucket = "not-action-bucket";
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","NotAction":"s3:GetObject","Resource":"arn:aws:s3:::not-action-bucket/*"}]}"#;
+    let put = s3_request(
+        "PUT",
+        &format!("{}/{bucket}?policy", base_url),
+        policy.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(put.status(), 400);
+    let body = put.text().await.unwrap();
+    assert!(body.contains("MalformedPolicy"), "body: {body}");
+    assert!(body.contains("NotAction"), "body: {body}");
+}
+
+#[tokio::test]
+async fn test_stored_conditional_allow_grants_nothing() {
+    let (server, storage) = start_server_with_storage().await;
+    let base_url = server.to_string();
+    let bucket = "cond-bucket";
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}/open.txt", base_url),
+            b"public data".to_vec(),
+        )
+        .await
+        .status(),
+        200
+    );
+    // Seeded directly, as if written before conditions were refused.
+    storage
+        .put_bucket_policy(bucket, CONDITIONAL_ALLOW_POLICY)
+        .await
+        .unwrap();
+
+    let anonymous_get = client()
+        .get(format!("{}/{bucket}/open.txt", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous_get.status(), 403);
+}
+
+#[tokio::test]
+async fn test_stored_conditional_deny_still_denies() {
+    let (server, storage) = start_server_with_storage().await;
+    let base_url = server.to_string();
+    let bucket = "deny-bucket";
+    assert_eq!(
+        s3_request("PUT", &format!("{}/{bucket}", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        s3_request(
+            "PUT",
+            &format!("{}/{bucket}/open.txt", base_url),
+            b"public data".to_vec(),
+        )
+        .await
+        .status(),
+        200
+    );
+    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::deny-bucket/*"},{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::deny-bucket/*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}}]}"#;
+    storage.put_bucket_policy(bucket, policy).await.unwrap();
+
+    let anonymous_get = client()
+        .get(format!("{}/{bucket}/open.txt", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous_get.status(), 403);
+}
+
+#[tokio::test]
+async fn test_console_admin_refuses_conditional_policy() {
+    let base_url = start_server().await;
+    let session = console_login(&base_url).await;
+
+    let create_policy = client()
+        .post(format!("{}/api/policies", base_url))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", &*base_url)
+        .json(&serde_json::json!({
+            "name": "conditional-allow",
+            "document": CONDITIONAL_ALLOW_POLICY,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_policy.status(), 400);
+    let body: serde_json::Value = create_policy.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("Condition"),
+        "error: {}",
+        body["error"]
+    );
+
+    let create_user = client()
+        .post(format!("{}/api/users", base_url))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", &*base_url)
+        .json(&serde_json::json!({ "username": "cond-user" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_user.status(), 200);
+
+    let put_inline = client()
+        .put(format!(
+            "{}/api/users/cond-user/policies/cond-inline",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={session}"))
+        .header("origin", &*base_url)
+        .json(&serde_json::json!({ "document": CONDITIONAL_ALLOW_POLICY }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_inline.status(), 400);
+    let body: serde_json::Value = put_inline.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("Condition"),
+        "error: {}",
+        body["error"]
+    );
+}
+
+#[tokio::test]
+async fn test_iam_api_refuses_conditional_user_policy() {
+    let base_url = start_server().await;
+    assert_eq!(
+        iam_action(
+            &base_url,
+            &[("Action", "CreateUser"), ("UserName", "alice")]
+        )
+        .await
+        .status(),
+        200
+    );
+
+    let response = iam_action(
+        &base_url,
+        &[
+            ("Action", "PutUserPolicy"),
+            ("UserName", "alice"),
+            ("PolicyName", "cond"),
+            ("PolicyDocument", CONDITIONAL_ALLOW_POLICY),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("Condition"), "body: {body}");
+}

@@ -180,13 +180,18 @@ pub async fn test_app_state(storage: Arc<dyn Storage>, config: Arc<Config>) -> A
 
 /// Spin up a test server on a random port.
 pub async fn start_server() -> ServerHandle {
+    start_server_with_storage().await.0
+}
+
+/// Like `start_server`, but also returns the server's storage so a test can seed metadata directly, bypassing the API's write checks.
+pub async fn start_server_with_storage() -> (ServerHandle, Arc<dyn Storage>) {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap().to_string();
     let (postgres, database_url) = start_postgres().await;
     let storage = create_storage(&data_dir, &database_url).await;
     let config = test_config(data_dir.clone(), database_url, "");
 
-    let state = test_app_state(storage, Arc::new(config)).await;
+    let state = test_app_state(Arc::clone(&storage), Arc::new(config)).await;
 
     let app = server::build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -202,14 +207,15 @@ pub async fn start_server() -> ServerHandle {
         .unwrap();
     });
 
-    ServerHandle {
+    let handle = ServerHandle {
         url: base_url,
         data_dir,
         _keep_alive: TestKeepAlive {
             _dir: tmp,
             _postgres: postgres,
         },
-    }
+    };
+    (handle, storage)
 }
 
 pub async fn start_server_with_metrics_token() -> ServerHandle {

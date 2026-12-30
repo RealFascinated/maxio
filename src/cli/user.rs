@@ -1,7 +1,7 @@
 use clap::Subcommand;
 
 use crate::cli::load_iam_store;
-use crate::iam::types::PolicyDocumentRaw;
+use crate::iam::policy::parse_writable_policy;
 
 #[derive(Subcommand, Debug)]
 pub enum UserCmd {
@@ -131,7 +131,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
             database_url,
         } => {
             let store = load_iam_store(&database_url).await?;
-            let doc: PolicyDocumentRaw = serde_json::from_str(&document)?;
+            let doc = parse_writable_policy(&document).map_err(|e| anyhow::anyhow!(e))?;
             store
                 .put_user_policy(&username, &policy_name, doc)
                 .await
