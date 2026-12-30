@@ -553,8 +553,11 @@ async fn oversized_unknown_key_is_not_remembered() {
 #[test]
 fn signing_key_follows_the_secret() {
     let signing_keys = SigningKeyCache::new(None, 10);
-    let derive = |secret| signing_keys.get_or_derive(KNOWN_KEY, "20261230", "us-east-1", secret);
-    let old = derive("old-secret");
-    assert_eq!(derive("old-secret"), old);
-    assert_ne!(derive("new-secret"), old);
+    let derive =
+        |secret: &str| signing_keys.get_or_derive(KNOWN_KEY, "20261230", "us-east-1", secret);
+    let old_secret = uuid::Uuid::new_v4().to_string();
+    let new_secret = uuid::Uuid::new_v4().to_string();
+    let old = derive(&old_secret);
+    assert_eq!(derive(&old_secret), old);
+    assert_ne!(derive(&new_secret), old);
 }
