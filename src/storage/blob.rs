@@ -303,7 +303,7 @@ impl BlobStorage {
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path.clone(), len);
+            cache.fill_in_background(bucket, key, data_path.clone());
         }
 
         Ok((data_path, len))
@@ -346,7 +346,7 @@ impl BlobStorage {
                     .await
                     .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
                 if is_current && cache.discard_stale_entry(bucket, key).await {
-                    cache.fill_in_background(bucket, key, object_path, version_len);
+                    cache.fill_in_background(bucket, key, object_path);
                 }
             }
         }

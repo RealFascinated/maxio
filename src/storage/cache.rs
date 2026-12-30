@@ -88,8 +88,6 @@ pub struct CacheLayer {
     /// Save time of the loaded index. Cache writes after it may be missing from the index.
     index_saved_at: Option<SystemTime>,
     metrics: Option<Arc<MetricsRegistry>>,
-    /// Objects with a read-miss fill running, so concurrent misses don't copy the same file twice.
-    in_flight_fills: std::sync::Mutex<HashSet<ObjectKey>>,
     write_tracker: std::sync::Mutex<WriteTracker>,
     /// Runs one flush at a time. Two overlapping flushes could copy the same key and race their
     /// renames onto the data disk, leaving an older copy in place.
@@ -110,6 +108,11 @@ struct WriteTracker {
     /// mark the key clean if this value is unchanged when the copy finishes.
     pin_sequence: HashMap<ObjectKey, u64>,
     next_pin_sequence: u64,
+    /// Read-miss fills that may still link a cache file, keyed by object, with their ids. A
+    /// publish pin removes the key's entry, which cancels the fill: its install then finds no
+    /// matching id. Concurrent misses cannot both start a fill for the same key.
+    active_fills: HashMap<ObjectKey, u64>,
+    next_fill_id: u64,
 }
 
 impl WriteTracker {
@@ -173,7 +176,6 @@ impl CacheLayer {
             started_at: SystemTime::now(),
             index_saved_at: None,
             metrics: None,
-            in_flight_fills: std::sync::Mutex::new(HashSet::new()),
             write_tracker: std::sync::Mutex::new(WriteTracker::default()),
             flush_lock: tokio::sync::Mutex::new(()),
             payload_rows: OnceLock::new(),
@@ -549,6 +551,7 @@ impl CacheLayer {
             let sequence = tracker.next_pin_sequence;
             tracker.pin_sequence.insert(object_key.clone(), sequence);
         }
+        tracker.active_fills.remove(&object_key);
         tracker.publishing.insert(object_key.clone());
         PublishPin {
             layer: Arc::clone(self),
@@ -620,7 +623,14 @@ impl CacheLayer {
         );
     }
 
+    /// Drops the key's entry for an object delete. Also cancels a read-miss fill still copying the
+    /// key, so its install cannot bring the deleted bytes back into the cache.
     pub async fn remove_entry(&self, bucket: &str, key: &str) {
+        self.write_tracker
+            .lock()
+            .unwrap()
+            .active_fills
+            .remove(&(bucket.to_string(), key.to_string()));
         self.state_handle.remove(bucket, key).await;
     }
 
@@ -716,62 +726,100 @@ impl CacheLayer {
 
     /// Fills the cache after a read miss without delaying the response: the caller streams
     /// straight from `data_path` while this copies it into the cache in the background.
-    pub fn fill_in_background(
-        self: &Arc<Self>,
-        bucket: &str,
-        key: &str,
-        data_path: PathBuf,
-        size: u64,
-    ) {
-        if self.is_publishing(bucket, key) {
+    pub fn fill_in_background(self: &Arc<Self>, bucket: &str, key: &str, data_path: PathBuf) {
+        let Some(fill_id) = self.start_fill(bucket, key) else {
             return;
-        }
+        };
         let object_key = (bucket.to_string(), key.to_string());
-        if !self
-            .in_flight_fills
-            .lock()
-            .unwrap()
-            .insert(object_key.clone())
-        {
-            return;
-        }
         let layer = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(e) = layer
-                .fill_from_data(&object_key.0, &object_key.1, &data_path, size)
+                .fill_from_data(&object_key.0, &object_key.1, fill_id, &data_path)
                 .await
             {
                 tracing::warn!(bucket = %object_key.0, key = %object_key.1, "cache fill failed: {e}");
             }
-            layer.in_flight_fills.lock().unwrap().remove(&object_key);
+            layer.finish_fill(&object_key.0, &object_key.1, fill_id);
         });
     }
 
-    /// Copies via a temp file and links it into place only if no cache file exists yet, so a
-    /// concurrent PUT of the same key (which writes the cache file) is never overwritten with
-    /// stale bytes. A source that changed during the copy is discarded.
+    /// Registers a read-miss fill for the key and returns its id. Returns `None` when the key is
+    /// being published or already has a fill, so concurrent misses don't copy the same file twice.
+    /// The check and the insert share one lock, so two misses cannot both start a fill.
+    fn start_fill(&self, bucket: &str, key: &str) -> Option<u64> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.publishing.contains(&object_key)
+            || tracker.active_fills.contains_key(&object_key)
+        {
+            return None;
+        }
+        tracker.next_fill_id += 1;
+        let fill_id = tracker.next_fill_id;
+        tracker.active_fills.insert(object_key, fill_id);
+        Some(fill_id)
+    }
+
+    /// Removes the key's fill entry once the fill ends, on success and error alike. The entry is
+    /// removed only if it still holds this fill's id, so a cancelled fill cannot remove a newer one.
+    fn finish_fill(&self, bucket: &str, key: &str, fill_id: u64) {
+        let object_key = (bucket.to_string(), key.to_string());
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if tracker.active_fills.get(&object_key) == Some(&fill_id) {
+            tracker.active_fills.remove(&object_key);
+        }
+    }
+
+    /// Links the copied temp file into the cache path, but only while this fill is still the key's
+    /// active fill. The check and the link run under the tracker lock, so a publish pin or delete
+    /// that cancels the fill cannot interleave between them. Returns `false` when the fill was
+    /// cancelled or a cache file already exists.
+    fn install_fill(
+        &self,
+        bucket: &str,
+        key: &str,
+        fill_id: u64,
+        temp_path: &Path,
+        cache_path: &Path,
+    ) -> io::Result<bool> {
+        let object_key = (bucket.to_string(), key.to_string());
+        let tracker = self.write_tracker.lock().unwrap();
+        if tracker.active_fills.get(&object_key) != Some(&fill_id) {
+            return Ok(false);
+        }
+        let cache_dir = cache_path
+            .parent()
+            .expect("cache object path always has a parent");
+        match super::blob::retry_after_creating_dir_blocking(cache_dir, Some(temp_path), || {
+            std::fs::hard_link(temp_path, cache_path)
+        }) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Copies via a temp file and links it into place only if the fill is still active, so a
+    /// concurrent PUT of the same key (which pins the key and writes the cache file) is never
+    /// overwritten with stale bytes. The size is taken from the stat of the copied source, so the
+    /// recorded entry matches what was copied. A source that changed during the copy is discarded.
     async fn fill_from_data(
         &self,
         bucket: &str,
         key: &str,
+        fill_id: u64,
         data_path: &Path,
-        size: u64,
     ) -> Result<(), StorageError> {
         if let Some(m) = &self.metrics {
             m.record_cache_miss(cache_name::OBJECT_DISK);
         }
-        if self.is_publishing(bucket, key) {
-            return Ok(());
-        }
+        let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
+        let size = source.len();
         if self.exceeds_cache(size) {
             return Ok(());
         }
-        let source = fs::metadata(data_path).await.map_err(StorageError::Io)?;
         self.reserve_space(size).await?;
         let cache_path = self.object_path(bucket, key);
-        let cache_dir = cache_path
-            .parent()
-            .expect("cache object path always has a parent");
         let temp_path = super::blob::temp_payload_path(self.buckets_dir(), bucket);
         let outcome = async {
             super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
@@ -784,18 +832,7 @@ impl CacheLayer {
             if after.len() != source.len() || after.modified()? != source.modified()? {
                 return Ok(false);
             }
-            if self.is_publishing(bucket, key) {
-                return Ok(false);
-            }
-            match super::blob::retry_after_creating_dir(cache_dir, Some(&temp_path), || {
-                fs::hard_link(&temp_path, &cache_path)
-            })
-            .await
-            {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            }
+            self.install_fill(bucket, key, fill_id, &temp_path, &cache_path)
         }
         .await;
         let _ = fs::remove_file(&temp_path).await;
@@ -1484,4 +1521,95 @@ fn read_string(data: &[u8], offset: &mut usize, max_len: usize) -> io::Result<St
             "cache index string is not valid UTF-8",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a write-through layer under `root`. Fills only need the read path, so writeback stays off.
+    async fn test_layer(root: &Path) -> Arc<CacheLayer> {
+        let layer = CacheLayer::new(
+            root.join("cache").to_str().unwrap(),
+            root.join("data"),
+            1 << 20,
+            false,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        Arc::new(layer)
+    }
+
+    /// Writes `contents` to `path`, creating its parent directories first.
+    async fn write_file(path: &Path, contents: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+        fs::write(path, contents).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pin_and_unpin_before_install_leaves_no_cache_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let fill_id = layer.start_fill("bucket", "key").unwrap();
+        let temp_path = layer.buckets_dir().join("bucket/.uploads/staged");
+        write_file(&temp_path, b"old bytes").await;
+
+        drop(layer.pin_publishing("bucket", "key"));
+        let cache_path = layer.object_path("bucket", "key");
+        let installed = layer
+            .install_fill("bucket", "key", fill_id, &temp_path, &cache_path)
+            .unwrap();
+
+        assert!(!installed);
+        assert!(!cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn fill_cannot_start_while_key_is_pinned() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let pin = layer.pin_publishing("bucket", "key");
+
+        assert!(layer.start_fill("bucket", "key").is_none());
+        drop(pin);
+    }
+
+    #[tokio::test]
+    async fn cancelled_fill_does_not_remove_newer_fill_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let cancelled_id = layer.start_fill("bucket", "key").unwrap();
+        drop(layer.pin_publishing("bucket", "key"));
+        let newer_id = layer.start_fill("bucket", "key").unwrap();
+
+        layer.finish_fill("bucket", "key", cancelled_id);
+
+        assert!(layer.start_fill("bucket", "key").is_none());
+        layer.finish_fill("bucket", "key", newer_id);
+    }
+
+    #[tokio::test]
+    async fn fill_records_length_of_copied_file() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let data_path = root.path().join("data/bucket/key");
+        write_file(&data_path, &[7u8; 4096]).await;
+        let fill_id = layer.start_fill("bucket", "key").unwrap();
+
+        layer
+            .fill_from_data("bucket", "key", fill_id, &data_path)
+            .await
+            .unwrap();
+        layer.state_handle.drain().await;
+
+        assert_eq!(layer.state.total_size(), 4096);
+        assert_eq!(
+            fs::metadata(layer.object_path("bucket", "key"))
+                .await
+                .unwrap()
+                .len(),
+            4096
+        );
+    }
 }
