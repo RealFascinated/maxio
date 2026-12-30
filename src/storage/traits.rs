@@ -255,5 +255,5 @@ pub trait Storage: Send + Sync {
 
     // Housekeeping
     async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64);
-    async fn lifecycle_sweep(&self) -> Result<u64, StorageError>;
+    async fn lifecycle_sweep(&self) -> Result<(u64, u64), StorageError>;
 }

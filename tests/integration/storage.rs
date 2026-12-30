@@ -415,7 +415,7 @@ async fn test_lifecycle_sweep_expires_current_objects() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert!(deleted >= 1);
     assert!(
         storage
@@ -494,7 +494,7 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert!(deleted >= 1);
 
     assert!(
@@ -703,7 +703,7 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
         .await
         .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert_eq!(deleted, 1);
 
     assert!(
@@ -899,7 +899,7 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert!(deleted >= 1);
 
     assert!(
@@ -1052,7 +1052,7 @@ async fn test_lifecycle_sweep_expires_valid_keys_past_invalid_key() {
     .await
     .unwrap();
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert_eq!(deleted, 3);
     for key in ["old-1.txt", "old-2.txt", "old-3.txt"] {
         assert!(storage.head_object("lc-invalid-key", key).await.is_err());
@@ -1182,7 +1182,7 @@ async fn test_lifecycle_sweep_expires_exact_keys_across_buckets_and_pages() {
     .unwrap();
     drop(conn);
 
-    let deleted = storage.lifecycle_sweep().await.unwrap();
+    let (deleted, _) = storage.lifecycle_sweep().await.unwrap();
     assert_eq!(deleted, plain_expired.len() as u64 + 2);
 
     for key in &plain_expired {

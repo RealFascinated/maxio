@@ -7,6 +7,7 @@ use maxio::db::repos::PutBucketContext;
 use maxio::jobs::Job;
 use maxio::jobs::JobKind;
 use maxio::jobs::JobStatus;
+use maxio::storage::BatchDeleteObject;
 use maxio::storage::BucketMeta;
 use maxio::storage::CorsRule;
 use maxio::storage::LifecycleAction;
@@ -29,7 +30,7 @@ use maxio::storage::traits::ListPage;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use testcontainers_modules::postgres::Postgres;
@@ -38,12 +39,17 @@ use uuid::Uuid;
 /// Work a concurrent request would do while a sweep sits between listing and deleting.
 type ListingHook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
-/// Forwards every metadata call to Postgres, plus two race hooks: a one-shot action that runs
-/// right after a lifecycle listing returns, and an injected failure for one version's delete.
+/// Forwards every metadata call to Postgres, plus race hooks: one-shot actions that run right
+/// after a lifecycle listing, a lifecycle recheck, or a version insert return, and injected
+/// failures for one version's delete, one listing prefix, and the versioning lookup.
 struct RacingMetadataStore {
     inner: PgMetadataStore,
     after_listing: StdMutex<Option<ListingHook>>,
+    after_recheck: StdMutex<Option<ListingHook>>,
+    after_insert_version: StdMutex<Option<ListingHook>>,
     failing_version_id: StdMutex<Option<String>>,
+    failing_listing_prefix: StdMutex<Option<String>>,
+    failing_versioning_lookup: AtomicBool,
     noncurrent_listings: AtomicUsize,
 }
 
@@ -52,18 +58,28 @@ impl RacingMetadataStore {
         Self {
             inner,
             after_listing: StdMutex::new(None),
+            after_recheck: StdMutex::new(None),
+            after_insert_version: StdMutex::new(None),
             failing_version_id: StdMutex::new(None),
+            failing_listing_prefix: StdMutex::new(None),
+            failing_versioning_lookup: AtomicBool::new(false),
             noncurrent_listings: AtomicUsize::new(0),
         }
     }
 
     /// Takes the hook out before awaiting it, so the std mutex is never held across an await.
-    async fn run_listing_hook(&self) {
-        let hook = self.after_listing.lock().unwrap().take();
+    async fn run_hook(slot: &StdMutex<Option<ListingHook>>) {
+        let hook = slot.lock().unwrap().take();
         if let Some(hook) = hook {
             hook().await;
         }
     }
+}
+
+#[derive(diesel::QueryableByName)]
+struct RowCount {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    count: i64,
 }
 
 /// A sweep on one bucket plus the concurrent writes that race it. `storage` sweeps through the
@@ -194,8 +210,31 @@ impl Harness {
         sql_query(query).execute(&mut *conn).await.unwrap();
     }
 
+    async fn count_rows(&self, query: &str) -> i64 {
+        let pool = maxio::db::create_pool(&self.database_url, Default::default())
+            .await
+            .unwrap();
+        let mut conn = pool.get().await.unwrap();
+        sql_query(query)
+            .get_result::<RowCount>(&mut *conn)
+            .await
+            .unwrap()
+            .count
+    }
+
     fn after_next_listing(&self, hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static) {
         *self.racing.after_listing.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn after_next_recheck(&self, hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static) {
+        *self.racing.after_recheck.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn after_next_insert_version(
+        &self,
+        hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        *self.racing.after_insert_version.lock().unwrap() = Some(Box::new(hook));
     }
 }
 
@@ -288,9 +327,12 @@ impl MetadataStore for RacingMetadataStore {
         cutoff: chrono::DateTime<chrono::Utc>,
         keys: Vec<String>,
     ) -> Result<Vec<String>, StorageError> {
-        self.inner
+        let due = self
+            .inner
             .filter_still_due_current_objects(bucket_id, cutoff, keys)
-            .await
+            .await?;
+        Self::run_hook(&self.after_recheck).await;
+        Ok(due)
     }
 
     async fn filter_still_due_noncurrent_versions(
@@ -308,6 +350,11 @@ impl MetadataStore for RacingMetadataStore {
         &self,
         bucket: &str,
     ) -> Result<maxio::storage::VersioningState, StorageError> {
+        if self.failing_versioning_lookup.load(Ordering::SeqCst) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected versioning lookup failure",
+            )));
+        }
         self.inner.get_versioning_state(bucket).await
     }
 
@@ -540,7 +587,9 @@ impl MetadataStore for RacingMetadataStore {
     }
 
     async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
-        self.inner.insert_version(bucket, meta).await
+        self.inner.insert_version(bucket, meta).await?;
+        Self::run_hook(&self.after_insert_version).await;
+        Ok(())
     }
 
     async fn get_object_version_meta(
@@ -647,11 +696,16 @@ impl MetadataStore for RacingMetadataStore {
         start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError> {
+        if self.failing_listing_prefix.lock().unwrap().as_deref() == Some(prefix) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected listing failure",
+            )));
+        }
         let listed = self
             .inner
             .list_expired_current_objects(bucket_id, prefix, cutoff, start_after, limit)
             .await;
-        self.run_listing_hook().await;
+        Self::run_hook(&self.after_listing).await;
         listed
     }
 
@@ -668,7 +722,7 @@ impl MetadataStore for RacingMetadataStore {
             .inner
             .list_expired_noncurrent_versions(bucket_id, prefix, cutoff, start_after, limit)
             .await;
-        self.run_listing_hook().await;
+        Self::run_hook(&self.after_listing).await;
         listed
     }
 
@@ -792,7 +846,7 @@ async fn noncurrent_sweep_moves_past_version_whose_delete_fails() {
         .await
         .expect("sweep kept relisting the version whose delete fails");
 
-    assert_eq!(sweep.unwrap(), 0);
+    assert_eq!(sweep.unwrap().0, 0);
     assert_eq!(
         harness.racing.noncurrent_listings.load(Ordering::SeqCst),
         2,
@@ -827,7 +881,7 @@ async fn sweep_expires_due_current_objects_and_noncurrent_versions() {
         )
         .await;
 
-    let expired = harness.storage.lifecycle_sweep().await.unwrap();
+    let (expired, _) = harness.storage.lifecycle_sweep().await.unwrap();
 
     assert_eq!(expired, 2);
     let fresh = harness.fresh_storage().await;
@@ -835,4 +889,365 @@ async fn sweep_expires_due_current_objects_and_noncurrent_versions() {
     assert!(fresh.head_object("due-current", "fresh").await.is_ok());
     let current = fresh.head_object("due-versions", "v").await.unwrap();
     assert_eq!(current.size, "current version".len() as u64);
+}
+
+#[tokio::test]
+async fn noncurrent_sweep_skips_invalid_stored_key() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-invalid-noncurrent", true).await;
+    let old_version = harness
+        .put("race-invalid-noncurrent", "v", b"old version")
+        .await
+        .unwrap();
+    harness
+        .put("race-invalid-noncurrent", "v", b"current version")
+        .await;
+    harness
+        .age_noncurrent_version("race-invalid-noncurrent", "v", &old_version)
+        .await;
+    // A stored key that fails validate_key sorts first ("../" < "v"), so it leads the page.
+    harness
+        .run_sql(&format!(
+            "INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current, noncurrent_since) \
+             SELECT bucket_id, '../escape.txt', version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, FALSE, noncurrent_since \
+             FROM object_versions WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-invalid-noncurrent') AND key = 'v' AND version_id = '{old_version}'"
+        ))
+        .await;
+    harness
+        .set_lifecycle_action(
+            "race-invalid-noncurrent",
+            LifecycleAction::NoncurrentVersionExpiration { noncurrent_days: 1 },
+        )
+        .await;
+
+    harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(
+        harness
+            .count_rows("SELECT COUNT(*) AS count FROM object_versions WHERE key = '../escape.txt'")
+            .await,
+        1,
+        "an invalid stored key is left in place, not deleted"
+    );
+    assert_eq!(
+        harness
+            .count_rows(&format!(
+                "SELECT COUNT(*) AS count FROM object_versions WHERE key = 'v' AND version_id = '{old_version}'"
+            ))
+            .await,
+        0,
+        "the valid due version on the same page still expires"
+    );
+}
+
+#[tokio::test]
+async fn delete_fails_when_versioning_lookup_fails() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-lookup", false).await;
+    harness.put("race-lookup", "k", b"keep me").await;
+
+    harness
+        .racing
+        .failing_versioning_lookup
+        .store(true, Ordering::SeqCst);
+    let result = harness.storage.delete_object("race-lookup", "k").await;
+    harness
+        .racing
+        .failing_versioning_lookup
+        .store(false, Ordering::SeqCst);
+
+    assert!(
+        result.is_err(),
+        "a failed versioning lookup must not fall back to a hard delete"
+    );
+    assert!(
+        harness
+            .fresh_storage()
+            .await
+            .head_object("race-lookup", "k")
+            .await
+            .is_ok()
+    );
+}
+
+/// Guard: passes before and after the batching change, and fails if the page or chunk locks are
+/// removed, because the overwrite would then land between the recheck and the delete.
+#[tokio::test]
+async fn guard_sweep_holds_page_lock_through_recheck_and_delete() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-recheck", true).await;
+    harness.put("race-recheck", "k", b"old").await;
+    harness.age_current_object("race-recheck", "k").await;
+    harness
+        .set_lifecycle_action("race-recheck", LifecycleAction::ExpireObjects { days: 1 })
+        .await;
+
+    // Same instance as the sweep, so the writer shares its in-process key locks.
+    let writer = harness.storage.clone();
+    let overwrite: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(StdMutex::new(None));
+    let overwrite_slot = overwrite.clone();
+    harness.after_next_recheck(move || {
+        Box::pin(async move {
+            // Spawned, not awaited: the overwrite has to wait for the sweep's lock.
+            *overwrite_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                writer
+                    .put_object(
+                        "race-recheck",
+                        "k",
+                        "text/plain",
+                        Box::pin(std::io::Cursor::new(b"fresh overwrite")),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }));
+        })
+    });
+
+    harness.storage.lifecycle_sweep().await.unwrap();
+
+    let handle = overwrite
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the recheck hook ran");
+    handle.await.unwrap();
+    let current = harness
+        .fresh_storage()
+        .await
+        .head_object("race-recheck", "k")
+        .await
+        .unwrap();
+    assert_eq!(current.size, "fresh overwrite".len() as u64);
+}
+
+/// Guard: noncurrent paging must keep going past one 500-row page, including a page boundary
+/// that falls inside a single key's versions.
+#[tokio::test]
+async fn guard_noncurrent_sweep_pages_past_batch_size() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-pages", true).await;
+    for _ in 0..520 {
+        harness.put("race-pages", "v", b"version").await;
+    }
+    harness
+        .run_sql(
+            "UPDATE object_versions SET noncurrent_since = NOW() - INTERVAL '10 days' \
+             WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-pages') AND is_current = FALSE",
+        )
+        .await;
+    harness
+        .set_lifecycle_action(
+            "race-pages",
+            LifecycleAction::NoncurrentVersionExpiration { noncurrent_days: 1 },
+        )
+        .await;
+
+    harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(
+        harness
+            .count_rows(
+                "SELECT COUNT(*) AS count FROM object_versions \
+                 WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-pages') AND is_current = FALSE"
+            )
+            .await,
+        0,
+        "every noncurrent version is past the cutoff, across pages"
+    );
+}
+
+#[tokio::test]
+async fn sweep_continues_past_failing_bucket() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-broken", false).await;
+    harness.put("race-broken", "broken/old", b"old").await;
+    harness
+        .age_current_object("race-broken", "broken/old")
+        .await;
+    harness
+        .storage
+        .put_bucket_lifecycle(
+            "race-broken",
+            vec![LifecycleRule {
+                id: "broken".to_string(),
+                enabled: true,
+                prefix: Some("broken/".to_string()),
+                actions: vec![LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+
+    harness.create_bucket("race-healthy", false).await;
+    harness.put("race-healthy", "old", b"old").await;
+    harness.age_current_object("race-healthy", "old").await;
+    harness
+        .set_lifecycle_action("race-healthy", LifecycleAction::ExpireObjects { days: 1 })
+        .await;
+
+    *harness.racing.failing_listing_prefix.lock().unwrap() = Some("broken/".to_string());
+    let sweep = harness.storage.lifecycle_sweep().await;
+
+    assert!(
+        sweep.is_ok(),
+        "one failing rule must not stop the sweep: {sweep:?}"
+    );
+    assert!(
+        harness
+            .fresh_storage()
+            .await
+            .head_object("race-healthy", "old")
+            .await
+            .is_err(),
+        "the healthy bucket still expires"
+    );
+}
+
+#[tokio::test]
+async fn delete_objects_leaves_version_keys_unlocked_while_markers_delete() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-batch", true).await;
+    harness.put("race-batch", "marker-key", b"marker").await;
+    let old_version = harness
+        .put("race-batch", "version-key", b"old version")
+        .await
+        .unwrap();
+
+    // Runs inside the marker delete, after the version-id delete of "version-key" has finished.
+    // Same instance as the sweep, so the writer shares its in-process key locks.
+    let writer = harness.storage.clone();
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let overwrite: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(StdMutex::new(None));
+    let overwrite_slot = overwrite.clone();
+    let finished_during_batch = Arc::new(AtomicBool::new(false));
+    let finished_flag = finished_during_batch.clone();
+    harness.after_next_insert_version(move || {
+        Box::pin(async move {
+            let done = writer_done.clone();
+            *overwrite_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                writer
+                    .put_object(
+                        "race-batch",
+                        "version-key",
+                        "text/plain",
+                        Box::pin(std::io::Cursor::new(b"fresh overwrite")),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                done.store(true, Ordering::SeqCst);
+            }));
+            for _ in 0..200 {
+                if writer_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            finished_flag.store(writer_done.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+    });
+
+    harness
+        .storage
+        .delete_objects_batch(
+            "race-batch",
+            &[
+                BatchDeleteObject {
+                    key: "marker-key".to_string(),
+                    version_id: None,
+                },
+                BatchDeleteObject {
+                    key: "version-key".to_string(),
+                    version_id: Some(old_version),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        finished_during_batch.load(Ordering::SeqCst),
+        "an overwrite of a version-id key must not wait for the marker deletes of the batch"
+    );
+    let handle = overwrite
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the insert hook ran");
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn sweep_releases_chunk_locks_before_next_chunk() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-chunks", true).await;
+    for index in 0..40 {
+        harness
+            .put("race-chunks", &format!("k-{index:02}"), b"old")
+            .await;
+    }
+    harness
+        .run_sql(
+            "UPDATE objects SET last_modified = NOW() - INTERVAL '10 days' \
+             WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-chunks')",
+        )
+        .await;
+    harness
+        .set_lifecycle_action("race-chunks", LifecycleAction::ExpireObjects { days: 1 })
+        .await;
+
+    // Fires after the first chunk's recheck. The last key sits in a later chunk, so an overwrite
+    // of it should finish while the first chunk is still being deleted.
+    // Same instance as the sweep, so the writer shares its in-process key locks.
+    let writer = harness.storage.clone();
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let overwrite: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(StdMutex::new(None));
+    let overwrite_slot = overwrite.clone();
+    let finished_during_sweep = Arc::new(AtomicBool::new(false));
+    let finished_flag = finished_during_sweep.clone();
+    harness.after_next_recheck(move || {
+        Box::pin(async move {
+            let done = writer_done.clone();
+            *overwrite_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                writer
+                    .put_object(
+                        "race-chunks",
+                        "k-39",
+                        "text/plain",
+                        Box::pin(std::io::Cursor::new(b"fresh overwrite")),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                done.store(true, Ordering::SeqCst);
+            }));
+            for _ in 0..200 {
+                if writer_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            finished_flag.store(writer_done.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+    });
+
+    harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert!(
+        finished_during_sweep.load(Ordering::SeqCst),
+        "a key in a later chunk must not wait for the whole page's sweep"
+    );
+    let handle = overwrite
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the recheck hook ran");
+    handle.await.unwrap();
 }

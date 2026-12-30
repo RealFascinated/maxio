@@ -287,13 +287,17 @@ pub async fn list_expired_noncurrent_versions(
             query = query.filter(object_versions::key.lt(upper));
         }
     }
+    // A row comparison, not an OR of two predicates: it lets the (bucket_id, key, version_id)
+    // index bound the scan to rows after the cursor.
     if let Some(start_after) = start_after {
         query = query.filter(
-            object_versions::key
-                .gt(start_after.key.clone())
-                .or(object_versions::key
-                    .eq(start_after.key.clone())
-                    .and(object_versions::version_id.gt(start_after.version_id.clone()))),
+            diesel::dsl::sql::<diesel::sql_types::Bool>(
+                "(object_versions.key, object_versions.version_id) > (",
+            )
+            .bind::<diesel::sql_types::Text, _>(start_after.key.clone())
+            .sql(", ")
+            .bind::<diesel::sql_types::Text, _>(start_after.version_id.clone())
+            .sql(")"),
         );
     }
 
