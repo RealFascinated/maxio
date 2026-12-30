@@ -162,6 +162,7 @@ impl Harness {
                 Box::pin(std::io::Cursor::new(body)),
                 None,
                 None,
+                Default::default(),
             )
             .await
             .unwrap()
@@ -764,6 +765,7 @@ async fn sweep_keeps_object_overwritten_after_listing() {
                     Box::pin(std::io::Cursor::new(b"fresh overwrite")),
                     None,
                     None,
+                    Default::default(),
                 )
                 .await
                 .unwrap();
@@ -999,6 +1001,7 @@ async fn guard_sweep_holds_page_lock_through_recheck_and_delete() {
                         Box::pin(std::io::Cursor::new(b"fresh overwrite")),
                         None,
                         None,
+                        Default::default(),
                     )
                     .await
                     .unwrap();
@@ -1137,6 +1140,7 @@ async fn delete_objects_leaves_version_keys_unlocked_while_markers_delete() {
                         Box::pin(std::io::Cursor::new(b"fresh overwrite")),
                         None,
                         None,
+                        Default::default(),
                     )
                     .await
                     .unwrap();
@@ -1223,6 +1227,7 @@ async fn sweep_releases_chunk_locks_before_next_chunk() {
                         Box::pin(std::io::Cursor::new(b"fresh overwrite")),
                         None,
                         None,
+                        Default::default(),
                     )
                     .await
                     .unwrap();

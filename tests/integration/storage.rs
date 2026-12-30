@@ -1134,7 +1134,15 @@ async fn put_lifecycle_test_object(
 ) {
     let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"object".to_vec()));
     storage
-        .put_object(bucket, key, "text/plain", body, None, None)
+        .put_object(
+            bucket,
+            key,
+            "text/plain",
+            body,
+            None,
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
 }
