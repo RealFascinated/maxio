@@ -4,6 +4,38 @@ ALTER TABLE object_versions ADD COLUMN null_order TEXT COLLATE "C";
 ALTER TABLE object_versions ADD CONSTRAINT object_versions_null_order_check
   CHECK ((version_id = 'null') = (null_order IS NOT NULL));
 
+-- Repair: a current object with no version row gets one, so the repairs below can demote the stale
+-- current row. The new row takes a fresh id, and its tags, ACL grants and checksums are copied
+-- from the object's rows. MATERIALIZED keeps gen_random_uuid() to one call per object.
+WITH missing AS MATERIALIZED (
+  SELECT o.*, gen_random_uuid() AS version_row_id FROM objects o
+   WHERE o.version_id IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM object_versions v
+           WHERE v.bucket_id = o.bucket_id AND v.key = o.key AND v.version_id = o.version_id)
+), inserted AS (
+  INSERT INTO object_versions (id, bucket_id, key, version_id, size, etag, content_type, last_modified,
+    owner_id, owner_display_name, is_delete_marker, is_folder_marker, part_sizes, compressed_size,
+    is_current, noncurrent_since, null_order)
+  SELECT version_row_id, bucket_id, key, version_id, size, etag, content_type, last_modified,
+    owner_id, owner_display_name, is_delete_marker, is_folder_marker, part_sizes, compressed_size,
+    true, NULL, NULL
+    FROM missing
+), copied_tags AS (
+  INSERT INTO object_version_tags (object_version_id, tag_key, tag_value)
+  SELECT m.version_row_id, t.tag_key, t.tag_value
+    FROM missing m JOIN object_tags t ON t.object_id = m.id
+), copied_acl_grants AS (
+  INSERT INTO object_version_acl_grants (object_version_id, grantee_type, grantee_id, grantee_uri,
+    grantee_display_name, permission)
+  SELECT m.version_row_id, g.grantee_type, g.grantee_id, g.grantee_uri, g.grantee_display_name, g.permission
+    FROM missing m JOIN object_acl_grants g ON g.object_id = m.id
+), copied_checksums AS (
+  INSERT INTO object_version_checksums (object_version_id, algorithm, value)
+  SELECT m.version_row_id, c.algorithm, c.value
+    FROM missing m JOIN object_checksums c ON c.object_id = m.id
+)
+SELECT 1;
+
 -- Repair: a suspended PUT left the old version current while objects holds the null object.
 UPDATE object_versions v SET is_current = false, noncurrent_since = COALESCE(v.noncurrent_since, now())
   FROM objects o WHERE o.bucket_id = v.bucket_id AND o.key = v.key

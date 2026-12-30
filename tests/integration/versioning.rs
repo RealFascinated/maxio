@@ -1059,3 +1059,33 @@ async fn versioned_delete_of_an_object_whose_file_is_gone() {
 
     assert_visible(&server, bucket, "obj", None, Some(&marker_id)).await;
 }
+
+#[tokio::test]
+async fn deleting_the_null_delete_marker_reports_a_delete_marker() {
+    let server = start_server().await;
+    let bucket = "null-marker-delete";
+    create_versioned_bucket(&server, bucket).await;
+    set_versioning(
+        &server,
+        bucket,
+        b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>",
+    )
+    .await;
+    put_object(&server, bucket, "obj", b"body").await;
+    // A delete while suspended writes a null delete marker.
+    assert_eq!(
+        s3_request("DELETE", &format!("{server}/{bucket}/obj"), vec![])
+            .await
+            .status(),
+        204
+    );
+
+    let response = s3_request(
+        "DELETE",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(response.status(), 204);
+    assert_eq!(response.headers()["x-amz-delete-marker"], "true");
+}

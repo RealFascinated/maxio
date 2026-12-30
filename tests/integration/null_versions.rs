@@ -644,6 +644,80 @@ async fn migration_repairs_rows_seeded_before_it_runs() {
 }
 
 #[derive(QueryableByName)]
+struct CopiedRowCounts {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    tags: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    acl_grants: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    checksums: i64,
+}
+
+#[tokio::test]
+async fn migration_adds_version_rows_for_objects_without_one() {
+    let h = harness().await;
+    let pool = maxio::db::create_pool(&h.database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    conn.batch_execute(include_str!(
+        "../../src/db/migrations/20261230120000_null_versions/down.sql"
+    ))
+    .await
+    .unwrap();
+    // The current object's version row is missing, and an older row still says it is current.
+    conn.batch_execute(
+        "DELETE FROM __diesel_schema_migrations WHERE version = '20261230120000';
+         INSERT INTO object_versions (bucket_id, key, version_id, size, etag, content_type, last_modified, owner_id, owner_display_name, is_current)
+             SELECT id, 'lost-version', '1672531200000000-00000001', 3, 'e', 't', now(), 'o', 'o', true FROM buckets WHERE name = 'null-versions';
+         INSERT INTO objects (bucket_id, key, size, etag, content_type, last_modified, owner_id, owner_display_name, version_id)
+             SELECT id, 'lost-version', 3, 'e', 't', now(), 'o', 'o', '1672531200000000-00000002' FROM buckets WHERE name = 'null-versions';
+         INSERT INTO object_tags (object_id, tag_key, tag_value)
+             SELECT o.id, 'env', 'prod' FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.name = 'null-versions' AND o.key = 'lost-version';
+         INSERT INTO object_acl_grants (object_id, grantee_type, permission)
+             SELECT o.id, 'CanonicalUser', 'READ' FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.name = 'null-versions' AND o.key = 'lost-version';
+         INSERT INTO object_checksums (object_id, algorithm, value)
+             SELECT o.id, 'SHA256', 'x' FROM objects o JOIN buckets b ON b.id = o.bucket_id WHERE b.name = 'null-versions' AND o.key = 'lost-version';",
+    )
+    .await
+    .unwrap();
+
+    maxio::db::run_migrations(&h.database_url).await.unwrap();
+
+    // Version listing reads only the object rows of an unversioned bucket.
+    h.store
+        .set_versioning_state(BUCKET, VersioningState::Suspended)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_rows(h.store.as_ref())
+            .await
+            .into_iter()
+            .filter(|(key, _, _)| key == "lost-version")
+            .collect::<Vec<_>>(),
+        vec![
+            row("lost-version", "1672531200000000-00000002", true),
+            row("lost-version", "1672531200000000-00000001", false)
+        ]
+    );
+    let counts = diesel::sql_query(
+        "SELECT (SELECT count(*) FROM object_version_tags t JOIN object_versions v ON v.id = t.object_version_id
+                  WHERE v.key = 'lost-version') AS tags,
+                (SELECT count(*) FROM object_version_acl_grants g JOIN object_versions v ON v.id = g.object_version_id
+                  WHERE v.key = 'lost-version') AS acl_grants,
+                (SELECT count(*) FROM object_version_checksums c JOIN object_versions v ON v.id = c.object_version_id
+                  WHERE v.key = 'lost-version') AS checksums",
+    )
+    .get_result::<CopiedRowCounts>(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        (counts.tags, counts.acl_grants, counts.checksums),
+        (1, 1, 1)
+    );
+}
+
+#[derive(QueryableByName)]
 struct PlanLine {
     #[diesel(sql_type = diesel::sql_types::Text, column_name = "QUERY PLAN")]
     plan: String,
