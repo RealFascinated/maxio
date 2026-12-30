@@ -50,7 +50,6 @@ echo
 frontend_pid=$!
 
 (
-  cd "$ROOT"
   exec env \
     RUST_LOG="${RUST_LOG:-debug}" \
     SKIP_FRONTEND=1 \
@@ -59,7 +58,6 @@ frontend_pid=$!
       -w Cargo.toml \
       -w Cargo.lock \
       -w build.rs \
-      -i target \
       -x "run -- --address $HOST --data-dir $DATA_DIR --database-url $DATABASE_URL --port $PORT --allow-insecure-dev"
 ) &
 backend_pid=$!

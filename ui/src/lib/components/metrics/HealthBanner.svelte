@@ -18,7 +18,7 @@
     <ul class="flex flex-col gap-1">
       {#each issues as issue (issue.text)}
         <li class="flex min-h-6 items-center gap-2">
-          <Badge variant={issue.severity === 'error' ? 'error' : 'warning'} />
+          <Badge variant={issue.severity} />
           <span>{issue.text}</span>
           <Button variant="link" size="xs" class="ml-auto" onclick={() => onselect(issue.section)}>View</Button>
         </li>

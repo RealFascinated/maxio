@@ -6,9 +6,9 @@ use crate::db::DbContext;
 use crate::db::schema::objects;
 use crate::storage::traits::DelimitedListPage;
 use crate::storage::{ObjectMeta, StorageError};
-use diesel::dsl::sql;
+use diesel::dsl::{count_star, sql};
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Text};
+use diesel::sql_types::{BigInt, Bool, Text};
 use diesel_async::RunQueryDsl;
 
 use super::objects::{ObjectRow, row_into_read_meta};
@@ -172,6 +172,31 @@ pub async fn list_objects_page(
     let metas = page_rows.into_iter().map(row_into_read_meta).collect();
 
     Ok((metas, truncated, next_key))
+}
+
+/// Count and total size of objects whose key starts with `prefix`, using the same key range as
+/// `list_objects_page` so both see the same rows.
+pub async fn count_objects_under_prefix(
+    ctx: &DbContext,
+    bucket_name: &str,
+    prefix: &str,
+) -> Result<(i64, i64), StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+
+    filter_key_prefix(
+        objects::table
+            .filter(objects::bucket_id.eq(bucket_id))
+            .into_boxed(),
+        prefix,
+    )
+    .select((
+        count_star(),
+        sql::<BigInt>("COALESCE(SUM(size), 0)::bigint"),
+    ))
+    .first(&mut conn)
+    .await
+    .map_err(db_err)
 }
 
 /// List objects collapsed by `delimiter`, skipping entire subtrees after each common prefix.

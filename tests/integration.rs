@@ -63,6 +63,8 @@ mod metrics;
 mod multipart;
 #[path = "integration/object.rs"]
 mod object;
+#[path = "integration/overwrite.rs"]
+mod overwrite;
 #[path = "integration/policy.rs"]
 mod policy;
 #[path = "integration/presigned.rs"]

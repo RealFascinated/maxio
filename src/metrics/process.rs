@@ -27,18 +27,11 @@ impl ProcessCpuTracker {
         let mut last = self.last_sample.lock().unwrap();
 
         let raw_ratio = match *last {
-            Some((prev_cpu, prev_at)) => {
-                let elapsed = prev_at.elapsed().as_secs_f64();
-                if elapsed > 0.0 {
-                    (cpu_seconds_total - prev_cpu) / elapsed
-                } else if uptime_seconds > 0.0 {
-                    cpu_seconds_total / uptime_seconds
-                } else {
-                    0.0
-                }
+            Some((prev_cpu, prev_at)) if prev_at.elapsed().as_secs_f64() > 0.0 => {
+                (cpu_seconds_total - prev_cpu) / prev_at.elapsed().as_secs_f64()
             }
-            None if uptime_seconds > 0.0 => cpu_seconds_total / uptime_seconds,
-            None => 0.0,
+            _ if uptime_seconds > 0.0 => cpu_seconds_total / uptime_seconds,
+            _ => 0.0,
         };
 
         *last = Some((cpu_seconds_total, now));
@@ -56,25 +49,8 @@ impl ProcessCpuTracker {
     }
 }
 
-pub fn read_raw_process_metrics() -> Option<RawProcessMetrics> {
-    #[cfg(target_os = "linux")]
-    {
-        read_linux_process_metrics()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
-
-pub fn cpu_cores() -> f64 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as f64)
-        .unwrap_or(1.0)
-}
-
 #[cfg(target_os = "linux")]
-fn read_linux_process_metrics() -> Option<RawProcessMetrics> {
+pub fn read_raw_process_metrics() -> Option<RawProcessMetrics> {
     const CLOCK_TICKS_PER_SEC: f64 = 100.0;
 
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -95,6 +71,17 @@ fn read_linux_process_metrics() -> Option<RawProcessMetrics> {
         open_fds,
         max_fds,
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn read_raw_process_metrics() -> Option<RawProcessMetrics> {
+    None
+}
+
+pub fn cpu_cores() -> f64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0)
 }
 
 #[cfg(target_os = "linux")]
