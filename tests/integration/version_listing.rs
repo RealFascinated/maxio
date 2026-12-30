@@ -188,3 +188,90 @@ async fn console_downloads_and_deletes_null_version() {
         .unwrap();
     assert!(entries(&listing).is_empty(), "{listing}");
 }
+
+/// Walks every page of a ListObjectVersions listing at `max_keys`, following the next markers.
+async fn walk_version_pages(base_url: &str, bucket: &str, max_keys: usize) -> Vec<Entry> {
+    let mut collected = Vec::new();
+    let mut query = String::new();
+    loop {
+        let body = s3_request(
+            "GET",
+            &format!("{base_url}/{bucket}?versions&max-keys={max_keys}{query}"),
+            vec![],
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+        collected.extend(entries(&body));
+        if extract_xml_tag(&body, "IsTruncated").as_deref() != Some("true") {
+            return collected;
+        }
+        let key_marker = extract_xml_tag(&body, "NextKeyMarker").unwrap();
+        let version_marker = extract_xml_tag(&body, "NextVersionIdMarker").unwrap();
+        query = format!(
+            "&key-marker={}&version-id-marker={}",
+            url_encode_query_value(&key_marker),
+            url_encode_query_value(&version_marker)
+        );
+    }
+}
+
+#[tokio::test]
+async fn paged_walk_matches_single_page_with_pre_versioning_objects() {
+    let base_url = start_server().await;
+    let bucket = "version-listing-null-walk";
+    assert_eq!(
+        s3_request("PUT", &format!("{base_url}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    // Current null objects before, between and after the keys that get several versions.
+    for key in ["a.txt", "c.txt", "e.txt", "z.txt"] {
+        let put = s3_request(
+            "PUT",
+            &format!("{base_url}/{bucket}/{key}"),
+            key.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(put.status(), 200);
+    }
+    let enable = s3_request(
+        "PUT",
+        &format!("{base_url}/{bucket}?versioning"),
+        VERSIONING_ENABLED.to_vec(),
+    )
+    .await;
+    assert_eq!(enable.status(), 200);
+    for key in ["b.txt", "d.txt", "f.txt"] {
+        put_object(&base_url, bucket, key, b"v1").await;
+        put_object(&base_url, bucket, key, b"v2").await;
+    }
+    let delete = s3_request("DELETE", &format!("{base_url}/{bucket}/d.txt"), vec![]).await;
+    assert_eq!(delete.status(), 204);
+
+    let single_page = s3_request(
+        "GET",
+        &format!("{base_url}/{bucket}?versions&max-keys=1000"),
+        vec![],
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+    let expected: Vec<(String, String, bool)> = entries(&single_page)
+        .into_iter()
+        .map(|entry| (entry.key, entry.version_id, entry.is_latest))
+        .collect();
+    assert_eq!(expected.len(), 11);
+
+    for max_keys in [1, 2, 3, 5] {
+        let walked: Vec<(String, String, bool)> = walk_version_pages(&base_url, bucket, max_keys)
+            .await
+            .into_iter()
+            .map(|entry| (entry.key, entry.version_id, entry.is_latest))
+            .collect();
+        assert_eq!(walked, expected, "max-keys={max_keys}");
+    }
+}
