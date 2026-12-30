@@ -1670,7 +1670,7 @@ async fn test_lifecycle_sweep_expires_exact_keys_across_buckets_and_pages() {
 async fn test_migration_starts_the_clock_for_undated_noncurrent_versions() {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().to_str().unwrap();
-    let (postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let _storage = create_storage(data_dir, &database_url).await;
     let pool = maxio::db::create_pool(&database_url, Default::default())
         .await
@@ -1699,7 +1699,7 @@ async fn test_migration_starts_the_clock_for_undated_noncurrent_versions() {
     .unwrap();
 
     conn.batch_execute(include_str!(
-        "../../src/db/migrations/20261230120000_backfill_noncurrent_since/up.sql"
+        "../../src/db/migrations/20261230160000_backfill_noncurrent_since/up.sql"
     ))
     .await
     .unwrap();
@@ -1715,6 +1715,4 @@ async fn test_migration_starts_the_clock_for_undated_noncurrent_versions() {
     .await
     .unwrap();
     assert_eq!(matching, 3);
-
-    let _postgres = postgres;
 }
