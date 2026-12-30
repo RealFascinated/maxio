@@ -957,6 +957,74 @@ async fn sweep_expires_due_current_objects_and_noncurrent_versions() {
 }
 
 #[tokio::test]
+async fn noncurrent_null_version_expires() {
+    let harness = Harness::new().await;
+    let bucket = "null-expires";
+    harness.create_bucket(bucket, false).await;
+    harness
+        .storage
+        .set_versioning_state(bucket, VersioningState::Suspended)
+        .await
+        .unwrap();
+    harness.put(bucket, "v", b"null bytes").await;
+
+    // Demote the null under a newer version, as `get_null_version_returns_the_noncurrent_null_bytes` does.
+    let flat_path = std::path::Path::new(&harness.data_dir_path)
+        .join("buckets")
+        .join(bucket)
+        .join("v");
+    let null_meta = harness
+        .racing
+        .get_object_version_meta(bucket, "v", "null")
+        .await
+        .unwrap();
+    let null_path = std::path::Path::new(&harness.data_dir_path)
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join("v")
+        .join(format!("{}.data", null_meta.version_file_id()));
+    std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+    std::fs::copy(&flat_path, &null_path).unwrap();
+    harness
+        .storage
+        .set_versioning_state(bucket, VersioningState::Enabled)
+        .await
+        .unwrap();
+    let current = ObjectMeta {
+        version_id: Some("9999999999999999-00000001".to_string()),
+        size: 13,
+        ..null_meta
+    };
+    harness
+        .racing
+        .commit_key_write(bucket, maxio::db::repos::KeyWrite::Version(&current))
+        .await
+        .unwrap();
+    std::fs::write(&flat_path, b"current bytes").unwrap();
+    harness.age_noncurrent_version(bucket, "v", "null").await;
+    harness
+        .set_lifecycle_action(
+            bucket,
+            LifecycleAction::NoncurrentVersionExpiration { noncurrent_days: 1 },
+        )
+        .await;
+
+    let (expired, _) = harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(expired, 1);
+    assert!(!null_path.exists());
+    let fresh = harness.fresh_storage().await;
+    assert!(
+        fresh
+            .head_object_version(bucket, "v", "null")
+            .await
+            .is_err()
+    );
+    assert_eq!(fresh.head_object(bucket, "v").await.unwrap().size, 13);
+}
+
+#[tokio::test]
 async fn noncurrent_sweep_skips_invalid_stored_key() {
     let harness = Harness::new().await;
     harness.create_bucket("race-invalid-noncurrent", true).await;

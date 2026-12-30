@@ -667,6 +667,68 @@ async fn get_null_version_returns_the_noncurrent_null_bytes() {
 }
 
 #[tokio::test]
+async fn deleting_null_version_removes_noncurrent_null() {
+    let (server, _storage, meta) = start_server_with_metadata().await;
+    let bucket = "ver-delete-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    // Demote the null under a newer version, as `get_null_version_returns_the_noncurrent_null_bytes` does.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let null_meta = meta
+        .get_object_version_meta(bucket, "obj", "null")
+        .await
+        .unwrap();
+    let null_path = version_file_path(
+        server.data_dir(),
+        bucket,
+        "obj",
+        &null_meta.version_file_id(),
+    );
+    std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+    std::fs::copy(&flat_path, &null_path).unwrap();
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    let current_id = "9999999999999999-00000001";
+    let current = maxio::storage::ObjectMeta {
+        version_id: Some(current_id.to_string()),
+        size: 13,
+        ..null_meta
+    };
+    meta.commit_key_write(bucket, maxio::db::repos::KeyWrite::Version(&current))
+        .await
+        .unwrap();
+    std::fs::write(&flat_path, b"current bytes").unwrap();
+
+    delete_version(&server, bucket, "obj", "null").await;
+
+    let null_get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(null_get.status(), 404);
+    assert!(!null_path.exists());
+    assert_visible(
+        &server,
+        bucket,
+        "obj",
+        Some(b"current bytes".as_slice()),
+        Some(current_id),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn get_null_version_without_a_null_is_not_found() {
     let server = start_server().await;
     let bucket = "ver-get-missing-null";

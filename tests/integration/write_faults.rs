@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use maxio::db::repos::KeyWrite;
 use maxio::storage::blob::BlobStorage;
 use maxio::storage::cache::CacheLayer;
 use maxio::storage::{
-    MetadataStore, ObjectStorage, PgMetadataStore, Storage, StorageError, VersioningState,
+    MetadataStore, ObjectMeta, ObjectStorage, PgMetadataStore, Storage, StorageError,
+    VersioningState,
 };
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -22,6 +24,8 @@ const KEY: &str = "obj.txt";
 /// A storage stack over a fresh database, with the row-write fault plan attached.
 struct Fixture {
     storage: Arc<dyn Storage>,
+    meta: Arc<dyn MetadataStore>,
+    data_dir: PathBuf,
     plan: Arc<FaultPlan>,
     _tmp: TempDir,
     _postgres: testcontainers::ContainerAsync<testcontainers_modules::postgres::Postgres>,
@@ -67,7 +71,7 @@ async fn fixture(writeback: bool) -> Fixture {
     );
     cache.clone().spawn_scan_task();
     let blobs = BlobStorage::new(&data_dir).await.unwrap().with_cache(cache);
-    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, meta));
+    let storage: Arc<dyn Storage> = Arc::new(ObjectStorage::new(blobs, Arc::clone(&meta)));
     storage
         .create_bucket(&maxio::storage::BucketMeta {
             name: BUCKET.to_string(),
@@ -86,6 +90,8 @@ async fn fixture(writeback: bool) -> Fixture {
         .unwrap();
     Fixture {
         storage,
+        meta,
+        data_dir: PathBuf::from(data_dir),
         plan,
         _tmp: tmp,
         _postgres: postgres,
@@ -335,6 +341,106 @@ async fn failed_part_row_write_keeps_previous_part() {
         .unwrap();
 
     assert_eq!(read(storage, KEY).await, b"aaaa");
+}
+
+/// Where the blob layer keeps `KEY`'s version payload named `file_id` in `fixture`'s data dir.
+fn version_file(fixture: &Fixture, file_id: &str) -> PathBuf {
+    fixture
+        .data_dir
+        .join("buckets")
+        .join(BUCKET)
+        .join(".versions")
+        .join(KEY)
+        .join(format!("{file_id}.data"))
+}
+
+#[tokio::test]
+async fn deleting_latest_version_promotes_null_with_its_bytes() {
+    const LATEST_ID: &str = "9999999999999999-00000001";
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Suspended)
+            .await
+            .unwrap();
+        put(storage, KEY, b"null bytes").await.unwrap();
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+
+        let null_meta = fixture
+            .meta
+            .get_object_version_meta(BUCKET, KEY, "null")
+            .await
+            .unwrap();
+        let null_path = version_file(&fixture, &null_meta.version_file_id());
+        std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+        std::fs::write(&null_path, b"null bytes").unwrap();
+
+        // A newer version demotes the null row. A normal PUT does not do that until the write path
+        // keeps null rows, so the commit is written directly.
+        storage
+            .set_versioning_state(BUCKET, VersioningState::Enabled)
+            .await
+            .unwrap();
+        let latest = ObjectMeta {
+            version_id: Some(LATEST_ID.to_string()),
+            size: 13,
+            ..null_meta
+        };
+        fixture
+            .meta
+            .commit_key_write(BUCKET, KeyWrite::Version(&latest))
+            .await
+            .unwrap();
+        std::fs::write(version_file(&fixture, LATEST_ID), b"current bytes").unwrap();
+
+        storage
+            .delete_object_version(BUCKET, KEY, LATEST_ID)
+            .await
+            .unwrap();
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+        assert_eq!(read(storage, KEY).await, b"null bytes");
+        // Promotion restores the payload file, so the flat file holds the null's bytes too.
+        let flat_path = fixture.data_dir.join("buckets").join(BUCKET).join(KEY);
+        assert_eq!(std::fs::read(flat_path).unwrap(), b"null bytes");
+    }
+}
+
+#[tokio::test]
+async fn deleting_null_current_keeps_promoted_bytes_after_background_unlink() {
+    // Several keys per fixture give the write-back unlink task more chances to run late.
+    const ROUNDS: usize = 10;
+    for writeback in MODES {
+        let fixture = fixture(writeback).await;
+        let storage = &fixture.storage;
+        let mut keys = Vec::new();
+        for round in 0..ROUNDS {
+            let key = format!("{KEY}-{round}");
+            storage
+                .set_versioning_state(BUCKET, VersioningState::Enabled)
+                .await
+                .unwrap();
+            put(storage, &key, b"one").await.unwrap();
+            storage
+                .set_versioning_state(BUCKET, VersioningState::Suspended)
+                .await
+                .unwrap();
+            put(storage, &key, b"null bytes").await.unwrap();
+            storage.drain_publish_tasks(Duration::from_secs(10)).await;
+
+            storage
+                .delete_object_version(BUCKET, &key, "null")
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        storage.drain_publish_tasks(Duration::from_secs(10)).await;
+        // The write-back unlink runs in a spawned task, so give it time to finish.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for key in &keys {
+            assert_eq!(read(storage, key).await, b"one", "key {key}");
+        }
+    }
 }
 
 #[tokio::test]

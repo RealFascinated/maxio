@@ -24,7 +24,9 @@ use super::{
     StorageError, normalize_object_meta, validate_bucket_name,
 };
 use crate::cache::MetricsLruCache;
-use crate::db::repos::{BucketLifecycleEntry, ExpiredVersionRef, LifecycleProbe, LifecycleTarget};
+use crate::db::repos::{
+    BucketLifecycleEntry, DeletedVersion, ExpiredVersionRef, LifecycleProbe, LifecycleTarget,
+};
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
 const LIFECYCLE_SWEEP_BATCH: i64 = 500;
@@ -435,9 +437,10 @@ impl ObjectStorage {
             Ok(meta) => {
                 if meta.is_delete_marker {
                     self.blobs.unlink_object(bucket, key).await?;
-                } else if let Some(ref version_id) = meta.version_id {
+                } else {
+                    // A promoted null is repointed as the current null object, which has no version id.
                     self.blobs
-                        .restore_current_from_version(bucket, key, version_id)
+                        .restore_current_from_version(bucket, key, &meta.version_file_id())
                         .await?;
                 }
             }
@@ -704,71 +707,37 @@ impl ObjectStorage {
         // take the version path even when versioning is suspended or never enabled.
         if versioning || objects.iter().any(|obj| obj.version_id.is_some()) {
             let mut version_pairs = Vec::new();
-            let mut null_keys = Vec::new();
             let mut marker_keys = Vec::new();
 
             for obj in objects {
                 match obj.version_id.as_deref() {
-                    Some("null") => null_keys.push(obj.key.clone()),
                     Some(vid) => version_pairs.push((obj.key.clone(), vid.to_string())),
                     None => marker_keys.push(obj.key.clone()),
                 }
             }
-            null_keys.sort();
-            null_keys.dedup();
             marker_keys.sort();
             marker_keys.dedup();
 
-            if !version_pairs.is_empty() || !null_keys.is_empty() {
-                if !version_pairs.is_empty() {
-                    let deleted = self
-                        .meta
-                        .delete_object_versions_batch(bucket, &version_pairs)
-                        .await?;
-                    let deleted_set: HashSet<(String, String)> = deleted
-                        .iter()
-                        .map(|deleted| (deleted.key.clone(), deleted.version_id.clone()))
-                        .collect();
-
-                    let mut current_keys = HashSet::new();
-                    let unlink_pairs: Vec<(String, String)> = deleted
-                        .iter()
-                        .map(|deleted| (deleted.key.clone(), deleted.version_id.clone()))
-                        .collect();
-                    self.blobs
-                        .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
-                        .await?;
-                    for deleted in &deleted {
-                        let (key, vid) = (&deleted.key, &deleted.version_id);
-                        if deleted.current_changed {
-                            current_keys.insert(key.clone());
-                        }
-                        results.insert(
-                            (key.clone(), Some(vid.clone())),
+            if !version_pairs.is_empty() {
+                let deleted = self
+                    .delete_version_pairs_locked(bucket, &version_pairs)
+                    .await?;
+                let deleted_set: HashSet<(&str, &str)> = deleted
+                    .iter()
+                    .map(|deleted| (deleted.key.as_str(), deleted.version_id.as_str()))
+                    .collect();
+                for (key, vid) in &version_pairs {
+                    // Deleting a missing null version succeeds, as it does in S3.
+                    let outcome =
+                        if vid == "null" || deleted_set.contains(&(key.as_str(), vid.as_str())) {
                             Ok(DeleteResult {
                                 version_id: Some(vid.clone()),
                                 is_delete_marker: false,
-                            }),
-                        );
-                    }
-                    for key in current_keys {
-                        self.sync_current_blobs_after_version_change(bucket, &key)
-                            .await?;
-                    }
-
-                    for (key, vid) in &version_pairs {
-                        if !deleted_set.contains(&(key.clone(), vid.clone())) {
-                            results.insert(
-                                (key.clone(), Some(vid.clone())),
-                                Err(StorageError::VersionNotFound(vid.clone())),
-                            );
-                        }
-                    }
-                }
-
-                for key in &null_keys {
-                    let outcome = self.delete_null_version_locked(bucket, key).await;
-                    results.insert((key.clone(), Some("null".to_string())), outcome);
+                            })
+                        } else {
+                            Err(StorageError::VersionNotFound(vid.clone()))
+                        };
+                    results.insert((key.clone(), Some(vid.clone())), outcome);
                 }
             }
 
@@ -812,42 +781,61 @@ impl ObjectStorage {
         Ok(batch_reply(objects, results))
     }
 
-    /// Removes the null version of `key` the way an unversioned delete does. Callers must hold the
-    /// key lock. A current object with a real version id is left untouched: S3 removes only the
-    /// null version here, and that is not the current object.
-    async fn delete_null_version_locked(
+    /// Deletes explicit version pairs for a caller that holds their key locks. A `null` pair names
+    /// its payload by the row's `last_modified`, so that row is read before the delete. Payloads go
+    /// before the current object is synced, and a promoted version's restore must not be followed
+    /// by an unlink of the flat file.
+    async fn delete_version_pairs_locked(
         &self,
         bucket: &str,
-        key: &str,
-    ) -> Result<DeleteResult, StorageError> {
-        let meta = match self.meta.get_object_meta(bucket, key).await {
-            Ok(meta) => meta,
-            Err(StorageError::NotFound(_)) => {
-                return Ok(DeleteResult {
-                    version_id: None,
-                    is_delete_marker: false,
-                });
+        pairs: &[(String, String)],
+    ) -> Result<Vec<DeletedVersion>, StorageError> {
+        let mut null_file_ids: HashMap<String, String> = HashMap::new();
+        for (key, version_id) in pairs {
+            if version_id != "null" {
+                continue;
             }
-            Err(e) => return Err(e),
-        };
-        if meta
-            .version_id
-            .as_deref()
-            .is_some_and(|version_id| version_id != "null")
-        {
-            return Ok(DeleteResult {
-                version_id: None,
-                is_delete_marker: false,
-            });
+            match self.meta.get_object_version_meta(bucket, key, "null").await {
+                Ok(meta) => {
+                    null_file_ids.insert(key.clone(), meta.version_file_id());
+                }
+                Err(StorageError::VersionNotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
-        self.meta.remove_current_object_meta(bucket, key).await?;
-        self.unlink_current_file(bucket, key).await?;
-        self.sync_current_blobs_after_version_change(bucket, key)
+
+        let deleted = self
+            .meta
+            .delete_object_versions_batch(bucket, pairs)
             .await?;
-        Ok(DeleteResult {
-            version_id: meta.version_id,
-            is_delete_marker: meta.is_delete_marker,
-        })
+        let unlink_pairs: Vec<(String, String)> = deleted
+            .iter()
+            .filter_map(|deleted_version| {
+                if deleted_version.version_id != "null" {
+                    return Some((
+                        deleted_version.key.clone(),
+                        deleted_version.version_id.clone(),
+                    ));
+                }
+                // A non-canonical key shares its null file with the canonical key.
+                if !is_canonical_key(&deleted_version.key) {
+                    return None;
+                }
+                // Every deleted null row was read above under the same key lock.
+                null_file_ids
+                    .get(&deleted_version.key)
+                    .map(|file_id| (deleted_version.key.clone(), file_id.clone()))
+            })
+            .collect();
+        self.blobs
+            .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
+            .await?;
+
+        for deleted_version in deleted.iter().filter(|version| version.current_changed) {
+            self.sync_current_blobs_after_version_change(bucket, &deleted_version.key)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     async fn upload_part_inner(
@@ -1306,7 +1294,12 @@ impl ObjectStorage {
         version_id: &str,
     ) -> Result<DeleteResult, StorageError> {
         if version_id == "null" {
-            return self.delete_null_version_locked(bucket, key).await;
+            self.delete_version_pairs_locked(bucket, &[(key.to_string(), version_id.to_string())])
+                .await?;
+            return Ok(DeleteResult {
+                version_id: Some(version_id.to_string()),
+                is_delete_marker: false,
+            });
         }
 
         let meta = self
