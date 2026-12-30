@@ -1520,3 +1520,268 @@ async fn publish_copies_previous_when_hard_links_fail() {
     tasks.wait().await;
     assert!(!backup_path.exists(), "committed backup should be removed");
 }
+
+fn crash_payload(byte: u8) -> Vec<u8> {
+    vec![byte; 60]
+}
+
+async fn writeback_layer(
+    cache_root: &std::path::Path,
+    data_buckets: &std::path::Path,
+    max_size: u64,
+) -> Arc<CacheLayer> {
+    Arc::new(
+        CacheLayer::new(
+            cache_root.to_str().unwrap(),
+            data_buckets.to_path_buf(),
+            max_size,
+            true,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+/// Waits for the background merge scan to finish. Indexed restarts report their dirty scan as
+/// complete from the start, so flushing first would not wait for the merge.
+async fn wait_for_merge_scan(layer: &CacheLayer) {
+    for _ in 0..500 {
+        if layer.merge_scan_finished() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("merge scan did not finish");
+}
+
+/// Gives `to` the mtime of `from`, as a copy made with timestamps preserved would have.
+fn copy_mtime(from: &std::path::Path, to: &std::path::Path) {
+    let modified = std::fs::metadata(from).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(to)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+/// Leaves `bucket-a/obj` holding 'o' bytes on the data disk and a dirty cache file with 'n' bytes
+/// that was never flushed. With `index`, the index was saved while the 'o' copy was clean.
+async fn crash_after_overwrite(cache_root: &TempDir, data_root: &TempDir, index: bool) {
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.clone().spawn_scan_task();
+    layer.reserve_space(0).await.unwrap();
+    write_cache_file(&layer, "bucket-a", "obj", &crash_payload(b'o')).await;
+    layer.mark_dirty("bucket-a", "obj", 60).await;
+    layer.flush_dirty().await.unwrap();
+    if index {
+        layer.save_index().await.unwrap();
+    }
+    // Coarse filesystem timestamps could give the overwrite the same mtime as the flushed copy.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    write_cache_file(&layer, "bucket-a", "obj", &crash_payload(b'n')).await;
+    layer.mark_dirty("bucket-a", "obj", 60).await;
+}
+
+#[tokio::test]
+async fn cache_crash_overwrite_keeps_new_bytes_after_merge_scan() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite(&cache_root, &data_root, true).await;
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    // Flushes whatever the merge scan marked dirty.
+    layer.flush_dirty().await.unwrap();
+    layer.reserve_space(60).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/obj"))
+            .await
+            .unwrap(),
+        crash_payload(b'n')
+    );
+}
+
+#[tokio::test]
+async fn cache_crash_overwrite_keeps_new_bytes_when_evicted_before_merge() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite(&cache_root, &data_root, true).await;
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    // No merge scan yet: eviction must not drop the copy that holds the only new bytes.
+    layer.reserve_space(60).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/obj"))
+            .await
+            .unwrap(),
+        crash_payload(b'n')
+    );
+}
+
+#[tokio::test]
+async fn cache_crash_overwrite_without_index_keeps_new_bytes() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite(&cache_root, &data_root, false).await;
+    // The first layer's startup scan saved an empty index; remove it so this is a real fresh scan.
+    tokio::fs::remove_file(cache_root.path().join(".lru-index.bin"))
+        .await
+        .unwrap();
+    let data_buckets = data_root.path().join("buckets");
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.clone().spawn_scan_task();
+    // Waits for the fresh scan's dirty pass.
+    layer.flush_dirty().await.unwrap();
+    layer.reserve_space(60).await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/obj"))
+            .await
+            .unwrap(),
+        crash_payload(b'n')
+    );
+}
+
+#[tokio::test]
+async fn cache_clean_restart_does_not_reflush_flushed_or_filled_files() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 1024 * 1024).await;
+    layer.clone().spawn_scan_task();
+    layer.reserve_space(0).await.unwrap();
+
+    write_cache_file(&layer, "bucket-a", "flushed.txt", b"cached!").await;
+    layer.mark_dirty("bucket-a", "flushed.txt", 7).await;
+    let filled_source = data_buckets.join("bucket-a/filled.txt");
+    tokio::fs::create_dir_all(filled_source.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&filled_source, b"source!").await.unwrap();
+    layer.fill_in_background("bucket-a", "filled.txt", filled_source, 7);
+    wait_for_cache_file(&layer.object_path("bucket-a", "filled.txt"), b"source!").await;
+    layer.flush_dirty().await.unwrap();
+    layer.save_index().await.unwrap();
+    drop(layer);
+
+    // Same length and mtime as the cache copy but different bytes: a re-flush would overwrite them.
+    for (key, sentinel) in [
+        ("flushed.txt", &b"xxxxxxx"[..]),
+        ("filled.txt", &b"tampere"[..]),
+    ] {
+        let data_path = data_buckets.join("bucket-a").join(key);
+        let cache_path = cache_root.path().join("buckets/bucket-a").join(key);
+        tokio::fs::write(&data_path, sentinel).await.unwrap();
+        copy_mtime(&cache_path, &data_path);
+    }
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 1024 * 1024).await;
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    layer.flush_dirty().await.unwrap();
+
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/flushed.txt"))
+            .await
+            .unwrap(),
+        b"xxxxxxx"
+    );
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/filled.txt"))
+            .await
+            .unwrap(),
+        b"tampere"
+    );
+}
+
+#[tokio::test]
+async fn cache_save_index_waits_for_merge_scan() {
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    crash_after_overwrite(&cache_root, &data_root, true).await;
+    let data_buckets = data_root.path().join("buckets");
+    let index_path = cache_root.path().join(".lru-index.bin");
+    let index_before = tokio::fs::read(&index_path).await.unwrap();
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 100).await;
+    layer.mark_dirty("bucket-a", "other", 1).await;
+    layer.save_index().await.unwrap();
+
+    assert_eq!(tokio::fs::read(&index_path).await.unwrap(), index_before);
+}
+
+#[tokio::test]
+async fn cache_failed_bucket_walk_keeps_dirty_entries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cache_root = TempDir::new().unwrap();
+    let data_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    tokio::fs::create_dir_all(&data_buckets).await.unwrap();
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 1024 * 1024).await;
+    layer.clone().spawn_scan_task();
+    layer.reserve_space(0).await.unwrap();
+    write_cache_file(&layer, "bucket-a", "dirty.txt", b"dirty bytes").await;
+    layer.mark_dirty("bucket-a", "dirty.txt", 11).await;
+    let locked_dir = layer.buckets_dir().join("bucket-a/locked");
+    tokio::fs::create_dir_all(&locked_dir).await.unwrap();
+    tokio::fs::write(locked_dir.join("file.txt"), b"x")
+        .await
+        .unwrap();
+    layer.save_index().await.unwrap();
+    drop(layer);
+
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked_dir).is_ok() {
+        // Root ignores directory permissions, so the walk cannot fail here.
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: directory permissions have no effect for this user");
+        return;
+    }
+
+    let layer = writeback_layer(cache_root.path(), &data_buckets, 1024 * 1024).await;
+    layer.clone().spawn_scan_task();
+    wait_for_merge_scan(&layer).await;
+    layer.flush_dirty().await.unwrap();
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        tokio::fs::read(data_buckets.join("bucket-a/dirty.txt"))
+            .await
+            .unwrap(),
+        b"dirty bytes"
+    );
+}
+
+#[test]
+fn disk_cache_state_record_hit_adjusts_dirty_bytes_on_resize() {
+    let state = DiskCacheState::new();
+    state.mark_dirty_sync("bucket-a", "k", 10);
+
+    state.record_hit_sync("bucket-a", "k", 25);
+
+    assert_eq!(state.dirty_bytes(), 25);
+}
+
+#[test]
+fn disk_cache_state_merge_reconcile_keeps_dirty_entries() {
+    let state = DiskCacheState::new();
+    state.mark_dirty_sync("bucket-a", "k", 10);
+    let pre_scan_keys = state.all_keys();
+
+    state.merge_reconcile(&pre_scan_keys, &std::collections::HashMap::new());
+
+    assert_eq!(state.entry_count(), 1);
+    assert_eq!(state.dirty_count(), 1);
+}
