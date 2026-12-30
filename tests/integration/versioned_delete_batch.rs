@@ -10,7 +10,9 @@ use diesel::sql_types::{Bool, Nullable, Text};
 use diesel::{QueryableByName, sql_query};
 use diesel_async::RunQueryDsl;
 use maxio::iam::{ROOT_CANONICAL_ID, ROOT_DISPLAY_NAME};
-use maxio::storage::{BatchDeleteObject, BucketMeta, Storage, StorageError, VersioningState};
+use maxio::storage::{
+    BatchDeleteObject, BucketMeta, ObjectMeta, Storage, StorageError, VersioningState,
+};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -444,26 +446,22 @@ async fn batch_marker_keeps_pre_versioning_null_tags_acl_and_checksum() {
         .get_object_version_meta(bucket, key, "null")
         .await
         .unwrap();
-    let before_json = serde_json::to_value(&before).unwrap();
-    let after_json = serde_json::to_value(&after).unwrap();
     // A current null has no id in its ObjectMeta; once moved to a `null` row it reports `null`.
     // That is the only field allowed to differ.
     assert_eq!(before.version_id, None);
     assert_eq!(after.version_id.as_deref(), Some("null"));
-    let fields: HashSet<&String> = before_json
-        .as_object()
-        .unwrap()
-        .keys()
-        .chain(after_json.as_object().unwrap().keys())
-        .filter(|field| field.as_str() != "version_id")
-        .collect();
-    for field in fields {
-        assert_eq!(
-            after_json.get(field.as_str()),
-            before_json.get(field.as_str()),
-            "the null version's `{field}` must not change"
-        );
-    }
+    // Tags are compared as a map: their debug order is random.
+    assert_eq!(after.tags, before.tags);
+    let without_id_and_tags = |meta: ObjectMeta| ObjectMeta {
+        version_id: None,
+        tags: None,
+        ..meta
+    };
+    assert_eq!(
+        format!("{:?}", without_id_and_tags(after)),
+        format!("{:?}", without_id_and_tags(before)),
+        "the null version's other fields must not change"
+    );
     assert_eq!(
         get_version_bytes(&server, bucket, key, "null").await,
         payload
