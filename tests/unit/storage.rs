@@ -784,7 +784,6 @@ async fn blob_stale_cache_file_is_skipped_for_read() {
     tokio::fs::create_dir_all(cache_path.parent().unwrap())
         .await
         .unwrap();
-    tokio::fs::write(&cache_path, b"partial").await.unwrap();
 
     let cache = Arc::new(
         CacheLayer::new(
@@ -798,6 +797,10 @@ async fn blob_stale_cache_file_is_skipped_for_read() {
         .unwrap(),
     );
     cache.clone().spawn_scan_task();
+    // Written after the startup scan, which would take the mismatch for an unflushed write and
+    // keep the file. Reserving space waits for the scan.
+    cache.reserve_space(0).await.unwrap();
+    tokio::fs::write(&cache_path, b"partial").await.unwrap();
     let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
         .await
         .unwrap()
