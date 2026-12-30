@@ -128,7 +128,7 @@ Open `http://localhost:9000/ui/` in your browser. Default credentials: `maxioadm
 | `MAXIO_CACHE_MAX_SIZE` | `--cache-max-size` | `10737418240` (10 GiB) | Maximum cache size in bytes |
 | `MAXIO_CACHE_WRITEBACK` | `--cache-writeback` | `false` | Write to cache first and flush to `data_dir` in the background |
 | `MAXIO_CACHE_FLUSH_INTERVAL` | `--cache-flush-interval` | `30` | Writeback flush interval in seconds |
-| `MAXIO_OBJECT_READ_CACHE_MAX_ENTRIES` | `--object-read-cache-max-entries` | `262144` | Max object read-metadata cache entries |
+| `MAXIO_OBJECT_READ_CACHE_MAX_ENTRIES` | `--object-read-cache-max-entries` | `524288` | Max object read-metadata cache entries |
 | `MAXIO_BUCKET_CACHE_MAX_ENTRIES` | `--bucket-cache-max-entries` | `10000` | Max bucket metadata cache entries |
 | `MAXIO_SIGNING_KEY_CACHE_MAX_ENTRIES` | `--signing-key-cache-max-entries` | `10000` | Max signing key cache entries |
 | `MAXIO_IAM_CACHE_MAX_ENTRIES` | `--iam-cache-max-entries` | `10000` | Max entries per IAM metadata sub-cache |
