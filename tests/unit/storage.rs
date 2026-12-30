@@ -511,6 +511,7 @@ async fn put_blob(
             None,
             Some(payload.len() as u64),
             Compression::None,
+            &Default::default(),
         )
         .await?;
     BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await
