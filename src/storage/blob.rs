@@ -1,4 +1,4 @@
-use super::cache::{CacheLayer, PublishPin};
+use super::cache::{CacheLayer, PublishPin, is_copy, stamp_mtime};
 use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
@@ -260,7 +260,11 @@ impl BlobStorage {
         if versioned && !key.ends_with('/') {
             let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
             match fs::metadata(&version_path).await {
-                Ok(m) if meta.accepts_stored_len(m.len()) => return Ok((version_path, m.len())),
+                Ok(m) if meta.accepts_stored_len(m.len()) => {
+                    return Ok(self
+                        .resolve_version_read_path(bucket, key, meta, version_path, &m)
+                        .await);
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StorageError::Io(e)),
@@ -303,6 +307,43 @@ impl BlobStorage {
         }
 
         Ok((data_path, len))
+    }
+
+    /// Serves a versioned object from its cache file when that file is a copy of the version
+    /// file (same length and mtime). Otherwise the version file is served, and a cache file that
+    /// is neither dirty nor publishing is replaced from it in the background. The version file is
+    /// the source of truth, so a dirty cache file is kept but not served.
+    async fn resolve_version_read_path(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        version_path: PathBuf,
+        version_meta: &std::fs::Metadata,
+    ) -> (PathBuf, u64) {
+        let version_len = version_meta.len();
+        let Some(cache) = &self.cache else {
+            return (version_path, version_len);
+        };
+        let cache_path = cache.object_path(bucket, key);
+        match fs::metadata(&cache_path).await {
+            Ok(cache_meta)
+                if meta.accepts_stored_len(cache_meta.len())
+                    && is_copy(&cache_meta, version_meta) =>
+            {
+                cache.record_read_hit(bucket, key, cache_meta.len()).await;
+                return (cache_path, cache_meta.len());
+            }
+            // Other stat errors leave the cache alone. A missing or mismatched entry is dropped
+            // unless dirty or publishing, and only a dropped entry is refilled.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => {
+                if cache.discard_stale_entry(bucket, key).await {
+                    cache.fill_in_background(bucket, key, version_path.clone(), version_len);
+                }
+            }
+        }
+        (version_path, version_len)
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
@@ -1093,6 +1134,12 @@ impl BlobStorage {
         } else {
             retry_after_creating_dir(temp_dir, Some(source), || fs::copy(source, &temp.path))
                 .await?;
+            // The copy must keep its source's mtime, which the read cache compares to tell a copy.
+            let source_modified = fs::metadata(source)
+                .await
+                .and_then(|source_meta| source_meta.modified())
+                .map_err(StorageError::Io)?;
+            stamp_mtime(&temp.path, source_modified).map_err(StorageError::Io)?;
         }
         let destination_dir = destination.parent().unwrap_or_else(|| Path::new("."));
         retry_after_creating_dir(destination_dir, Some(&temp.path), || {

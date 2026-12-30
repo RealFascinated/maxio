@@ -1059,3 +1059,31 @@ async fn versioned_delete_of_an_object_whose_file_is_gone() {
 
     assert_visible(&server, bucket, "obj", None, Some(&marker_id)).await;
 }
+
+#[tokio::test]
+async fn writeback_versioned_overwrite_leaves_version_copy_matching_cache_file() {
+    let (server, cache_dir) = start_server_with_writeback_cache().await;
+    let bucket = "ver-writeback-copy";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"v1").await;
+    let version_id = put_object(&server, bucket, "obj", b"v2").await.unwrap();
+
+    // The version file is a copy of the write's payload, so it must keep that payload's mtime
+    // for reads to be served from the cache file.
+    let cache_file = std::path::Path::new(&cache_dir)
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let version_file = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join("obj")
+        .join(format!("{version_id}.data"));
+    let cache_mtime = std::fs::metadata(&cache_file).unwrap().modified().unwrap();
+    let version_mtime = std::fs::metadata(&version_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(version_mtime, cache_mtime);
+}
