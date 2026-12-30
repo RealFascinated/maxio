@@ -7,9 +7,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 
 use crate::storage::ByteStream;
 
-/// Marks an I/O error as a body that ended before its aws-chunked framing was complete.
+/// Marks an I/O error as a body that ended before its declared length or framing was complete.
 #[derive(Debug, thiserror::Error)]
-#[error("request body ended before the aws-chunked framing was complete")]
+#[error("request body ended early")]
 struct TruncatedBodyError;
 
 /// Builds the I/O error for a body that ended early. Callers map it to `IncompleteBody`.
@@ -22,6 +22,39 @@ pub fn is_truncated_body(error: &std::io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<TruncatedBodyError>())
+}
+
+/// Marks an I/O error as a body whose aws-chunked framing is malformed, which is a client mistake.
+#[derive(Debug, thiserror::Error)]
+#[error("request body has malformed aws-chunked framing")]
+struct MalformedBodyError;
+
+/// Builds the I/O error for malformed aws-chunked framing. Callers map it to `InvalidRequest`.
+fn malformed_body_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, MalformedBodyError)
+}
+
+/// True when `error` reports malformed aws-chunked framing rather than a transport failure.
+pub fn is_malformed_body(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<MalformedBodyError>())
+}
+
+/// Turns a connection closed before the declared Content-Length arrived into a truncated-body
+/// error. The HTTP layer buries that as an `UnexpectedEof` I/O error in the cause chain.
+fn request_body_read_error(error: axum::Error) -> std::io::Error {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        if current
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::UnexpectedEof)
+        {
+            return truncated_body_error();
+        }
+        cause = current.source();
+    }
+    std::io::Error::new(std::io::ErrorKind::Other, error)
 }
 
 /// Turns an unexpected EOF inside a chunk into a truncated-body error.
@@ -54,9 +87,7 @@ impl RequestBodyEncoding {
 
     fn decode(self, body: Body) -> DecodedRequestBody {
         let stream = body.into_data_stream();
-        let raw_reader = tokio_util::io::StreamReader::new(
-            stream.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)),
-        );
+        let raw_reader = tokio_util::io::StreamReader::new(stream.map_err(request_body_read_error));
 
         match self {
             Self::Raw => DecodedRequestBody {
@@ -125,11 +156,6 @@ struct AwsChunkState<R> {
     bytes_left_in_chunk: usize,
 }
 
-/// The error for a chunk header or trailer that is malformed or exceeds its size limit.
-fn invalid_chunk_size_error() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
-}
-
 /// Reads one line including its `\n`, failing once it passes `limit` bytes so an unterminated
 /// line cannot grow without bound. Returns an empty vector at end of input.
 async fn read_framing_line<R: tokio::io::AsyncRead + Unpin>(
@@ -147,7 +173,7 @@ async fn read_framing_line<R: tokio::io::AsyncRead + Unpin>(
             None => (available.len(), false),
         };
         if line.len() + consumed > limit {
-            return Err(invalid_chunk_size_error());
+            return Err(malformed_body_error());
         }
         line.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
@@ -169,10 +195,10 @@ async fn read_trailer_lines<R: tokio::io::AsyncRead + Unpin>(
         }
         block_bytes += line.len();
         if block_bytes > MAX_TRAILER_BLOCK_BYTES {
-            return Err(invalid_chunk_size_error());
+            return Err(malformed_body_error());
         }
         let text = std::str::from_utf8(&line)
-            .map_err(|_| invalid_chunk_size_error())?
+            .map_err(|_| malformed_body_error())?
             .trim_end_matches(['\r', '\n']);
         if text.is_empty() {
             break;
@@ -194,21 +220,18 @@ async fn read_aws_chunk<R: tokio::io::AsyncRead + Unpin>(
             return Err(truncated_body_error());
         }
         let line = std::str::from_utf8(&line)
-            .map_err(|_| invalid_chunk_size_error())?
+            .map_err(|_| malformed_body_error())?
             .trim_end_matches(|c| c == '\r' || c == '\n');
         let size_str = line.split(';').next().unwrap_or("0");
         let chunk_size =
-            usize::from_str_radix(size_str.trim(), 16).map_err(|_| invalid_chunk_size_error())?;
+            usize::from_str_radix(size_str.trim(), 16).map_err(|_| malformed_body_error())?;
         if chunk_size == 0 {
             let trailer_lines = if state.has_trailers {
                 read_trailer_lines(&mut state.reader).await?
             } else {
                 let mut crlf = [0u8; 2];
                 if state.reader.read_exact(&mut crlf).await.is_ok() && crlf != *b"\r\n" {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "invalid chunk terminator",
-                    ));
+                    return Err(malformed_body_error());
                 }
                 Vec::new()
             };
@@ -231,6 +254,9 @@ async fn read_aws_chunk<R: tokio::io::AsyncRead + Unpin>(
             .read_exact(&mut crlf)
             .await
             .map_err(truncated_on_eof)?;
+        if crlf != *b"\r\n" {
+            return Err(malformed_body_error());
+        }
     }
     Ok((Some(piece), state, Vec::new()))
 }

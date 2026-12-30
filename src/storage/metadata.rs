@@ -289,8 +289,9 @@ pub trait MetadataStore: Send + Sync {
         bucket: &str,
         prefix: Option<&str>,
     ) -> Result<Vec<MultipartUploadMeta>, StorageError>;
-    async fn cleanup_stale_uploads(
+    /// Lists `(bucket, upload_id)` for uploads initiated before `stale_before`, oldest first.
+    async fn list_stale_uploads(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, StorageError>;
+    ) -> Result<Vec<(String, String)>, StorageError>;
 }

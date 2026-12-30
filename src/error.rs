@@ -18,6 +18,7 @@ pub enum S3ErrorCode {
     InvalidAccessKeyId,
     InvalidArgument,
     InvalidBucketName,
+    InvalidRequest,
     IncompleteBody,
     InvalidPart,
     MalformedXML,
@@ -47,6 +48,7 @@ impl S3ErrorCode {
             Self::InvalidAccessKeyId => "InvalidAccessKeyId",
             Self::InvalidArgument => "InvalidArgument",
             Self::InvalidBucketName => "InvalidBucketName",
+            Self::InvalidRequest => "InvalidRequest",
             Self::IncompleteBody => "IncompleteBody",
             Self::InvalidPart => "InvalidPart",
             Self::MalformedXML => "MalformedXML",
@@ -167,6 +169,10 @@ impl S3Error {
 
     pub fn invalid_argument(msg: &str) -> Self {
         Self::new(S3ErrorCode::InvalidArgument, msg)
+    }
+
+    pub fn invalid_request(msg: &str) -> Self {
+        Self::new(S3ErrorCode::InvalidRequest, msg)
     }
 
     pub fn bad_digest() -> Self {

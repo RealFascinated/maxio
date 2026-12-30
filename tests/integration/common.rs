@@ -827,6 +827,66 @@ pub async fn s3_put_aws_chunked_raw(
     request.body(body).send().await.unwrap()
 }
 
+/// Sends a signed PUT whose Content-Length declares `declared_body.len()` bytes but writes only
+/// the first `sent_bytes`, then half-closes the connection. Returns the status and body of the
+/// response the server sends back (status 0 when it sends none).
+pub async fn s3_put_short_body(
+    url: &str,
+    declared_body: &[u8],
+    sent_bytes: usize,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let parsed = reqwest::Url::parse(url).unwrap();
+    let host = parsed.host_str().unwrap();
+    let port = parsed.port().unwrap();
+    let mut headers = Vec::new();
+    sign_request("PUT", url, &mut headers, declared_body);
+
+    let mut request = format!(
+        "PUT {}{} HTTP/1.1\r\ncontent-length: {}\r\nconnection: close\r\n",
+        parsed.path(),
+        parsed
+            .query()
+            .map(|query| format!("?{query}"))
+            .unwrap_or_default(),
+        declared_body.len()
+    );
+    for (name, value) in &headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+
+    let mut stream = tokio::net::TcpStream::connect((host, port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+        .write_all(&declared_body[..sent_bytes])
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_to_end(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
 pub async fn s3_request_as(
     method: &str,
     url: &str,

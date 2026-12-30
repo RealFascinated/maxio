@@ -12,7 +12,8 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::checksum::{
-    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_malformed_body,
+    is_truncated_body,
 };
 use crate::storage::{ChecksumAlgorithm, MultipartUploadMeta, StorageError};
 use crate::xml::{
@@ -317,6 +318,7 @@ pub(super) async fn ensure_bucket_exists(state: &AppState, bucket: &str) -> Resu
     match state.storage.head_bucket(bucket).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(S3Error::no_such_bucket(bucket)),
+        Err(StorageError::InvalidKey(msg)) => Err(S3Error::invalid_argument(&msg)),
         Err(e) => Err(S3Error::internal(e)),
     }
 }
@@ -343,6 +345,9 @@ pub(super) fn map_storage_err(err: StorageError) -> S3Error {
         StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
         StorageError::DigestMismatch(_) => S3Error::bad_digest(),
         StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
+        StorageError::Io(error) if is_malformed_body(&error) => {
+            S3Error::invalid_request("The aws-chunked request body is malformed.")
+        }
         StorageError::UploadNotFound(upload_id) => S3Error::no_such_upload(&upload_id),
         StorageError::InvalidKey(msg) if msg.contains("part too small") => {
             S3Error::entity_too_small()

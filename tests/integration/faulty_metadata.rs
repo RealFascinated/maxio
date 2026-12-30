@@ -1,6 +1,7 @@
 //! Fault-injecting `MetadataStore` for integration tests. It delegates every call to a real
-//! Postgres-backed store, except the two row writes whose failures the tests need to script:
-//! `upsert_object` and `upsert_part`. The delegating methods are generated from the trait.
+//! Postgres-backed store, except the writes whose failures the tests need to script:
+//! `upsert_object`, `upsert_part` and `abort_multipart_upload`. The delegating methods are
+//! generated from the trait.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ pub enum WriteFault {
 pub struct FaultPlan {
     object_upsert: Mutex<Option<WriteFault>>,
     part_upsert: Mutex<Option<WriteFault>>,
+    multipart_abort: Mutex<Option<WriteFault>>,
 }
 
 impl FaultPlan {
@@ -44,6 +46,10 @@ impl FaultPlan {
 
     pub fn fail_next_part_write(&self, fault: WriteFault) {
         *self.part_upsert.lock().unwrap() = Some(fault);
+    }
+
+    pub fn fail_next_abort(&self, fault: WriteFault) {
+        *self.multipart_abort.lock().unwrap() = Some(fault);
     }
 }
 
@@ -567,7 +573,8 @@ impl MetadataStore for FaultyMetadataStore {
     }
 
     async fn abort_multipart_upload(&self, upload_id: &str) -> Result<(), StorageError> {
-        self.inner.abort_multipart_upload(upload_id).await
+        let fault = self.plan.multipart_abort.lock().unwrap().take();
+        apply_write_fault(fault, || self.inner.abort_multipart_upload(upload_id)).await
     }
 
     async fn list_parts(&self, upload_id: &str) -> Result<Vec<PartMeta>, StorageError> {
@@ -590,10 +597,10 @@ impl MetadataStore for FaultyMetadataStore {
         self.inner.list_multipart_uploads(bucket, prefix).await
     }
 
-    async fn cleanup_stale_uploads(
+    async fn list_stale_uploads(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, StorageError> {
-        self.inner.cleanup_stale_uploads(stale_before).await
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        self.inner.list_stale_uploads(stale_before).await
     }
 }

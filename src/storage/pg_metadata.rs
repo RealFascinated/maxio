@@ -811,13 +811,12 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
-    async fn cleanup_stale_uploads(
+    async fn list_stale_uploads(
         &self,
         stale_before: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, StorageError> {
-        meta_op!(self, "cleanup_stale_uploads", {
-            let stale_after = chrono::Utc::now().signed_duration_since(stale_before);
-            repos::cleanup_stale_uploads(&self.ctx, stale_after).await
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        meta_op!(self, "list_stale_uploads", {
+            repos::list_stale_uploads(&self.ctx, stale_before).await
         })
     }
 }
