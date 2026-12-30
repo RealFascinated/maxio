@@ -22,6 +22,10 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// costs one query per key per window; creating a key clears the cache at once.
 const UNKNOWN_KEY_TTL: Duration = Duration::from_secs(5);
 
+/// Longer unknown keys are not remembered: the id comes from an unauthenticated header, so its
+/// length would otherwise decide how much memory the cache holds.
+const MAX_UNKNOWN_KEY_LENGTH: usize = 128;
+
 type KeyValue = (Arc<IamUser>, AccessKey);
 type Policies = Arc<Vec<PolicyDocument>>;
 type Loaded<T> = Result<Option<T>, Arc<StorageError>>;
@@ -97,11 +101,12 @@ impl CacheState {
     /// Returns the cached value for `key`, or joins (else starts) the load for it. Whichever
     /// callers are still waiting drive the load, so one going away does not stop it.
     /// Errors are handed to the waiting callers but never cached. `Ok(None)` is passed to
-    /// `publish` so the caller can decide whether a miss is worth remembering.
+    /// `publish` so the caller can decide whether a miss is worth remembering. `publish` also gets
+    /// the time the load started, so a slow query cannot stretch how long its result is trusted.
     async fn load<T: Clone + Send + Sync + 'static>(
         self: &Arc<Self>,
         cache: fn(&Self) -> &CoalescingCache<T>,
-        publish: fn(&Self, String, Option<T>),
+        publish: fn(&Self, String, Option<T>, Instant),
         key: &str,
         fetch: impl Future<Output = Result<Option<T>, StorageError>> + Send + 'static,
     ) -> Result<Option<T>, StorageError> {
@@ -130,6 +135,7 @@ impl CacheState {
                         key: key.to_string(),
                         generation,
                     };
+                    let started_at = Instant::now();
                     let load: Load<T> = async move {
                         let result = tokio::time::timeout(LOAD_TIMEOUT, fetch)
                             .await
@@ -137,7 +143,12 @@ impl CacheState {
                         if let Ok(value) = &result {
                             let current = lock(&finish.state.generation);
                             if *current == finish.generation {
-                                publish(&finish.state, finish.key.clone(), value.clone());
+                                publish(
+                                    &finish.state,
+                                    finish.key.clone(),
+                                    value.clone(),
+                                    started_at,
+                                );
                             }
                         }
                         result.map_err(Arc::new)
@@ -159,12 +170,12 @@ impl CacheState {
         let owned_username = username.to_string();
         self.load(
             |state| &state.users,
-            |state, username, user| {
+            |state, username, user, started_at| {
                 if let Some(user) = user {
                     state
                         .users
                         .entries
-                        .insert(username, (user, Instant::now() + state.ttl));
+                        .insert(username, (user, started_at + state.ttl));
                 }
             },
             username,
@@ -197,6 +208,7 @@ impl Eviction {
             Self::AccessKey(access_key_id) => {
                 state.invalidate(|state| {
                     state.keys.entries.remove(access_key_id);
+                    state.unknown_keys.remove(access_key_id);
                 });
                 signing_keys.evict(access_key_id);
             }
@@ -299,7 +311,10 @@ impl CachingIamStore {
         .await
         {
             Ok(result) => result,
-            Err(join_error) => Err(join_error.to_string()),
+            Err(join_error) => {
+                tracing::error!(error = %join_error, "IAM change did not finish");
+                Err("internal error".to_string())
+            }
         }
     }
 }
@@ -324,9 +339,9 @@ impl IamStore for CachingIamStore {
             .state
             .load(
                 |state| &state.keys,
-                |state, access_key_id, loaded| match loaded {
+                |state, access_key_id, loaded, started_at| match loaded {
                     Some((user, key)) => {
-                        let expires_at = Instant::now() + state.ttl;
+                        let expires_at = started_at + state.ttl;
                         state
                             .users
                             .entries
@@ -336,9 +351,10 @@ impl IamStore for CachingIamStore {
                             .entries
                             .insert(access_key_id, ((user, key), expires_at));
                     }
-                    None => state
+                    None if access_key_id.len() <= MAX_UNKNOWN_KEY_LENGTH => state
                         .unknown_keys
-                        .insert(access_key_id, Instant::now() + UNKNOWN_KEY_TTL),
+                        .insert(access_key_id, started_at + UNKNOWN_KEY_TTL),
+                    None => {}
                 },
                 access_key_id,
                 async move {
@@ -379,12 +395,12 @@ impl IamStore for CachingIamStore {
             .state
             .load(
                 |state| &state.policies,
-                |state, username, policies| {
+                |state, username, policies, started_at| {
                     if let Some(policies) = policies {
                         state
                             .policies
                             .entries
-                            .insert(username, (policies, Instant::now() + state.ttl));
+                            .insert(username, (policies, started_at + state.ttl));
                     }
                 },
                 &user.username,

@@ -352,8 +352,18 @@ impl IamStore for KeyStore {
     async fn delete_user(&self, _: &str) -> Result<(), String> {
         unimplemented!()
     }
-    async fn update_access_key_status(&self, _: &str, _: &str, _: KeyStatus) -> Result<(), String> {
-        unimplemented!()
+    async fn update_access_key_status(
+        &self,
+        _: &str,
+        access_key_id: &str,
+        status: KeyStatus,
+    ) -> Result<(), String> {
+        let mut keys = self.keys.lock().unwrap();
+        match status {
+            KeyStatus::Active => keys.insert(access_key_id.to_string()),
+            KeyStatus::Inactive => keys.remove(access_key_id),
+        };
+        Ok(())
     }
     async fn put_user_policy(&self, _: &str, _: &str, _: PolicyDocumentRaw) -> Result<(), String> {
         unimplemented!()
@@ -471,15 +481,21 @@ async fn unknown_key_flood_is_bounded_and_spares_known_keys() {
             .unwrap()
             .is_some()
     );
-    for index in 0..100 {
-        let flood_key = format!("AKFLOOD{index:014}");
-        assert!(
-            cache
-                .lookup_by_access_key(&flood_key)
-                .await
-                .unwrap()
-                .is_none()
-        );
+    // Concurrent, so the first key is still within its TTL when the flood ends.
+    let first_flood_key = "AKFLOOD00000000000000";
+    cache.lookup_by_access_key(first_flood_key).await.unwrap();
+    let flood: Vec<_> = (1..100)
+        .map(|index| {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(async move {
+                cache
+                    .lookup_by_access_key(&format!("AKFLOOD{index:014}"))
+                    .await
+            })
+        })
+        .collect();
+    for lookup in flood {
+        assert!(lookup.await.unwrap().unwrap().is_none());
     }
     let before_known = inner.lookups.load(Ordering::SeqCst);
     assert!(
@@ -494,10 +510,51 @@ async fn unknown_key_flood_is_bounded_and_spares_known_keys() {
     let before_first = inner.lookups.load(Ordering::SeqCst);
     assert!(
         cache
-            .lookup_by_access_key("AKFLOOD00000000000000")
+            .lookup_by_access_key(first_flood_key)
             .await
             .unwrap()
             .is_none()
     );
     assert_eq!(inner.lookups.load(Ordering::SeqCst), before_first + 1);
+}
+
+/// A miss recorded while a key was inactive must not outlive its reactivation.
+#[tokio::test]
+async fn reactivated_key_is_usable_on_the_next_lookup() {
+    let (_inner, cache) = key_stores();
+    for (status, usable) in [(KeyStatus::Inactive, false), (KeyStatus::Active, true)] {
+        cache
+            .update_access_key_status(REVOKING_USER, KNOWN_KEY, status)
+            .await
+            .unwrap();
+        let found = cache.lookup_by_access_key(KNOWN_KEY).await.unwrap();
+        assert_eq!(found.is_some(), usable);
+    }
+}
+
+/// The id comes from an unauthenticated header, so a huge one must not be kept in memory.
+#[tokio::test]
+async fn oversized_unknown_key_is_not_remembered() {
+    let (inner, cache) = key_stores();
+    let oversized_key = "A".repeat(129);
+    for _ in 0..2 {
+        assert!(
+            cache
+                .lookup_by_access_key(&oversized_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), 2);
+}
+
+/// A key id re-created with another secret must stop accepting signatures made with the old one.
+#[test]
+fn signing_key_follows_the_secret() {
+    let signing_keys = SigningKeyCache::new(None, 10);
+    let derive = |secret| signing_keys.get_or_derive(KNOWN_KEY, "20261230", "us-east-1", secret);
+    let old = derive("old-secret");
+    assert_eq!(derive("old-secret"), old);
+    assert_ne!(derive("new-secret"), old);
 }
