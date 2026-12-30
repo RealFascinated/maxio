@@ -310,9 +310,12 @@ impl BlobStorage {
     }
 
     /// Serves a versioned object from its cache file when that file is a copy of the version
-    /// file (same length and mtime). Otherwise the version file is served, and a cache file that
-    /// is neither dirty nor publishing is replaced from it in the background. The version file is
-    /// the source of truth, so a dirty cache file is kept but not served.
+    /// file (same length and mtime). Otherwise the version file is served.
+    ///
+    /// The cache holds the key's current object, and `meta` may already have been replaced by a
+    /// newer write. So the cache is only refilled from the object file, and only while that file
+    /// is a copy of this version. Filling from the version file could cache old bytes under a
+    /// newer null object of the same size, whose reads check nothing but the length.
     async fn resolve_version_read_path(
         &self,
         bucket: &str,
@@ -338,8 +341,12 @@ impl BlobStorage {
             // unless dirty or publishing, and only a dropped entry is refilled.
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
             Ok(_) | Err(_) => {
-                if cache.discard_stale_entry(bucket, key).await {
-                    cache.fill_in_background(bucket, key, version_path.clone(), version_len);
+                let object_path = self.object_path(bucket, key);
+                let is_current = fs::metadata(&object_path)
+                    .await
+                    .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
+                if is_current && cache.discard_stale_entry(bucket, key).await {
+                    cache.fill_in_background(bucket, key, object_path, version_len);
                 }
             }
         }
