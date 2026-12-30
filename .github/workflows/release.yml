@@ -6,6 +6,12 @@ on:
       - 'v*.*.*'
     branches:
       - main
+    paths-ignore:
+      # Docs-only pushes to main; none of these are copied into the image.
+      - '*.md'
+      - 'LICENSE'
+      - 'assets/**'
+      - 'grafana/**'
   workflow_dispatch:
     inputs:
       version:
