@@ -30,6 +30,7 @@ const KEY: &str = "obj.txt";
 struct Fixture {
     storage: Arc<dyn Storage>,
     plan: Arc<FaultPlan>,
+    database_url: String,
     _tmp: TempDir,
 }
 
@@ -93,6 +94,7 @@ async fn fixture(writeback: bool) -> Fixture {
     Fixture {
         storage,
         plan,
+        database_url,
         _tmp: tmp,
     }
 }
@@ -1108,13 +1110,9 @@ async fn compression_job_skips_rows_with_a_non_canonical_key() {
         )
         .await
         .unwrap();
-    let port = fixture._postgres.get_host_port_ipv4(5432).await.unwrap();
-    let pool = maxio::db::create_pool(
-        &format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres"),
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let pool = maxio::db::create_pool(&fixture.database_url, Default::default())
+        .await
+        .unwrap();
     let mut connection = pool.get().await.unwrap();
     let renamed =
         diesel::sql_query("UPDATE objects SET key = 'dir//obj.txt' WHERE key = 'dir/obj.txt'")
