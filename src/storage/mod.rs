@@ -3,6 +3,7 @@ pub mod cache;
 pub mod checksum;
 pub mod compression;
 pub mod compression_job;
+mod copy;
 pub mod disk_cache_state;
 pub mod hashing;
 pub mod lifecycle;
