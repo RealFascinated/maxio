@@ -17,6 +17,8 @@ mod db_caches;
 mod hashing;
 #[path = "unit/iam.rs"]
 mod iam;
+#[path = "unit/iam_cache.rs"]
+mod iam_cache;
 #[path = "unit/listing.rs"]
 mod listing;
 #[path = "unit/metrics.rs"]

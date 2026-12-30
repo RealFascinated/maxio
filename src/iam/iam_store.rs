@@ -1,19 +1,32 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
+
+use crate::storage::StorageError;
 
 use super::policy::PolicyDocument;
 use super::types::*;
 
 #[async_trait]
 pub trait IamStore: Send + Sync {
-    async fn lookup_by_access_key(&self, access_key_id: &str) -> Option<(IamUser, AccessKey)>;
+    /// `Ok(None)` means the key is unknown or inactive; `Err` means that could not be decided.
+    async fn lookup_by_access_key(
+        &self,
+        access_key_id: &str,
+    ) -> Result<Option<(IamUser, AccessKey)>, StorageError>;
     async fn lookup_by_credentials(
         &self,
         access_key_id: &str,
         secret_access_key: &str,
     ) -> Option<IamUser>;
-    async fn get_user(&self, username: &str) -> Option<IamUser>;
+    async fn get_user(&self, username: &str) -> Result<Option<IamUser>, StorageError>;
     async fn list_users(&self) -> Vec<IamUser>;
-    async fn effective_policies(&self, user: &IamUser) -> Vec<PolicyDocument>;
+    /// The user's identity policies. Callers must refuse access on `Err`: a policy that could
+    /// not be loaded may hold a `Deny`.
+    async fn effective_policies(
+        &self,
+        user: &IamUser,
+    ) -> Result<Arc<Vec<PolicyDocument>>, StorageError>;
     async fn get_managed_policy(&self, name: &str) -> Option<ManagedPolicy>;
     async fn list_managed_policies(&self) -> Vec<ManagedPolicy>;
     async fn create_user(&self, username: &str) -> Result<IamUser, String>;

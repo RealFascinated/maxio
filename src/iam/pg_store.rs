@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use crate::db::DbPool;
 use crate::db::repos::IamRepo;
+use crate::storage::StorageError;
 
 use super::iam_store::IamStore;
 use super::policy::PolicyDocument;
@@ -23,12 +24,11 @@ impl PgIamStore {
 
 #[async_trait]
 impl IamStore for PgIamStore {
-    async fn lookup_by_access_key(&self, access_key_id: &str) -> Option<(IamUser, AccessKey)> {
-        self.repo
-            .lookup_by_access_key(access_key_id)
-            .await
-            .ok()
-            .flatten()
+    async fn lookup_by_access_key(
+        &self,
+        access_key_id: &str,
+    ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
+        self.repo.lookup_by_access_key(access_key_id).await
     }
 
     async fn lookup_by_credentials(
@@ -43,16 +43,19 @@ impl IamStore for PgIamStore {
             .flatten()
     }
 
-    async fn get_user(&self, username: &str) -> Option<IamUser> {
-        self.repo.get_user(username).await.ok().flatten()
+    async fn get_user(&self, username: &str) -> Result<Option<IamUser>, StorageError> {
+        self.repo.get_user(username).await
     }
 
     async fn list_users(&self) -> Vec<IamUser> {
         self.repo.list_users().await.unwrap_or_default()
     }
 
-    async fn effective_policies(&self, user: &IamUser) -> Vec<PolicyDocument> {
-        self.repo.effective_policies(user).await.unwrap_or_default()
+    async fn effective_policies(
+        &self,
+        user: &IamUser,
+    ) -> Result<Arc<Vec<PolicyDocument>>, StorageError> {
+        self.repo.effective_policies(user).await.map(Arc::new)
     }
 
     async fn get_managed_policy(&self, name: &str) -> Option<ManagedPolicy> {
