@@ -86,6 +86,8 @@ mod storage;
 mod tagging;
 #[path = "integration/upload_part_copy.rs"]
 mod upload_part_copy;
+#[path = "integration/version_listing.rs"]
+mod version_listing;
 #[path = "integration/versioning.rs"]
 mod versioning;
 
