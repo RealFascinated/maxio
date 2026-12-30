@@ -34,7 +34,10 @@ pub fn action_cutoff(action: &LifecycleAction, now: DateTime<Utc>) -> Option<Dat
     if days == 0 {
         return None;
     }
-    Some(now - Duration::days(days as i64))
+    // A cutoff outside chrono's range or before the epoch matches no stored object, and one
+    // outside Postgres' timestamp range would fail the probe query for every bucket.
+    let cutoff = now.checked_sub_signed(Duration::try_days(days as i64)?)?;
+    (cutoff >= DateTime::UNIX_EPOCH).then_some(cutoff)
 }
 
 pub fn lifecycle_rules_from_xml(

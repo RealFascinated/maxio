@@ -47,7 +47,10 @@ struct RacingMetadataStore {
     after_listing: StdMutex<Option<ListingHook>>,
     after_recheck: StdMutex<Option<ListingHook>>,
     after_insert_version: StdMutex<Option<ListingHook>>,
+    after_version_batch: StdMutex<Option<ListingHook>>,
     failing_version_id: StdMutex<Option<String>>,
+    failing_insert_key: StdMutex<Option<String>>,
+    failing_batch_delete: AtomicBool,
     failing_listing_prefix: StdMutex<Option<String>>,
     failing_versioning_lookup: AtomicBool,
     noncurrent_listings: AtomicUsize,
@@ -60,7 +63,10 @@ impl RacingMetadataStore {
             after_listing: StdMutex::new(None),
             after_recheck: StdMutex::new(None),
             after_insert_version: StdMutex::new(None),
+            after_version_batch: StdMutex::new(None),
             failing_version_id: StdMutex::new(None),
+            failing_insert_key: StdMutex::new(None),
+            failing_batch_delete: AtomicBool::new(false),
             failing_listing_prefix: StdMutex::new(None),
             failing_versioning_lookup: AtomicBool::new(false),
             noncurrent_listings: AtomicUsize::new(0),
@@ -237,6 +243,13 @@ impl Harness {
     ) {
         *self.racing.after_insert_version.lock().unwrap() = Some(Box::new(hook));
     }
+
+    fn after_next_version_batch(
+        &self,
+        hook: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) {
+        *self.racing.after_version_batch.lock().unwrap() = Some(Box::new(hook));
+    }
 }
 
 #[async_trait]
@@ -342,9 +355,12 @@ impl MetadataStore for RacingMetadataStore {
         cutoff: chrono::DateTime<chrono::Utc>,
         versions: Vec<maxio::db::repos::ExpiredVersionRef>,
     ) -> Result<Vec<maxio::db::repos::ExpiredVersionRef>, StorageError> {
-        self.inner
+        let due = self
+            .inner
             .filter_still_due_noncurrent_versions(bucket_id, cutoff, versions)
-            .await
+            .await?;
+        Self::run_hook(&self.after_recheck).await;
+        Ok(due)
     }
 
     async fn get_versioning_state(
@@ -500,6 +516,11 @@ impl MetadataStore for RacingMetadataStore {
         bucket: &str,
         keys: &[String],
     ) -> Result<Vec<String>, StorageError> {
+        if self.failing_batch_delete.load(Ordering::SeqCst) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected batch delete failure",
+            )));
+        }
         self.inner.delete_objects_by_keys(bucket, keys).await
     }
 
@@ -588,6 +609,11 @@ impl MetadataStore for RacingMetadataStore {
     }
 
     async fn insert_version(&self, bucket: &str, meta: &ObjectMeta) -> Result<(), StorageError> {
+        if self.failing_insert_key.lock().unwrap().as_deref() == Some(meta.key.as_str()) {
+            return Err(StorageError::Io(std::io::Error::other(
+                "injected insert failure",
+            )));
+        }
         self.inner.insert_version(bucket, meta).await?;
         Self::run_hook(&self.after_insert_version).await;
         Ok(())
@@ -609,7 +635,12 @@ impl MetadataStore for RacingMetadataStore {
         bucket: &str,
         pairs: &[(String, String)],
     ) -> Result<Vec<(String, String, bool)>, StorageError> {
-        self.inner.delete_object_versions_batch(bucket, pairs).await
+        let deleted = self
+            .inner
+            .delete_object_versions_batch(bucket, pairs)
+            .await?;
+        Self::run_hook(&self.after_version_batch).await;
+        Ok(deleted)
     }
 
     async fn list_object_versions(
@@ -1006,6 +1037,8 @@ async fn guard_sweep_holds_page_lock_through_recheck_and_delete() {
                     .await
                     .unwrap();
             }));
+            // Gives an unlocked overwrite time to land between the recheck and the delete.
+            tokio::time::sleep(Duration::from_millis(300)).await;
         })
     });
 
@@ -1255,4 +1288,344 @@ async fn sweep_releases_chunk_locks_before_next_chunk() {
         .take()
         .expect("the recheck hook ran");
     handle.await.unwrap();
+}
+
+/// Guard: a version delete that races a noncurrent chunk waits for the chunk's key locks, so it
+/// cannot promote a due version between the recheck and its delete. Fails if the chunk locks are
+/// removed.
+#[tokio::test]
+async fn guard_noncurrent_sweep_holds_chunk_lock_through_recheck_and_delete() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-nc-guard", true).await;
+    let old_version = harness.put("race-nc-guard", "k", b"old").await.unwrap();
+    let current_version = harness.put("race-nc-guard", "k", b"current").await.unwrap();
+    harness
+        .age_noncurrent_version("race-nc-guard", "k", &old_version)
+        .await;
+    harness
+        .set_lifecycle_action(
+            "race-nc-guard",
+            LifecycleAction::NoncurrentVersionExpiration { noncurrent_days: 1 },
+        )
+        .await;
+
+    // Same instance as the sweep, so the writer shares its in-process key locks.
+    let writer = harness.storage.clone();
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let delete: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>> = Arc::new(StdMutex::new(None));
+    let delete_slot = delete.clone();
+    let finished_during_sweep = Arc::new(AtomicBool::new(false));
+    let finished_flag = finished_during_sweep.clone();
+    harness.after_next_recheck(move || {
+        Box::pin(async move {
+            let done = writer_done.clone();
+            *delete_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                writer
+                    .delete_object_version("race-nc-guard", "k", &current_version)
+                    .await
+                    .unwrap();
+                done.store(true, Ordering::SeqCst);
+            }));
+            // Gives an unlocked delete time to promote the due version before the sweep deletes it.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            finished_flag.store(writer_done.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+    });
+
+    harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert!(
+        !finished_during_sweep.load(Ordering::SeqCst),
+        "a delete of the current version must wait for the noncurrent chunk's key locks"
+    );
+    let handle = delete.lock().unwrap().take().expect("the recheck hook ran");
+    handle.await.unwrap();
+}
+
+/// Regression: a DeleteObjects entry repeated for one key writes a single delete marker, and every
+/// duplicate entry reports that marker.
+#[tokio::test]
+async fn delete_objects_duplicate_marker_entries_write_one_marker() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-dup", true).await;
+    harness.put("race-dup", "k", b"body").await;
+
+    let results = harness
+        .storage
+        .delete_objects_batch(
+            "race-dup",
+            &[
+                BatchDeleteObject {
+                    key: "k".to_string(),
+                    version_id: None,
+                },
+                BatchDeleteObject {
+                    key: "k".to_string(),
+                    version_id: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness
+            .count_rows(
+                "SELECT COUNT(*) AS count FROM object_versions \
+                 WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-dup') \
+                 AND key = 'k' AND is_delete_marker = TRUE"
+            )
+            .await,
+        1,
+        "one delete marker per distinct key"
+    );
+    let marker_ids: Vec<Option<String>> = results
+        .iter()
+        .map(|(_, outcome)| outcome.as_ref().unwrap().version_id.clone())
+        .collect();
+    assert!(marker_ids[0].is_some(), "the marker has a version id");
+    assert_eq!(
+        marker_ids[0], marker_ids[1],
+        "the duplicate entry reports the same marker"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|(_, outcome)| outcome.as_ref().unwrap().is_delete_marker)
+    );
+}
+
+/// Regression: a version-id DeleteObjects batch locks one chunk of keys at a time, so an overwrite
+/// of a key in a later chunk finishes while the first chunk is still deleting.
+#[tokio::test]
+async fn delete_objects_version_batch_releases_chunk_locks_before_next_chunk() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-version-chunks", true).await;
+    let mut entries = Vec::new();
+    for index in 0..40 {
+        let key = format!("k-{index:02}");
+        let version_id = harness
+            .put("race-version-chunks", &key, b"old")
+            .await
+            .unwrap();
+        entries.push(BatchDeleteObject {
+            key,
+            version_id: Some(version_id),
+        });
+    }
+
+    // Fires after the first chunk's version deletes. The last key sits in a later chunk, so an
+    // overwrite of it should finish while the first chunk still holds its locks.
+    // Same instance as the sweep, so the writer shares its in-process key locks.
+    let writer = harness.storage.clone();
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let overwrite: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(StdMutex::new(None));
+    let overwrite_slot = overwrite.clone();
+    let finished_during_batch = Arc::new(AtomicBool::new(false));
+    let finished_flag = finished_during_batch.clone();
+    harness.after_next_version_batch(move || {
+        Box::pin(async move {
+            let done = writer_done.clone();
+            *overwrite_slot.lock().unwrap() = Some(tokio::spawn(async move {
+                writer
+                    .put_object(
+                        "race-version-chunks",
+                        "k-39",
+                        "text/plain",
+                        Box::pin(std::io::Cursor::new(b"fresh overwrite")),
+                        None,
+                        None,
+                        Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                done.store(true, Ordering::SeqCst);
+            }));
+            for _ in 0..200 {
+                if writer_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            finished_flag.store(writer_done.load(Ordering::SeqCst), Ordering::SeqCst);
+        })
+    });
+
+    harness
+        .storage
+        .delete_objects_batch("race-version-chunks", &entries)
+        .await
+        .unwrap();
+
+    assert!(
+        finished_during_batch.load(Ordering::SeqCst),
+        "a key in a later chunk must not wait for the whole DeleteObjects batch"
+    );
+    let handle = overwrite
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the version batch hook ran");
+    handle.await.unwrap();
+}
+
+/// Regression: a versioned current-object chunk with one failed delete counts the rule as failed,
+/// and the other keys in that chunk and every later chunk still expire.
+#[tokio::test]
+async fn sweep_counts_failed_versioned_current_delete_and_continues() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-current-fail", true).await;
+    for index in 0..40 {
+        harness
+            .put("race-current-fail", &format!("k-{index:02}"), b"old")
+            .await;
+    }
+    harness
+        .run_sql(
+            "UPDATE objects SET last_modified = NOW() - INTERVAL '10 days' \
+             WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-current-fail')",
+        )
+        .await;
+    harness
+        .set_lifecycle_action(
+            "race-current-fail",
+            LifecycleAction::ExpireObjects { days: 1 },
+        )
+        .await;
+    *harness.racing.failing_insert_key.lock().unwrap() = Some("k-05".to_string());
+
+    let (expired, failed_rules) = harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(failed_rules, 1, "the rule with a failed delete is counted");
+    assert_eq!(expired, 39, "every other key still expires");
+    let fresh = harness.fresh_storage().await;
+    assert!(
+        fresh.head_object("race-current-fail", "k-05").await.is_ok(),
+        "the key whose delete failed is still current"
+    );
+    assert!(
+        fresh
+            .head_object("race-current-fail", "k-39")
+            .await
+            .is_err(),
+        "a key in a later chunk still expires"
+    );
+}
+
+/// Regression: an unversioned current-object page whose batch delete fails counts the rule as
+/// failed and leaves its objects in place.
+#[tokio::test]
+async fn sweep_counts_failed_unversioned_batch_delete() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-batch-fail", false).await;
+    harness.put("race-batch-fail", "old", b"old").await;
+    harness.age_current_object("race-batch-fail", "old").await;
+    harness
+        .set_lifecycle_action(
+            "race-batch-fail",
+            LifecycleAction::ExpireObjects { days: 1 },
+        )
+        .await;
+    harness
+        .racing
+        .failing_batch_delete
+        .store(true, Ordering::SeqCst);
+
+    let (expired, failed_rules) = harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(
+        failed_rules, 1,
+        "the rule with a failed batch delete is counted"
+    );
+    assert_eq!(expired, 0);
+    assert!(
+        harness
+            .fresh_storage()
+            .await
+            .head_object("race-batch-fail", "old")
+            .await
+            .is_ok()
+    );
+}
+
+/// Regression: a noncurrent chunk with one failed version delete counts the rule as failed, and
+/// the other due versions still expire.
+#[tokio::test]
+async fn noncurrent_sweep_counts_failed_version_delete_and_continues() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-nc-fail", true).await;
+    let stuck_version = harness.put("race-nc-fail", "k", b"v1").await.unwrap();
+    let second_version = harness.put("race-nc-fail", "k", b"v2").await.unwrap();
+    harness.put("race-nc-fail", "k", b"v3").await;
+    harness
+        .age_noncurrent_version("race-nc-fail", "k", &stuck_version)
+        .await;
+    harness
+        .age_noncurrent_version("race-nc-fail", "k", &second_version)
+        .await;
+    harness
+        .set_lifecycle_action(
+            "race-nc-fail",
+            LifecycleAction::NoncurrentVersionExpiration { noncurrent_days: 1 },
+        )
+        .await;
+    *harness.racing.failing_version_id.lock().unwrap() = Some(stuck_version.clone());
+
+    let (expired, failed_rules) = harness.storage.lifecycle_sweep().await.unwrap();
+
+    assert_eq!(
+        failed_rules, 1,
+        "the rule with a failed version delete is counted"
+    );
+    assert_eq!(expired, 1, "the other due version still expires");
+    assert_eq!(
+        harness
+            .count_rows(&format!(
+                "SELECT COUNT(*) AS count FROM object_versions \
+                 WHERE bucket_id = (SELECT id FROM buckets WHERE name = 'race-nc-fail') \
+                 AND version_id = '{stuck_version}'"
+            ))
+            .await,
+        1,
+        "the version whose delete failed is still stored"
+    );
+}
+
+/// Regression: a rule whose cutoff falls before Postgres' timestamp range is skipped instead of
+/// failing the shared probe that every other bucket's rules are checked through.
+#[tokio::test]
+async fn sweep_skips_rule_with_cutoff_out_of_postgres_range() {
+    let harness = Harness::new().await;
+    harness.create_bucket("race-far-past", false).await;
+    harness.put("race-far-past", "k", b"keep").await;
+    harness
+        .set_lifecycle_action(
+            "race-far-past",
+            LifecycleAction::ExpireObjects { days: 3_000_000 },
+        )
+        .await;
+
+    harness.create_bucket("race-due-beside", false).await;
+    harness.put("race-due-beside", "old", b"old").await;
+    harness.age_current_object("race-due-beside", "old").await;
+    harness
+        .set_lifecycle_action(
+            "race-due-beside",
+            LifecycleAction::ExpireObjects { days: 1 },
+        )
+        .await;
+
+    let sweep = harness.storage.lifecycle_sweep().await;
+
+    assert!(
+        sweep.is_ok(),
+        "one out-of-range rule must not fail the sweep: {sweep:?}"
+    );
+    let fresh = harness.fresh_storage().await;
+    assert!(
+        fresh.head_object("race-due-beside", "old").await.is_err(),
+        "the other bucket's due object still expires"
+    );
+    assert!(fresh.head_object("race-far-past", "k").await.is_ok());
 }
