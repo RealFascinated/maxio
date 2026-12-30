@@ -849,3 +849,96 @@ async fn test_console_delete_folder() {
         .collect();
     assert!(prefixes.is_empty());
 }
+
+#[tokio::test]
+async fn test_console_delete_keeps_parent_folder_until_last_child_removed() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/parent-folder-bucket", base_url), vec![]).await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/a.txt", base_url),
+        b"a".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/b.txt", base_url),
+        b"b".to_vec(),
+    )
+    .await;
+    s3_request(
+        "PUT",
+        &format!("{}/parent-folder-bucket/docs/c.txt", base_url),
+        b"c".to_vec(),
+    )
+    .await;
+
+    let session = console_login(&base_url).await;
+
+    let resp = client()
+        .delete(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/docs/a.txt",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        404,
+        "marker must not appear while children remain"
+    );
+
+    let resp = client()
+        .post(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/delete",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .json(&serde_json::json!({ "keys": ["docs/b.txt"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        404,
+        "marker must not appear while children remain"
+    );
+
+    let resp = client()
+        .delete(format!(
+            "{}/api/buckets/parent-folder-bucket/objects/docs/c.txt",
+            base_url
+        ))
+        .header("cookie", format!("maxio_session={}", session))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = s3_request(
+        "HEAD",
+        &format!("{}/parent-folder-bucket/docs/", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "empty parent folder must be preserved as a marker"
+    );
+}
