@@ -328,6 +328,22 @@ impl MetadataStore for RacingMetadataStore {
         self.inner.list_buckets_with_lifecycle().await
     }
 
+    async fn invalidate_object(&self, bucket: &str, key: &str) {
+        self.inner.invalidate_object(bucket, key).await
+    }
+
+    async fn invalidate_parts(&self, upload_id: &str) {
+        self.inner.invalidate_parts(upload_id).await
+    }
+
+    async fn get_part_uncached(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> Result<Option<PartMeta>, StorageError> {
+        self.inner.get_part_uncached(upload_id, part_number).await
+    }
+
     async fn list_due_lifecycle_probes(
         &self,
         probes: &[maxio::db::repos::LifecycleProbe],

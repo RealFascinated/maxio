@@ -29,6 +29,8 @@ mod metrics_history;
 mod multipart_parts;
 #[path = "unit/object.rs"]
 mod object;
+#[path = "unit/object_overwrite.rs"]
+mod object_overwrite;
 #[path = "unit/signature_v4.rs"]
 mod signature_v4;
 #[path = "unit/storage.rs"]
