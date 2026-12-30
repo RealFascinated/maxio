@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::blob::{BlobStorage, validate_key, validate_upload_id};
+use super::blob::{BlobStorage, validate_key, validate_upload_id, verify_folder_marker_body};
 use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
 use super::metadata::{MetadataStore, PutBucketContext};
@@ -209,6 +209,7 @@ impl ObjectStorage {
         validate_key(key)?;
 
         if key.ends_with('/') {
+            verify_folder_marker_body(body, checksum, declared).await?;
             let prep = self.meta.fetch_put_bucket_context(bucket).await?;
             self.blobs.write_folder_marker(bucket, key).await?;
             let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string();

@@ -512,3 +512,36 @@ async fn test_new_buckets_default_to_compression_enabled() {
         assert!(!compression_enabled(&base_url, bucket).await, "{bucket}");
     }
 }
+
+#[tokio::test]
+async fn test_put_object_wrong_content_md5_on_compressed_bucket_keeps_existing() {
+    let (handle, _storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "compressed-guard";
+    let original = compressible(64 * 1024);
+    let original_etag =
+        seed_existing_object(&base_url, bucket, "report.txt", &original, false).await;
+    enable_compression(&base_url, bucket).await;
+
+    let rejected_put = s3_request_with_headers(
+        "PUT",
+        &format!("{}/{bucket}/report.txt", base_url),
+        compressible(300 * 1024),
+        vec![("content-md5", WRONG_CONTENT_MD5)],
+    )
+    .await;
+    assert_rejected_overwrite_keeps_existing_object(
+        ExistingObject {
+            base_url: &base_url,
+            data_dir: handle.data_dir(),
+            bucket,
+            key: "report.txt",
+            original: &original,
+            etag: &original_etag,
+            versioned: false,
+        },
+        rejected_put,
+        "BadDigest",
+    )
+    .await;
+}

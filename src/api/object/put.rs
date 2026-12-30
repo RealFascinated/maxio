@@ -15,7 +15,9 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
-use crate::storage::checksum::{DeclaredDigests, decode_request_body, extract_upload_checksum};
+use crate::storage::checksum::{
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
+};
 
 pub async fn put_object(
     State(state): State<AppState>,
@@ -82,13 +84,7 @@ pub async fn put_object(
 
     let decoded = decode_request_body(&headers, body).await?;
 
-    let declared = DeclaredDigests {
-        content_md5: headers
-            .get("content-md5")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string()),
-        trailer_lines: decoded.trailer_lines_handle(),
-    };
+    let declared = DeclaredDigests::from_request(&headers, &decoded);
 
     let checksum = extract_upload_checksum(&headers);
     let inline_tags = parse_amz_tagging_header(&headers)?;
@@ -115,6 +111,7 @@ pub async fn put_object(
             StorageError::InvalidKey(msg) => S3Error::invalid_argument(&msg),
             StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
             StorageError::DigestMismatch(_) => S3Error::bad_digest(),
+            StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
             _ => S3Error::internal(e),
         })?;
 

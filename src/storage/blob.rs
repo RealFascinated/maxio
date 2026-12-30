@@ -3,7 +3,9 @@ use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
-use crate::storage::checksum::{ChecksumHasher, DeclaredDigests, stored_checksum_matches_trailer};
+use crate::storage::checksum::{
+    ChecksumHasher, DeclaredDigests, trailer_checksum_value, truncated_body_error,
+};
 use base64::Engine;
 use rand::RngExt;
 use std::collections::HashSet;
@@ -1149,14 +1151,44 @@ fn verify_declared_digests(
             )));
         }
     }
-    if let Some(trailer_lines) = &declared.trailer_lines {
-        let trailer_lines = trailer_lines.lock().unwrap();
-        if !stored_checksum_matches_trailer(&trailer_lines, computed_checksum) {
+    if let Some(trailer) = &declared.trailer {
+        let lines = trailer.lines.lock().unwrap();
+        // A declared trailer that never arrived means the aws-chunked framing was cut short.
+        let Some(expected) = trailer_checksum_value(&lines, trailer.algorithm) else {
+            return Err(StorageError::Io(truncated_body_error()));
+        };
+        if computed_checksum != Some(expected.as_str()) {
             return Err(StorageError::ChecksumMismatch(
                 "trailer checksum does not match payload".into(),
             ));
         }
     }
+    Ok(())
+}
+
+/// Reads a folder marker's body and verifies the digests declared for it. Markers store no
+/// payload, so the body is only hashed; a mismatch rejects the marker before it is created.
+pub async fn verify_folder_marker_body(
+    mut body: ByteStream,
+    checksum: Option<(ChecksumAlgorithm, Option<String>)>,
+    declared: &DeclaredDigests,
+) -> Result<(), StorageError> {
+    let mut hasher = EtagMd5::new();
+    let mut checksum_hasher = checksum
+        .as_ref()
+        .map(|(algorithm, _)| ChecksumHasher::new(*algorithm));
+    let mut buf = vec![0u8; IO_BUFFER_SIZE];
+    loop {
+        let n = body.read(&mut buf).await.map_err(StorageError::Io)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(checksum_hasher) = checksum_hasher.as_mut() {
+            checksum_hasher.update(&buf[..n]);
+        }
+    }
+    finalize_flat_write_hashes(hasher, checksum_hasher, checksum, declared)?;
     Ok(())
 }
 

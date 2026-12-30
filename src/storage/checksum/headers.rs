@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use axum::http::HeaderMap;
 
 use super::algorithm::ChecksumAlgorithm;
+use super::streaming::DecodedRequestBody;
 
 /// Digests a client declared for an upload body. The payload is verified against them before
 /// it is published, so a mismatched upload never replaces the object it targets.
@@ -10,39 +11,40 @@ use super::algorithm::ChecksumAlgorithm;
 pub struct DeclaredDigests {
     /// Base64 `Content-MD5` header value.
     pub content_md5: Option<String>,
-    /// Trailer lines of an aws-chunked body; filled only once the body has been fully read.
-    pub trailer_lines: Option<Arc<Mutex<Vec<String>>>>,
+    /// Checksum the client promised in an aws-chunked trailer.
+    pub trailer: Option<DeclaredTrailer>,
 }
 
-#[derive(Debug, Default, Clone)]
-struct ChecksumTrailers {
-    values: Vec<(ChecksumAlgorithm, String)>,
+/// A trailer checksum named in `x-amz-trailer`. Its value only exists in the body, so it is read
+/// from `lines` once the body has been fully consumed.
+#[derive(Debug, Clone)]
+pub struct DeclaredTrailer {
+    pub algorithm: ChecksumAlgorithm,
+    pub lines: Arc<Mutex<Vec<String>>>,
 }
 
-impl ChecksumTrailers {
-    pub fn from_trailer_lines(lines: &[String]) -> Self {
-        let mut values = Vec::new();
-        for line in lines {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some((name, val)) = line.split_once(':') else {
-                continue;
-            };
-            let Some(algo) = ChecksumAlgorithm::from_request_header(name.trim()) else {
-                continue;
-            };
-            values.push((algo, val.trim().to_string()));
+impl DeclaredDigests {
+    /// Reads the digests a request declares. Call before the body is consumed: the trailer lines
+    /// fill in as the body is read.
+    pub fn from_request(headers: &HeaderMap, body: &DecodedRequestBody) -> Self {
+        let trailer = match (
+            infer_trailer_checksum_algorithm(headers),
+            body.trailer_lines_handle(),
+        ) {
+            (Some(algorithm), Some(lines)) => Some(DeclaredTrailer { algorithm, lines }),
+            _ => None,
+        };
+        Self {
+            content_md5: headers
+                .get("content-md5")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            trailer,
         }
-        Self { values }
     }
 }
 
-fn extract_checksum(
-    headers: &HeaderMap,
-    trailers: &ChecksumTrailers,
-) -> Option<(ChecksumAlgorithm, Option<String>)> {
+fn extract_checksum(headers: &HeaderMap) -> Option<(ChecksumAlgorithm, Option<String>)> {
     for algo in ChecksumAlgorithm::all() {
         if let Some(val) = headers
             .get(algo.header_name())
@@ -50,10 +52,6 @@ fn extract_checksum(
         {
             return Some((*algo, Some(val.to_string())));
         }
-    }
-
-    if let Some((algo, val)) = trailers.values.first() {
-        return Some((*algo, Some(val.clone())));
     }
 
     headers
@@ -65,7 +63,7 @@ fn extract_checksum(
 
 /// Checksum expectation from headers, or algorithm-only when sent in a streaming trailer.
 pub fn extract_upload_checksum(headers: &HeaderMap) -> Option<(ChecksumAlgorithm, Option<String>)> {
-    extract_checksum(headers, &ChecksumTrailers::default())
+    extract_checksum(headers)
         .or_else(|| infer_trailer_checksum_algorithm(headers).map(|algo| (algo, None)))
 }
 
@@ -81,13 +79,17 @@ fn infer_trailer_checksum_algorithm(headers: &HeaderMap) -> Option<ChecksumAlgor
         })
 }
 
-/// After a streaming upload body is consumed, compare the stored checksum to the trailer.
-pub fn stored_checksum_matches_trailer(trailer_lines: &[String], computed: Option<&str>) -> bool {
-    let trailers = ChecksumTrailers::from_trailer_lines(trailer_lines);
-    match extract_checksum(&HeaderMap::new(), &trailers) {
-        Some((_, Some(expected))) => computed == Some(expected.as_str()),
-        Some((_, None)) | None => true,
-    }
+/// The non-empty value trailer `lines` carry for `algorithm`, or `None` when the trailer is
+/// missing, malformed, or has no value.
+pub fn trailer_checksum_value(lines: &[String], algorithm: ChecksumAlgorithm) -> Option<String> {
+    lines.iter().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if ChecksumAlgorithm::from_request_header(name.trim()) != Some(algorithm) {
+            return None;
+        }
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
 }
 
 pub fn add_checksum_header_from_meta(

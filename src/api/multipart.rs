@@ -11,7 +11,9 @@ use crate::api::authz::{check_bucket_access, check_object_access};
 use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
-use crate::storage::checksum::{DeclaredDigests, decode_request_body, extract_upload_checksum};
+use crate::storage::checksum::{
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
+};
 use crate::storage::{ChecksumAlgorithm, StorageError};
 use crate::xml::{response::to_xml, types::*};
 
@@ -90,10 +92,7 @@ pub async fn upload_part(
 
     let decoded = decode_request_body(&headers, body).await?;
     let checksum = extract_upload_checksum(&headers);
-    let declared = DeclaredDigests {
-        content_md5: None,
-        trailer_lines: decoded.trailer_lines_handle(),
-    };
+    let declared = DeclaredDigests::from_request(&headers, &decoded);
     let part = state
         .storage
         .upload_part(
@@ -364,6 +363,7 @@ pub(super) fn map_storage_err(err: StorageError) -> S3Error {
     match err {
         StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
         StorageError::DigestMismatch(_) => S3Error::bad_digest(),
+        StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
         StorageError::UploadNotFound(upload_id) => S3Error::no_such_upload(&upload_id),
         StorageError::InvalidKey(msg) if msg.contains("part too small") => {
             S3Error::entity_too_small()
