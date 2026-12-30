@@ -31,7 +31,10 @@ struct ListObjectsRequest {
     max_keys: usize,
     start_after: Option<String>,
     marker: Option<String>,
+    /// The token as sent, echoed back in the response.
     continuation_token: Option<String>,
+    /// The key the continuation token resumes after.
+    continuation_start: Option<String>,
 }
 
 impl ListObjectsRequest {
@@ -39,30 +42,29 @@ impl ListObjectsRequest {
         params: &HashMap<String, String>,
         version: ListApiVersion,
     ) -> Result<Self, S3Error> {
+        let continuation_token = if version == ListApiVersion::V2 {
+            params.get("continuation-token").cloned()
+        } else {
+            None
+        };
+        let continuation_start = continuation_token
+            .as_deref()
+            .map(decode_continuation_token)
+            .transpose()?;
         Ok(Self {
-            prefix: params.get("prefix").cloned().unwrap_or_default(),
+            prefix: text_param(params, "prefix")?.unwrap_or_default(),
             delimiter: params.get("delimiter").cloned(),
             max_keys: parse_max_keys(params)?,
-            start_after: params.get("start-after").cloned(),
-            marker: params.get("marker").cloned(),
-            continuation_token: if version == ListApiVersion::V2 {
-                params.get("continuation-token").cloned()
-            } else {
-                None
-            },
+            start_after: text_param(params, "start-after")?,
+            marker: text_param(params, "marker")?,
+            continuation_token,
+            continuation_start,
         })
     }
 
     fn effective_start(&self) -> Option<String> {
-        self.continuation_token
-            .as_ref()
-            .and_then(|t| {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD
-                    .decode(t)
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-            })
+        self.continuation_start
+            .clone()
             .or_else(|| self.marker.clone())
             .or_else(|| self.start_after.clone())
     }
@@ -143,6 +145,32 @@ pub async fn handle_bucket_get(
     } else {
         list_objects(state, bucket, params, principal, ListApiVersion::V1).await
     }
+}
+
+/// Reads a text parameter that is compared against stored keys. Postgres cannot hold a NUL byte, so
+/// one is rejected here rather than failing inside the query.
+fn text_param(params: &HashMap<String, String>, name: &str) -> Result<Option<String>, S3Error> {
+    match params.get(name) {
+        Some(value) if value.contains('\0') => Err(S3Error::invalid_argument(&format!(
+            "{name} must not contain NUL characters"
+        ))),
+        value => Ok(value.cloned()),
+    }
+}
+
+/// Decodes a V2 continuation token (base64 of the key it resumes after). A token that is not
+/// base64, not UTF-8, or holds a NUL byte is rejected rather than ignored.
+fn decode_continuation_token(token: &str) -> Result<String, S3Error> {
+    use base64::Engine;
+    let invalid = || S3Error::invalid_argument("Invalid continuation token");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .map_err(|_| invalid())?;
+    let key = String::from_utf8(bytes).map_err(|_| invalid())?;
+    if key.contains('\0') {
+        return Err(invalid());
+    }
+    Ok(key)
 }
 
 fn parse_max_keys(params: &HashMap<String, String>) -> Result<usize, S3Error> {
@@ -303,14 +331,20 @@ async fn list_object_versions(
     bucket: String,
     params: HashMap<String, String>,
 ) -> Result<Response<Body>, S3Error> {
-    let prefix = params.get("prefix").cloned().unwrap_or_default();
+    let prefix = text_param(&params, "prefix")?.unwrap_or_default();
     let max_keys = parse_max_keys(&params)?;
-    let key_marker = params.get("key-marker").map(|s| s.as_str());
-    let version_id_marker = params.get("version-id-marker").map(|s| s.as_str());
+    let key_marker = text_param(&params, "key-marker")?;
+    let version_id_marker = text_param(&params, "version-id-marker")?;
 
     let page = state
         .storage
-        .list_object_versions_page(&bucket, &prefix, key_marker, version_id_marker, max_keys)
+        .list_object_versions_page(
+            &bucket,
+            &prefix,
+            key_marker.as_deref(),
+            version_id_marker.as_deref(),
+            max_keys,
+        )
         .await
         .map_err(|e| S3Error::internal(e))?;
 
@@ -344,8 +378,8 @@ async fn list_object_versions(
     let result = ListVersionsResult {
         name: bucket,
         prefix,
-        key_marker: key_marker.unwrap_or("").to_string(),
-        version_id_marker: version_id_marker.unwrap_or("").to_string(),
+        key_marker: key_marker.unwrap_or_default(),
+        version_id_marker: version_id_marker.unwrap_or_default(),
         max_keys: max_keys as i32,
         is_truncated: page.is_truncated,
         next_key_marker: page.next_key_marker,
