@@ -16,7 +16,8 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
 use crate::storage::checksum::{
-    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_malformed_body,
+    is_truncated_body,
 };
 
 pub async fn put_object(
@@ -81,7 +82,7 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream");
 
-    let decoded = decode_request_body(&headers, body).await?;
+    let decoded = decode_request_body(&headers, body);
 
     let declared = DeclaredDigests::from_request(&headers, &decoded);
 
@@ -111,6 +112,9 @@ pub async fn put_object(
             StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
             StorageError::DigestMismatch(_) => S3Error::bad_digest(),
             StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
+            StorageError::Io(error) if is_malformed_body(&error) => {
+                S3Error::invalid_request("The aws-chunked request body is malformed.")
+            }
             _ => S3Error::internal(e),
         })?;
 
@@ -123,24 +127,13 @@ pub async fn put_object(
             .keys()
             .any(|k| k.as_str().starts_with("x-amz-grant-"));
     if has_acl_header {
-        let (owner_id, owner_display_name) = if principal.is_root {
-            (
-                crate::iam::ROOT_CANONICAL_ID.to_string(),
-                crate::iam::ROOT_DISPLAY_NAME.to_string(),
-            )
-        } else {
-            (
-                principal.canonical_id.clone(),
-                principal.display_name.clone(),
-            )
-        };
         acl::apply_put_object_acl(
             &state,
             &bucket,
             &key,
             &headers,
-            &owner_id,
-            &owner_display_name,
+            &principal.canonical_id,
+            &principal.display_name,
         )
         .await?;
     }

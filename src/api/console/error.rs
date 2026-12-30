@@ -38,6 +38,7 @@ impl IntoResponse for ConsoleError {
 pub(crate) fn storage_error_response(err: StorageError) -> Response {
     match &err {
         StorageError::NotFound(_) => error_response(StatusCode::NOT_FOUND, "Bucket not found"),
+        StorageError::InvalidKey(_) => error_response(StatusCode::BAD_REQUEST, err),
         _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }

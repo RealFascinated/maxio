@@ -70,6 +70,18 @@ pub async fn list_objects(
         }
     }
 
+    // Postgres cannot store a NUL byte, so a value carrying one is rejected before the query.
+    if [Some(prefix.as_str()), params.start_after.as_deref(), search]
+        .into_iter()
+        .flatten()
+        .any(|value| value.contains('\0'))
+    {
+        return ConsoleError::BadRequest(
+            "Listing parameters must not contain NUL characters".into(),
+        )
+        .into_response();
+    }
+
     let page = match state
         .storage
         .list_objects_delimited_page(
@@ -88,7 +100,13 @@ pub async fn list_objects(
         Err(e) => return storage_error_response(e),
     };
 
-    let files: Vec<serde_json::Value> = page.files.iter().map(console_list_file_json).collect();
+    // The open folder's own marker (key == prefix) is not an entry inside that folder.
+    let files: Vec<serde_json::Value> = page
+        .files
+        .iter()
+        .filter(|file| file.key != prefix || !prefix.ends_with('/'))
+        .map(console_list_file_json)
+        .collect();
 
     (
         StatusCode::OK,
