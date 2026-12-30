@@ -14,6 +14,8 @@ use super::{db_err, escape_like, get_conn, resolve_bucket_id};
 pub struct BucketLifecycleEntry {
     pub bucket_name: String,
     pub bucket_id: Uuid,
+    /// True when the bucket keeps noncurrent versions (versioning enabled or suspended).
+    pub versioned: bool,
     pub rules: Vec<LifecycleRule>,
 }
 
@@ -21,6 +23,32 @@ pub struct BucketLifecycleEntry {
 pub struct ExpiredVersionRef {
     pub key: String,
     pub version_id: String,
+}
+
+/// Which expiry action a due-check probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleTarget {
+    CurrentObjects,
+    NoncurrentVersions,
+}
+
+/// One (bucket, rule prefix, cutoff, action) combination whose due rows are checked in bulk.
+#[derive(Debug, Clone)]
+pub struct LifecycleProbe {
+    pub bucket_id: Uuid,
+    pub prefix: String,
+    pub cutoff: DateTime<Utc>,
+    pub target: LifecycleTarget,
+}
+
+/// One rule joined with its bucket: (bucket id, bucket name, versioning, versioning suspended,
+/// rule id, enabled, prefix, actions).
+type BucketRuleRow = (Uuid, String, bool, bool, String, bool, String, JsonValue);
+
+#[derive(QueryableByName)]
+struct DueProbeRow {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    probe_index: i32,
 }
 
 pub async fn put_bucket_lifecycle(
@@ -57,39 +85,125 @@ pub async fn delete_bucket_lifecycle(ctx: &DbContext, bucket: &str) -> Result<()
     Ok(())
 }
 
+/// Loads every bucket's rules and versioning state in one query, keeping only buckets with
+/// at least one enabled rule. Entries come back ordered by bucket id, rules in sort order.
 pub async fn list_buckets_with_lifecycle(
     ctx: &DbContext,
 ) -> Result<Vec<BucketLifecycleEntry>, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
 
-    let rows: Vec<(Uuid, String)> = bucket_lifecycle_rules::table
+    let rows: Vec<BucketRuleRow> = bucket_lifecycle_rules::table
         .inner_join(buckets::table)
-        .filter(bucket_lifecycle_rules::enabled.eq(true))
-        .select((buckets::id, buckets::name))
-        .distinct()
+        .select((
+            buckets::id,
+            buckets::name,
+            buckets::versioning,
+            buckets::versioning_suspended,
+            bucket_lifecycle_rules::rule_id,
+            bucket_lifecycle_rules::enabled,
+            bucket_lifecycle_rules::prefix,
+            bucket_lifecycle_rules::actions,
+        ))
+        .order((buckets::id.asc(), bucket_lifecycle_rules::sort_order.asc()))
         .load(&mut conn)
         .await
         .map_err(db_err)?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for (bucket_id, bucket_name) in rows {
-        let rules = load_lifecycle_rules(&mut conn, bucket_id).await?;
-        if rules.iter().any(|r| r.enabled) {
+    let mut out: Vec<BucketLifecycleEntry> = Vec::new();
+    for (bucket_id, bucket_name, versioning, versioning_suspended, id, enabled, prefix, actions) in
+        rows
+    {
+        if out.last().is_none_or(|entry| entry.bucket_id != bucket_id) {
             out.push(BucketLifecycleEntry {
                 bucket_name,
                 bucket_id,
-                rules,
+                versioned: versioning || versioning_suspended,
+                rules: Vec::new(),
             });
         }
+        let rule = rule_from_row(id, enabled, prefix, actions)?;
+        if let Some(entry) = out.last_mut() {
+            entry.rules.push(rule);
+        }
     }
+    out.retain(|entry| entry.rules.iter().any(|rule| rule.enabled));
     Ok(out)
 }
 
+/// Returns the indexes of the probes that have at least one row to expire. The whole check is
+/// one statement, so a sweep over idle buckets costs one round-trip instead of one per rule.
+pub async fn list_due_lifecycle_probes(
+    ctx: &DbContext,
+    probes: &[LifecycleProbe],
+) -> Result<Vec<usize>, StorageError> {
+    if probes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = get_conn(ctx.pool()).await?;
+
+    let indexes: Vec<i32> = (0..probes.len()).map(|index| index as i32).collect();
+    let bucket_ids: Vec<Uuid> = probes.iter().map(|probe| probe.bucket_id).collect();
+    let patterns: Vec<String> = probes
+        .iter()
+        .map(|probe| format!("{}%", escape_like(&probe.prefix)))
+        .collect();
+    let cutoffs: Vec<DateTime<Utc>> = probes.iter().map(|probe| probe.cutoff).collect();
+    let noncurrent: Vec<bool> = probes
+        .iter()
+        .map(|probe| probe.target == LifecycleTarget::NoncurrentVersions)
+        .collect();
+
+    let rows: Vec<DueProbeRow> = diesel::sql_query(DUE_PROBES_SQL)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Integer>, _>(indexes)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Uuid>, _>(bucket_ids)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(patterns)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Timestamptz>, _>(cutoffs)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Bool>, _>(noncurrent)
+        .load(&mut conn)
+        .await
+        .map_err(db_err)?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| row.probe_index as usize)
+        .collect())
+}
+
+/// Probe rows are unnested from parallel arrays. `CASE` keeps the two EXISTS checks apart so
+/// each probe only touches the table its target expires from.
+const DUE_PROBES_SQL: &str = "
+SELECT probe.probe_index
+FROM unnest($1::int4[], $2::uuid[], $3::text[], $4::timestamptz[], $5::bool[])
+    AS probe(probe_index, bucket_id, pattern, cutoff, noncurrent)
+WHERE CASE
+    WHEN probe.noncurrent THEN EXISTS (
+        SELECT 1 FROM object_versions v
+        WHERE v.bucket_id = probe.bucket_id
+          AND v.is_current = FALSE
+          AND v.is_delete_marker = FALSE
+          AND v.is_folder_marker = FALSE
+          AND v.noncurrent_since IS NOT NULL
+          AND v.noncurrent_since < probe.cutoff
+          AND v.key LIKE probe.pattern
+    )
+    ELSE EXISTS (
+        SELECT 1 FROM objects o
+        WHERE o.bucket_id = probe.bucket_id
+          AND o.last_modified < probe.cutoff
+          AND o.is_delete_marker = FALSE
+          AND o.is_folder_marker = FALSE
+          AND o.key LIKE probe.pattern
+    )
+END";
+
+/// Keyset-paginated: pass the last key of the previous page as `start_after` so a page whose
+/// keys could not be expired still lets the sweep move on.
 pub async fn list_expired_current_objects(
     ctx: &DbContext,
     bucket_id: Uuid,
     prefix: &str,
     cutoff: DateTime<Utc>,
+    start_after: Option<&str>,
     limit: i64,
 ) -> Result<Vec<String>, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
@@ -103,6 +217,9 @@ pub async fn list_expired_current_objects(
     if !prefix.is_empty() {
         let pattern = format!("{}%", escape_like(prefix));
         query = query.filter(objects::key.like(pattern));
+    }
+    if let Some(start_after) = start_after {
+        query = query.filter(objects::key.gt(start_after));
     }
 
     query
@@ -173,21 +290,30 @@ async fn load_lifecycle_rules(
 
     rows.into_iter()
         .map(|(id, enabled, prefix, actions_json, _)| {
-            let actions: Vec<LifecycleAction> =
-                serde_json::from_value(actions_json).map_err(|e| db_err(e.to_string()))?;
-            let prefix = if prefix.is_empty() {
-                None
-            } else {
-                Some(prefix)
-            };
-            Ok(LifecycleRule {
-                id,
-                enabled,
-                prefix,
-                actions,
-            })
+            rule_from_row(id, enabled, prefix, actions_json)
         })
         .collect()
+}
+
+fn rule_from_row(
+    id: String,
+    enabled: bool,
+    prefix: String,
+    actions_json: JsonValue,
+) -> Result<LifecycleRule, StorageError> {
+    let actions: Vec<LifecycleAction> =
+        serde_json::from_value(actions_json).map_err(|e| db_err(e.to_string()))?;
+    let prefix = if prefix.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    };
+    Ok(LifecycleRule {
+        id,
+        enabled,
+        prefix,
+        actions,
+    })
 }
 
 async fn replace_lifecycle_rules(

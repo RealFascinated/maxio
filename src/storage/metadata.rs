@@ -37,11 +37,16 @@ pub trait MetadataStore: Send + Sync {
     async fn list_buckets_with_lifecycle(
         &self,
     ) -> Result<Vec<crate::db::repos::BucketLifecycleEntry>, StorageError>;
+    async fn list_due_lifecycle_probes(
+        &self,
+        probes: &[crate::db::repos::LifecycleProbe],
+    ) -> Result<Vec<usize>, StorageError>;
     async fn list_expired_current_objects(
         &self,
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<String>, StorageError>;
     async fn list_expired_noncurrent_versions(

@@ -506,3 +506,146 @@ async fn test_lifecycle_sweep_expires_noncurrent_versions() {
 
     let _postgres = postgres;
 }
+
+async fn create_lifecycle_test_bucket(
+    storage: &Arc<dyn maxio::storage::Storage>,
+    name: &str,
+    versioning: bool,
+) {
+    storage
+        .create_bucket(&maxio::storage::BucketMeta {
+            name: name.to_string(),
+            created_at: "2026-06-07T00:00:00.000Z".to_string(),
+            versioning,
+            cors_rules: None,
+            owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
+            owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
+            acl: Some(maxio::iam::Acl::private(
+                maxio::iam::ROOT_CANONICAL_ID,
+                maxio::iam::ROOT_DISPLAY_NAME,
+            )),
+            policy: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn put_lifecycle_test_object(
+    storage: &Arc<dyn maxio::storage::Storage>,
+    bucket: &str,
+    key: &str,
+) {
+    let body: maxio::storage::ByteStream = Box::pin(std::io::Cursor::new(b"object".to_vec()));
+    storage
+        .put_object(bucket, key, "text/plain", body, None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_lifecycle_sweep_expires_exact_keys_across_buckets_and_pages() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().to_str().unwrap();
+    let (postgres, database_url) = start_postgres().await;
+    let storage = create_storage(data_dir, &database_url).await;
+
+    create_lifecycle_test_bucket(&storage, "lc-plain", false).await;
+    create_lifecycle_test_bucket(&storage, "lc-versioned", true).await;
+    create_lifecycle_test_bucket(&storage, "lc-suspended", true).await;
+    storage
+        .set_versioning_state("lc-suspended", maxio::storage::VersioningState::Suspended)
+        .await
+        .unwrap();
+
+    // Rule 1 uses LIKE metacharacters in its prefix: "a%_b/" must not match "aXYb/".
+    // Rule 2 is disabled and must expire nothing.
+    storage
+        .put_bucket_lifecycle(
+            "lc-plain",
+            vec![
+                maxio::storage::LifecycleRule {
+                    id: "under-prefix".into(),
+                    enabled: true,
+                    prefix: Some("a%_b/".into()),
+                    actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+                },
+                maxio::storage::LifecycleRule {
+                    id: "disabled".into(),
+                    enabled: false,
+                    prefix: Some("dis/".into()),
+                    actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    storage
+        .put_bucket_lifecycle(
+            "lc-versioned",
+            vec![maxio::storage::LifecycleRule {
+                id: "all".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+    storage
+        .put_bucket_lifecycle(
+            "lc-suspended",
+            vec![maxio::storage::LifecycleRule {
+                id: "all".into(),
+                enabled: true,
+                prefix: None,
+                actions: vec![maxio::storage::LifecycleAction::ExpireObjects { days: 1 }],
+            }],
+        )
+        .await
+        .unwrap();
+
+    // 1100 expired keys in the plain bucket span more than one sweep page.
+    let mut plain_expired = vec!["a%_b/hit-1".to_string(), "a%_b/hit-2".to_string()];
+    plain_expired.extend((0..1100).map(|index| format!("a%_b/bulk-{index:04}")));
+    let plain_kept = ["aXYb/miss", "a%_bX/miss", "a%_b/fresh", "dis/keep"];
+    for key in plain_expired.iter().map(String::as_str).chain(plain_kept) {
+        put_lifecycle_test_object(&storage, "lc-plain", key).await;
+    }
+    put_lifecycle_test_object(&storage, "lc-versioned", "v-old").await;
+    put_lifecycle_test_object(&storage, "lc-versioned", "v-fresh").await;
+    put_lifecycle_test_object(&storage, "lc-suspended", "s-old").await;
+
+    let pool = maxio::db::create_pool(&database_url, Default::default())
+        .await
+        .unwrap();
+    let mut conn = pool.get().await.unwrap();
+    diesel::sql_query(
+        "UPDATE objects SET last_modified = NOW() - INTERVAL '2 days' \
+         WHERE key NOT IN ('a%_b/fresh', 'v-fresh')",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    let deleted = storage.lifecycle_sweep().await.unwrap();
+    assert_eq!(deleted, plain_expired.len() as u64 + 2);
+
+    for key in &plain_expired {
+        assert!(
+            storage.head_object("lc-plain", key).await.is_err(),
+            "{key} should expire"
+        );
+    }
+    for key in plain_kept {
+        assert!(
+            storage.head_object("lc-plain", key).await.is_ok(),
+            "{key} should survive"
+        );
+    }
+    assert!(storage.head_object("lc-versioned", "v-old").await.is_err());
+    assert!(storage.head_object("lc-versioned", "v-fresh").await.is_ok());
+    assert!(storage.head_object("lc-suspended", "s-old").await.is_err());
+
+    let _postgres = postgres;
+}

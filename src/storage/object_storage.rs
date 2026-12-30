@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use super::blob::{BlobStorage, validate_key, validate_upload_id};
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
@@ -12,6 +13,7 @@ use super::{
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
     StorageError, normalize_object_meta, validate_bucket_name,
 };
+use crate::db::repos::{BucketLifecycleEntry, LifecycleProbe, LifecycleTarget};
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
 const LIFECYCLE_SWEEP_BATCH: i64 = 500;
@@ -640,6 +642,121 @@ impl ObjectStorage {
 
         Ok(result)
     }
+
+    /// Expires the current objects one rule matches, one keyset page at a time. The cursor
+    /// always advances past a page, so keys that fail to delete are not listed again.
+    async fn expire_current_objects(&self, task: &LifecycleTask<'_>) -> Result<u64, StorageError> {
+        let prefix = rule_prefix(task.rule);
+        let mut expired = 0u64;
+        let mut start_after: Option<String> = None;
+        loop {
+            let keys = self
+                .meta
+                .list_expired_current_objects(
+                    task.entry.bucket_id,
+                    prefix,
+                    task.cutoff,
+                    start_after.as_deref(),
+                    LIFECYCLE_SWEEP_BATCH,
+                )
+                .await?;
+            let Some(last_key) = keys.last().cloned() else {
+                break;
+            };
+            let objects: Vec<BatchDeleteObject> = keys
+                .into_iter()
+                .filter(|key| rule_matches_prefix(task.rule, key))
+                .map(|key| BatchDeleteObject {
+                    key,
+                    version_id: None,
+                })
+                .collect();
+            expired += self
+                .expire_objects_page(&task.entry.bucket_name, &objects)
+                .await;
+            start_after = Some(last_key);
+        }
+        Ok(expired)
+    }
+
+    /// Batch-deletes one page of expired current objects and returns how many expired. Failed
+    /// keys are logged and skipped, so one bad key does not stop the sweep.
+    async fn expire_objects_page(&self, bucket: &str, objects: &[BatchDeleteObject]) -> u64 {
+        let outcomes = match self.delete_objects_batch_inner(bucket, objects).await {
+            Ok(outcomes) => outcomes,
+            Err(e) => {
+                tracing::warn!(bucket = %bucket, "lifecycle: expire object batch failed: {e}");
+                return 0;
+            }
+        };
+        let mut expired = 0u64;
+        for (object, outcome) in outcomes {
+            match outcome {
+                Ok(_) => expired += 1,
+                Err(StorageError::NotFound(_)) => {}
+                Err(e) => tracing::warn!(
+                    bucket = %bucket,
+                    key = %object.key,
+                    "lifecycle: expire object failed: {e}"
+                ),
+            }
+        }
+        expired
+    }
+
+    /// Expires the noncurrent versions one rule matches, one version at a time.
+    async fn expire_noncurrent_versions(
+        &self,
+        task: &LifecycleTask<'_>,
+    ) -> Result<u64, StorageError> {
+        let prefix = rule_prefix(task.rule);
+        let mut expired = 0u64;
+        loop {
+            let versions = self
+                .meta
+                .list_expired_noncurrent_versions(
+                    task.entry.bucket_id,
+                    prefix,
+                    task.cutoff,
+                    LIFECYCLE_SWEEP_BATCH,
+                )
+                .await?;
+            if versions.is_empty() {
+                break;
+            }
+            for version in versions {
+                if !rule_matches_prefix(task.rule, &version.key) {
+                    continue;
+                }
+                match self
+                    .delete_object_version(
+                        &task.entry.bucket_name,
+                        &version.key,
+                        &version.version_id,
+                    )
+                    .await
+                {
+                    Ok(_) => expired += 1,
+                    Err(StorageError::NotFound(_)) | Err(StorageError::VersionNotFound(_)) => {}
+                    Err(e) => tracing::warn!(
+                        bucket = %task.entry.bucket_name,
+                        key = %version.key,
+                        version_id = %version.version_id,
+                        "lifecycle: expire noncurrent version failed: {e}"
+                    ),
+                }
+            }
+        }
+        Ok(expired)
+    }
+}
+
+/// One enabled rule action of one bucket, with the cutoff it expires against.
+struct LifecycleTask<'a> {
+    entry: &'a BucketLifecycleEntry,
+    rule: &'a LifecycleRule,
+    cutoff: DateTime<Utc>,
+    target: LifecycleTarget,
 }
 
 #[async_trait]
@@ -1255,102 +1372,54 @@ impl Storage for ObjectStorage {
     async fn lifecycle_sweep(&self) -> Result<u64, StorageError> {
         let now = chrono::Utc::now();
         let entries = self.meta.list_buckets_with_lifecycle().await?;
-        let mut total = 0u64;
 
-        for entry in entries {
-            let versioned = matches!(
-                self.meta.get_versioning_state(&entry.bucket_name).await,
-                Ok(crate::storage::VersioningState::Enabled)
-                    | Ok(crate::storage::VersioningState::Suspended)
-            );
-
-            for rule in &entry.rules {
-                if !rule.enabled {
-                    continue;
-                }
-                let prefix = rule_prefix(rule);
-
+        let mut tasks = Vec::new();
+        for entry in &entries {
+            for rule in entry.rules.iter().filter(|rule| rule.enabled) {
                 for action in &rule.actions {
                     let Some(cutoff) = action_cutoff(action, now) else {
                         continue;
                     };
-
-                    match action {
-                        LifecycleAction::ExpireObjects { .. } => loop {
-                            let keys = self
-                                .meta
-                                .list_expired_current_objects(
-                                    entry.bucket_id,
-                                    prefix,
-                                    cutoff,
-                                    LIFECYCLE_SWEEP_BATCH,
-                                )
-                                .await?;
-                            if keys.is_empty() {
-                                break;
-                            }
-                            for key in keys {
-                                if !rule_matches_prefix(rule, &key) {
-                                    continue;
-                                }
-                                match self.delete_object_inner(&entry.bucket_name, &key).await {
-                                    Ok(_) => total += 1,
-                                    Err(StorageError::NotFound(_)) => {}
-                                    Err(e) => tracing::warn!(
-                                        bucket = %entry.bucket_name,
-                                        key = %key,
-                                        "lifecycle: expire object failed: {e}"
-                                    ),
-                                }
-                            }
-                        },
+                    let target = match action {
+                        LifecycleAction::ExpireObjects { .. } => LifecycleTarget::CurrentObjects,
                         LifecycleAction::NoncurrentVersionExpiration { .. } => {
-                            if !versioned {
+                            if !entry.versioned {
                                 continue;
                             }
-                            loop {
-                                let versions = self
-                                    .meta
-                                    .list_expired_noncurrent_versions(
-                                        entry.bucket_id,
-                                        prefix,
-                                        cutoff,
-                                        LIFECYCLE_SWEEP_BATCH,
-                                    )
-                                    .await?;
-                                if versions.is_empty() {
-                                    break;
-                                }
-                                for version in versions {
-                                    if !rule_matches_prefix(rule, &version.key) {
-                                        continue;
-                                    }
-                                    match self
-                                        .delete_object_version(
-                                            &entry.bucket_name,
-                                            &version.key,
-                                            &version.version_id,
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => total += 1,
-                                        Err(StorageError::NotFound(_))
-                                        | Err(StorageError::VersionNotFound(_)) => {}
-                                        Err(e) => tracing::warn!(
-                                            bucket = %entry.bucket_name,
-                                            key = %version.key,
-                                            version_id = %version.version_id,
-                                            "lifecycle: expire noncurrent version failed: {e}"
-                                        ),
-                                    }
-                                }
-                            }
+                            LifecycleTarget::NoncurrentVersions
                         }
-                    }
+                    };
+                    tasks.push(LifecycleTask {
+                        entry,
+                        rule,
+                        cutoff,
+                        target,
+                    });
                 }
             }
         }
 
+        let probes: Vec<LifecycleProbe> = tasks
+            .iter()
+            .map(|task| LifecycleProbe {
+                bucket_id: task.entry.bucket_id,
+                prefix: rule_prefix(task.rule).to_string(),
+                cutoff: task.cutoff,
+                target: task.target,
+            })
+            .collect();
+        let due = self.meta.list_due_lifecycle_probes(&probes).await?;
+
+        let mut total = 0u64;
+        for index in due {
+            let task = &tasks[index];
+            total += match task.target {
+                LifecycleTarget::CurrentObjects => self.expire_current_objects(task).await?,
+                LifecycleTarget::NoncurrentVersions => {
+                    self.expire_noncurrent_versions(task).await?
+                }
+            };
+        }
         Ok(total)
     }
 }
