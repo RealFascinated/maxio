@@ -54,7 +54,23 @@ pub trait MetadataStore: Send + Sync {
         bucket_id: uuid::Uuid,
         prefix: &str,
         cutoff: chrono::DateTime<chrono::Utc>,
+        start_after: Option<&crate::db::repos::ExpiredVersionRef>,
         limit: i64,
+    ) -> Result<Vec<crate::db::repos::ExpiredVersionRef>, StorageError>;
+    /// Returns the listed keys that are still due. Runs under the key locks, so a key overwritten
+    /// after listing drops out instead of being deleted.
+    async fn filter_still_due_current_objects(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        keys: Vec<String>,
+    ) -> Result<Vec<String>, StorageError>;
+    /// Returns the listed noncurrent versions that are still due and not current again.
+    async fn filter_still_due_noncurrent_versions(
+        &self,
+        bucket_id: uuid::Uuid,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        versions: Vec<crate::db::repos::ExpiredVersionRef>,
     ) -> Result<Vec<crate::db::repos::ExpiredVersionRef>, StorageError>;
     async fn get_versioning_state(
         &self,

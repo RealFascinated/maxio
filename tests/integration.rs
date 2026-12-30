@@ -51,6 +51,8 @@ mod iam;
 mod iam_cache;
 #[path = "integration/lifecycle.rs"]
 mod lifecycle;
+#[path = "integration/lifecycle_races.rs"]
+mod lifecycle_races;
 #[path = "integration/list_v1.rs"]
 mod list_v1;
 #[path = "integration/list_v2.rs"]

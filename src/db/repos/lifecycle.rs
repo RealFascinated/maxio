@@ -261,11 +261,14 @@ pub async fn list_expired_current_objects(
         .map_err(db_err)
 }
 
+/// Keyset-paginated over `(key, version_id)`: pass the last listed version as `start_after`, so a
+/// page whose versions could not be expired still lets the sweep move on.
 pub async fn list_expired_noncurrent_versions(
     ctx: &DbContext,
     bucket_id: Uuid,
     prefix: &str,
     cutoff: DateTime<Utc>,
+    start_after: Option<&ExpiredVersionRef>,
     limit: i64,
 ) -> Result<Vec<ExpiredVersionRef>, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
@@ -284,6 +287,15 @@ pub async fn list_expired_noncurrent_versions(
             query = query.filter(object_versions::key.lt(upper));
         }
     }
+    if let Some(start_after) = start_after {
+        query = query.filter(
+            object_versions::key
+                .gt(start_after.key.clone())
+                .or(object_versions::key
+                    .eq(start_after.key.clone())
+                    .and(object_versions::version_id.gt(start_after.version_id.clone()))),
+        );
+    }
 
     let rows: Vec<(String, String)> = query
         .select((object_versions::key, object_versions::version_id))
@@ -301,6 +313,82 @@ pub async fn list_expired_noncurrent_versions(
         .map(|(key, version_id)| ExpiredVersionRef { key, version_id })
         .collect())
 }
+
+/// Re-checks, under the caller's key locks, which listed current keys are still past the cutoff.
+/// A key overwritten or deleted since listing no longer matches and is left for the next sweep.
+pub async fn filter_still_due_current_objects(
+    ctx: &DbContext,
+    bucket_id: Uuid,
+    cutoff: DateTime<Utc>,
+    keys: Vec<String>,
+) -> Result<Vec<String>, StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    objects::table
+        .filter(objects::bucket_id.eq(bucket_id))
+        .filter(objects::key.eq_any(keys))
+        .filter(objects::last_modified.lt(cutoff))
+        .filter(objects::is_delete_marker.eq(false))
+        .filter(objects::is_folder_marker.eq(false))
+        .select(objects::key)
+        .load::<String>(&mut conn)
+        .await
+        .map_err(db_err)
+}
+
+#[derive(QueryableByName)]
+struct StillDueVersionRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    key: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    version_id: String,
+}
+
+/// Re-checks, under the caller's key locks, which listed noncurrent versions are still noncurrent
+/// and past the cutoff, and not the current version of their key again (a newer delete can promote
+/// one). One statement for the whole batch.
+pub async fn filter_still_due_noncurrent_versions(
+    ctx: &DbContext,
+    bucket_id: Uuid,
+    cutoff: DateTime<Utc>,
+    versions: Vec<ExpiredVersionRef>,
+) -> Result<Vec<ExpiredVersionRef>, StorageError> {
+    let mut conn = get_conn(ctx.pool()).await?;
+    let keys: Vec<String> = versions.iter().map(|version| version.key.clone()).collect();
+    let version_ids: Vec<String> = versions
+        .into_iter()
+        .map(|version| version.version_id)
+        .collect();
+    let rows: Vec<StillDueVersionRow> = diesel::sql_query(STILL_DUE_NONCURRENT_SQL)
+        .bind::<diesel::sql_types::Uuid, _>(bucket_id)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(keys)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::Text>, _>(version_ids)
+        .bind::<diesel::sql_types::Timestamptz, _>(cutoff)
+        .load(&mut conn)
+        .await
+        .map_err(db_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ExpiredVersionRef {
+            key: row.key,
+            version_id: row.version_id,
+        })
+        .collect())
+}
+
+const STILL_DUE_NONCURRENT_SQL: &str = "
+SELECT v.key, v.version_id
+FROM object_versions v
+JOIN unnest($2::text[], $3::text[]) AS candidate(key, version_id)
+    ON v.key = candidate.key AND v.version_id = candidate.version_id
+WHERE v.bucket_id = $1
+  AND v.is_current = FALSE
+  AND v.is_delete_marker = FALSE
+  AND v.is_folder_marker = FALSE
+  AND v.noncurrent_since < $4
+  AND NOT EXISTS (
+      SELECT 1 FROM objects o
+      WHERE o.bucket_id = v.bucket_id AND o.key = v.key AND o.version_id = v.version_id
+  )";
 
 async fn load_lifecycle_rules(
     conn: &mut diesel_async::AsyncPgConnection,

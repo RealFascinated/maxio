@@ -13,7 +13,7 @@ use super::{
     LifecycleAction, LifecycleRule, MultipartUploadMeta, ObjectMeta, PartMeta, PutResult,
     StorageError, normalize_object_meta, validate_bucket_name,
 };
-use crate::db::repos::{BucketLifecycleEntry, LifecycleProbe, LifecycleTarget};
+use crate::db::repos::{BucketLifecycleEntry, ExpiredVersionRef, LifecycleProbe, LifecycleTarget};
 
 const DELETE_BLOB_CONCURRENCY: usize = 32;
 const LIFECYCLE_SWEEP_BATCH: i64 = 500;
@@ -300,7 +300,16 @@ impl ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         let _key_guard = self.key_locks.lock(bucket, key).await;
+        self.delete_object_locked(bucket, key).await
+    }
 
+    /// Deletes one key for a caller that already holds its key lock, so batch paths can lock a
+    /// page once, recheck it, then delete.
+    async fn delete_object_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<DeleteResult, StorageError> {
         let versioned = matches!(
             self.meta.get_versioning_state(bucket).await,
             Ok(crate::storage::VersioningState::Enabled)
@@ -358,7 +367,19 @@ impl ObjectStorage {
         for obj in objects {
             validate_key(&obj.key)?;
         }
+        let _key_guards = self
+            .key_locks
+            .lock_many(bucket, objects.iter().map(|object| object.key.as_str()))
+            .await;
+        self.delete_objects_batch_locked(bucket, objects).await
+    }
 
+    /// Batch delete for a caller that already holds the key locks of every object in `objects`.
+    async fn delete_objects_batch_locked(
+        &self,
+        bucket: &str,
+        objects: &[BatchDeleteObject],
+    ) -> Result<Vec<(BatchDeleteObject, Result<DeleteResult, StorageError>)>, StorageError> {
         let prep = self.meta.fetch_put_bucket_context(bucket).await?;
         let mut results: HashMap<(String, Option<String>), Result<DeleteResult, StorageError>> =
             HashMap::new();
@@ -379,10 +400,6 @@ impl ObjectStorage {
             marker_keys.dedup();
 
             if !version_pairs.is_empty() {
-                let _key_guards = self
-                    .key_locks
-                    .lock_many(bucket, version_pairs.iter().map(|(key, _)| key.as_str()))
-                    .await;
                 let deleted = self
                     .meta
                     .delete_object_versions_batch(bucket, &version_pairs)
@@ -429,15 +446,11 @@ impl ObjectStorage {
             }
 
             for key in marker_keys {
-                let outcome = self.delete_object_inner(bucket, &key).await;
+                let outcome = self.delete_object_locked(bucket, &key).await;
                 results.insert((key.clone(), None), outcome);
             }
         } else {
             let keys: Vec<String> = objects.iter().map(|o| o.key.clone()).collect();
-            let _key_guards = self
-                .key_locks
-                .lock_many(bucket, keys.iter().map(String::as_str))
-                .await;
             let deleted = self.meta.delete_objects_by_keys(bucket, &keys).await?;
             let deleted_set: HashSet<String> = deleted.into_iter().collect();
             let to_unlink: Vec<String> = deleted_set.iter().cloned().collect();
@@ -664,39 +677,55 @@ impl ObjectStorage {
                 break;
             };
             // An invalid stored key would fail the whole batch, so it is left out here.
-            let objects: Vec<BatchDeleteObject> = keys
+            let candidate_keys: Vec<String> = keys
                 .into_iter()
-                .filter_map(|key| {
-                    if let Err(error) = validate_key(&key) {
+                .filter(|key| {
+                    if let Err(error) = validate_key(key) {
                         tracing::warn!(
                             bucket = %task.entry.bucket_name,
                             key = %key,
                             "lifecycle: expire object failed: {error}"
                         );
-                        return None;
+                        return false;
                     }
-                    rule_matches_prefix(task.rule, &key).then_some(BatchDeleteObject {
-                        key,
-                        version_id: None,
-                    })
+                    rule_matches_prefix(task.rule, key)
                 })
                 .collect();
-            expired += self
-                .expire_objects_page(&task.entry.bucket_name, &objects)
-                .await;
+            expired += self.expire_objects_page(task, candidate_keys).await?;
             start_after = Some(last_key);
         }
         Ok(expired)
     }
 
-    /// Batch-deletes one page of expired current objects and returns how many expired. Failed
-    /// keys are logged and skipped, so one bad key does not stop the sweep.
-    async fn expire_objects_page(&self, bucket: &str, objects: &[BatchDeleteObject]) -> u64 {
-        let outcomes = match self.delete_objects_batch_inner(bucket, objects).await {
+    /// Deletes one page of listed current objects that are still due. The page's key locks are
+    /// held from the recheck through the delete, so an overwrite cannot land in between. Keys
+    /// overwritten or deleted since listing are skipped and left for the next sweep.
+    async fn expire_objects_page(
+        &self,
+        task: &LifecycleTask<'_>,
+        keys: Vec<String>,
+    ) -> Result<u64, StorageError> {
+        let bucket = task.entry.bucket_name.as_str();
+        let _key_guards = self
+            .key_locks
+            .lock_many(bucket, keys.iter().map(String::as_str))
+            .await;
+        let due_keys = self
+            .meta
+            .filter_still_due_current_objects(task.entry.bucket_id, task.cutoff, keys)
+            .await?;
+        let objects: Vec<BatchDeleteObject> = due_keys
+            .into_iter()
+            .map(|key| BatchDeleteObject {
+                key,
+                version_id: None,
+            })
+            .collect();
+        let outcomes = match self.delete_objects_batch_locked(bucket, &objects).await {
             Ok(outcomes) => outcomes,
             Err(e) => {
                 tracing::warn!(bucket = %bucket, "lifecycle: expire object batch failed: {e}");
-                return 0;
+                return Ok(0);
             }
         };
         let mut expired = 0u64;
@@ -711,16 +740,18 @@ impl ObjectStorage {
                 ),
             }
         }
-        expired
+        Ok(expired)
     }
 
-    /// Expires the noncurrent versions one rule matches, one version at a time.
+    /// Expires the noncurrent versions one rule matches, one keyset page at a time. The cursor
+    /// advances past every listed version, so one whose delete keeps failing is not listed again.
     async fn expire_noncurrent_versions(
         &self,
         task: &LifecycleTask<'_>,
     ) -> Result<u64, StorageError> {
         let prefix = rule_prefix(task.rule);
         let mut expired = 0u64;
+        let mut start_after: Option<ExpiredVersionRef> = None;
         loop {
             let versions = self
                 .meta
@@ -728,36 +759,107 @@ impl ObjectStorage {
                     task.entry.bucket_id,
                     prefix,
                     task.cutoff,
+                    start_after.as_ref(),
                     LIFECYCLE_SWEEP_BATCH,
                 )
                 .await?;
-            if versions.is_empty() {
+            let Some(last_version) = versions.last().cloned() else {
                 break;
-            }
-            for version in versions {
-                if !rule_matches_prefix(task.rule, &version.key) {
-                    continue;
-                }
-                match self
-                    .delete_object_version(
-                        &task.entry.bucket_name,
-                        &version.key,
-                        &version.version_id,
-                    )
-                    .await
-                {
-                    Ok(_) => expired += 1,
-                    Err(StorageError::NotFound(_)) | Err(StorageError::VersionNotFound(_)) => {}
-                    Err(e) => tracing::warn!(
-                        bucket = %task.entry.bucket_name,
-                        key = %version.key,
-                        version_id = %version.version_id,
-                        "lifecycle: expire noncurrent version failed: {e}"
-                    ),
-                }
+            };
+            let candidate_versions: Vec<ExpiredVersionRef> = versions
+                .into_iter()
+                .filter(|version| rule_matches_prefix(task.rule, &version.key))
+                .collect();
+            expired += self
+                .expire_noncurrent_page(task, candidate_versions)
+                .await?;
+            start_after = Some(last_version);
+        }
+        Ok(expired)
+    }
+
+    /// Deletes one page of listed noncurrent versions that are still due, with the page's key
+    /// locks held from the recheck through the delete.
+    async fn expire_noncurrent_page(
+        &self,
+        task: &LifecycleTask<'_>,
+        versions: Vec<ExpiredVersionRef>,
+    ) -> Result<u64, StorageError> {
+        let bucket = task.entry.bucket_name.as_str();
+        let _key_guards = self
+            .key_locks
+            .lock_many(bucket, versions.iter().map(|version| version.key.as_str()))
+            .await;
+        let due_versions = self
+            .meta
+            .filter_still_due_noncurrent_versions(task.entry.bucket_id, task.cutoff, versions)
+            .await?;
+        let mut expired = 0u64;
+        for version in due_versions {
+            match self
+                .delete_object_version_locked(bucket, &version.key, &version.version_id)
+                .await
+            {
+                Ok(_) => expired += 1,
+                Err(StorageError::NotFound(_)) | Err(StorageError::VersionNotFound(_)) => {}
+                Err(e) => tracing::warn!(
+                    bucket = %bucket,
+                    key = %version.key,
+                    version_id = %version.version_id,
+                    "lifecycle: expire noncurrent version failed: {e}"
+                ),
             }
         }
         Ok(expired)
+    }
+
+    /// Deletes one version for a caller that already holds the key lock.
+    async fn delete_object_version_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: &str,
+    ) -> Result<DeleteResult, StorageError> {
+        if version_id == "null" {
+            let meta = match self.meta.get_object_meta(bucket, key).await {
+                Ok(meta) => meta,
+                Err(StorageError::NotFound(_)) => {
+                    return Ok(DeleteResult {
+                        version_id: None,
+                        is_delete_marker: false,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
+            self.meta.delete_object_meta(bucket, key).await?;
+            self.blobs.unlink_object(bucket, key).await?;
+            self.meta.update_current_after_delete(bucket, key).await?;
+            self.sync_current_blobs_after_version_change(bucket, key)
+                .await?;
+            return Ok(DeleteResult {
+                version_id: meta.version_id,
+                is_delete_marker: meta.is_delete_marker,
+            });
+        }
+
+        let meta = self
+            .meta
+            .get_object_version_meta(bucket, key, version_id)
+            .await?;
+        self.meta
+            .delete_object_version_meta(bucket, key, version_id)
+            .await?;
+        self.blobs
+            .unlink_version_blobs(bucket, key, version_id)
+            .await?;
+        self.meta.update_current_after_delete(bucket, key).await?;
+        self.sync_current_blobs_after_version_change(bucket, key)
+            .await?;
+
+        Ok(DeleteResult {
+            version_id: Some(version_id.to_string()),
+            is_delete_marker: meta.is_delete_marker,
+        })
     }
 }
 
@@ -1307,47 +1409,8 @@ impl Storage for ObjectStorage {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
         let _key_guard = self.key_locks.lock(bucket, key).await;
-
-        if version_id == "null" {
-            let meta = match self.meta.get_object_meta(bucket, key).await {
-                Ok(meta) => meta,
-                Err(StorageError::NotFound(_)) => {
-                    return Ok(DeleteResult {
-                        version_id: None,
-                        is_delete_marker: false,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
-            self.meta.delete_object_meta(bucket, key).await?;
-            self.blobs.unlink_object(bucket, key).await?;
-            self.meta.update_current_after_delete(bucket, key).await?;
-            self.sync_current_blobs_after_version_change(bucket, key)
-                .await?;
-            return Ok(DeleteResult {
-                version_id: meta.version_id,
-                is_delete_marker: meta.is_delete_marker,
-            });
-        }
-
-        let meta = self
-            .meta
-            .get_object_version_meta(bucket, key, version_id)
-            .await?;
-        self.meta
-            .delete_object_version_meta(bucket, key, version_id)
-            .await?;
-        self.blobs
-            .unlink_version_blobs(bucket, key, version_id)
-            .await?;
-        self.meta.update_current_after_delete(bucket, key).await?;
-        self.sync_current_blobs_after_version_change(bucket, key)
-            .await?;
-
-        Ok(DeleteResult {
-            version_id: Some(version_id.to_string()),
-            is_delete_marker: meta.is_delete_marker,
-        })
+        self.delete_object_version_locked(bucket, key, version_id)
+            .await
     }
 
     async fn list_object_versions(
