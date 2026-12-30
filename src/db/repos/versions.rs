@@ -370,13 +370,14 @@ pub async fn delete_object_versions_batch(
             let mut updates = Vec::new();
 
             // Pre-delete state of the affected keys decides which removed rows were current.
-            let rows: Vec<(Uuid, String, String)> = object_versions::table
+            let rows: Vec<(Uuid, String, String, bool)> = object_versions::table
                 .filter(object_versions::bucket_id.eq(bucket_id))
                 .filter(object_versions::key.eq_any(&keys))
                 .select((
                     object_versions::id,
                     object_versions::key,
                     object_versions::version_id,
+                    object_versions::is_delete_marker,
                 ))
                 .load(conn)
                 .await
@@ -409,13 +410,16 @@ pub async fn delete_object_versions_batch(
             let mut removed = Vec::new();
             // Ordered so repointing, and any failure inside it, is deterministic.
             let mut repoint_keys: BTreeSet<String> = BTreeSet::new();
-            for (row_id, key, version_id) in rows {
+            for (row_id, key, version_id, is_delete_marker) in rows {
                 if !requested.contains(&(key.as_str(), version_id.as_str())) {
                     continue;
                 }
+                // No current row means the key is absent. Only removing the newest delete marker
+                // reveals an entry beneath it; removing a regular newest entry must not resurrect
+                // the object that was deleted while the bucket was suspended.
                 let current_changed = match objects_versions.get(&key) {
                     Some(current) => current.as_deref() == Some(version_id.as_str()),
-                    None => newest_versions.get(&key) == Some(&version_id),
+                    None => is_delete_marker && newest_versions.get(&key) == Some(&version_id),
                 };
                 if current_changed {
                     repoint_keys.insert(key.clone());

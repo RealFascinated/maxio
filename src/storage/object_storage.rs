@@ -365,65 +365,80 @@ impl ObjectStorage {
         // take the version path even when versioning is suspended or never enabled.
         if prep.versioning || objects.iter().any(|obj| obj.version_id.is_some()) {
             let mut version_pairs = Vec::new();
+            let mut null_keys = Vec::new();
             let mut marker_keys = Vec::new();
 
             for obj in objects {
                 match obj.version_id.as_deref() {
-                    Some(vid) if vid != "null" => {
-                        version_pairs.push((obj.key.clone(), vid.to_string()));
-                    }
-                    _ => marker_keys.push(obj.key.clone()),
+                    Some("null") => null_keys.push(obj.key.clone()),
+                    Some(vid) => version_pairs.push((obj.key.clone(), vid.to_string())),
+                    None => marker_keys.push(obj.key.clone()),
                 }
             }
+            null_keys.sort();
+            null_keys.dedup();
             marker_keys.sort();
             marker_keys.dedup();
 
-            if !version_pairs.is_empty() {
+            if !version_pairs.is_empty() || !null_keys.is_empty() {
                 let _key_guards = self
                     .key_locks
-                    .lock_many(bucket, version_pairs.iter().map(|(key, _)| key.as_str()))
+                    .lock_many(
+                        bucket,
+                        version_pairs
+                            .iter()
+                            .map(|(key, _)| key.as_str())
+                            .chain(null_keys.iter().map(String::as_str)),
+                    )
                     .await;
-                let deleted = self
-                    .meta
-                    .delete_object_versions_batch(bucket, &version_pairs)
-                    .await?;
-                let deleted_set: HashSet<(String, String)> = deleted
-                    .iter()
-                    .map(|(k, v, _)| (k.clone(), v.clone()))
-                    .collect();
-
-                let mut current_keys = HashSet::new();
-                let unlink_pairs: Vec<(String, String)> = deleted
-                    .iter()
-                    .map(|(k, v, _)| (k.clone(), v.clone()))
-                    .collect();
-                self.blobs
-                    .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
-                    .await?;
-                for (key, vid, current_changed) in &deleted {
-                    if *current_changed {
-                        current_keys.insert(key.clone());
-                    }
-                    results.insert(
-                        (key.clone(), Some(vid.clone())),
-                        Ok(DeleteResult {
-                            version_id: Some(vid.clone()),
-                            is_delete_marker: false,
-                        }),
-                    );
-                }
-                for key in current_keys {
-                    self.sync_current_blobs_after_version_change(bucket, &key)
+                if !version_pairs.is_empty() {
+                    let deleted = self
+                        .meta
+                        .delete_object_versions_batch(bucket, &version_pairs)
                         .await?;
-                }
+                    let deleted_set: HashSet<(String, String)> = deleted
+                        .iter()
+                        .map(|(k, v, _)| (k.clone(), v.clone()))
+                        .collect();
 
-                for (key, vid) in &version_pairs {
-                    if !deleted_set.contains(&(key.clone(), vid.clone())) {
+                    let mut current_keys = HashSet::new();
+                    let unlink_pairs: Vec<(String, String)> = deleted
+                        .iter()
+                        .map(|(k, v, _)| (k.clone(), v.clone()))
+                        .collect();
+                    self.blobs
+                        .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
+                        .await?;
+                    for (key, vid, current_changed) in &deleted {
+                        if *current_changed {
+                            current_keys.insert(key.clone());
+                        }
                         results.insert(
                             (key.clone(), Some(vid.clone())),
-                            Err(StorageError::VersionNotFound(vid.clone())),
+                            Ok(DeleteResult {
+                                version_id: Some(vid.clone()),
+                                is_delete_marker: false,
+                            }),
                         );
                     }
+                    for key in current_keys {
+                        self.sync_current_blobs_after_version_change(bucket, &key)
+                            .await?;
+                    }
+
+                    for (key, vid) in &version_pairs {
+                        if !deleted_set.contains(&(key.clone(), vid.clone())) {
+                            results.insert(
+                                (key.clone(), Some(vid.clone())),
+                                Err(StorageError::VersionNotFound(vid.clone())),
+                            );
+                        }
+                    }
+                }
+
+                for key in &null_keys {
+                    let outcome = self.delete_null_version_locked(bucket, key).await;
+                    results.insert((key.clone(), Some("null".to_string())), outcome);
                 }
             }
 
@@ -475,6 +490,44 @@ impl ObjectStorage {
                 (obj.clone(), outcome)
             })
             .collect())
+    }
+
+    /// Removes the null version of `key` the way an unversioned delete does. Callers must hold the
+    /// key lock. A current object with a real version id is left untouched: S3 removes only the
+    /// null version here, and that is not the current object.
+    async fn delete_null_version_locked(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<DeleteResult, StorageError> {
+        let meta = match self.meta.get_object_meta(bucket, key).await {
+            Ok(meta) => meta,
+            Err(StorageError::NotFound(_)) => {
+                return Ok(DeleteResult {
+                    version_id: None,
+                    is_delete_marker: false,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if meta
+            .version_id
+            .as_deref()
+            .is_some_and(|version_id| version_id != "null")
+        {
+            return Ok(DeleteResult {
+                version_id: None,
+                is_delete_marker: false,
+            });
+        }
+        self.meta.remove_current_object_meta(bucket, key).await?;
+        self.blobs.unlink_object(bucket, key).await?;
+        self.sync_current_blobs_after_version_change(bucket, key)
+            .await?;
+        Ok(DeleteResult {
+            version_id: meta.version_id,
+            is_delete_marker: meta.is_delete_marker,
+        })
     }
 
     async fn upload_part_inner(
@@ -1175,24 +1228,7 @@ impl Storage for ObjectStorage {
         let _key_guard = self.key_locks.lock(bucket, key).await;
 
         if version_id == "null" {
-            let meta = match self.meta.get_object_meta(bucket, key).await {
-                Ok(meta) => meta,
-                Err(StorageError::NotFound(_)) => {
-                    return Ok(DeleteResult {
-                        version_id: None,
-                        is_delete_marker: false,
-                    });
-                }
-                Err(e) => return Err(e),
-            };
-            self.meta.remove_current_object_meta(bucket, key).await?;
-            self.blobs.unlink_object(bucket, key).await?;
-            self.sync_current_blobs_after_version_change(bucket, key)
-                .await?;
-            return Ok(DeleteResult {
-                version_id: meta.version_id,
-                is_delete_marker: meta.is_delete_marker,
-            });
+            return self.delete_null_version_locked(bucket, key).await;
         }
 
         let meta = self

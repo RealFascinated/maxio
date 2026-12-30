@@ -472,3 +472,119 @@ async fn test_removing_versions_keeps_compressed_current_readable() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn test_promoted_version_keeps_its_own_tags_and_acl() {
+    let base_url = start_server().await;
+    let bucket = "ver-promote-own-metadata";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    let v1 = put_object(&base_url, bucket, "obj", b"one").await.unwrap();
+    let v2_response = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/{bucket}/obj"),
+        b"two".to_vec(),
+        vec![("x-amz-tagging", "env=prod"), ("x-amz-acl", "public-read")],
+    )
+    .await;
+    assert_eq!(v2_response.status(), 200);
+    let v2 = v2_response
+        .headers()
+        .get("x-amz-version-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    delete_version(&base_url, bucket, "obj", &v2).await;
+    assert_visible(
+        &base_url,
+        bucket,
+        "obj",
+        Some(b"one".as_slice()),
+        Some(v1.as_str()),
+    )
+    .await;
+    let tagging = s3_request("GET", &format!("{base_url}/{bucket}/obj?tagging"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(!tagging.contains("<Key>env</Key>"), "{tagging}");
+    let acl = s3_request("GET", &format!("{base_url}/{bucket}/obj?acl"), vec![])
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(!acl.contains("AllUsers"), "{acl}");
+}
+
+#[tokio::test]
+async fn test_removing_newest_version_after_suspended_delete_keeps_object_absent() {
+    let base_url = start_server().await;
+    let bucket = "ver-suspended-delete-stays-deleted";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    put_object(&base_url, bucket, "obj", b"one").await.unwrap();
+    let v2 = put_object(&base_url, bucket, "obj", b"two").await.unwrap();
+    set_versioning(&base_url, bucket, VERSIONING_SUSPENDED).await;
+    let delete = s3_request("DELETE", &format!("{base_url}/{bucket}/obj"), vec![]).await;
+    assert_eq!(delete.status(), 204);
+    assert!(delete.headers().get("x-amz-delete-marker").is_none());
+    assert_visible(&base_url, bucket, "obj", None, None).await;
+
+    delete_version(&base_url, bucket, "obj", &v2).await;
+    assert_visible(&base_url, bucket, "obj", None, None).await;
+}
+
+#[tokio::test]
+async fn test_batch_removing_newest_version_after_suspended_delete_keeps_object_absent() {
+    let base_url = start_server().await;
+    let bucket = "ver-batch-suspended-delete-stays-deleted";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    put_object(&base_url, bucket, "obj", b"one").await.unwrap();
+    let v2 = put_object(&base_url, bucket, "obj", b"two").await.unwrap();
+    set_versioning(&base_url, bucket, VERSIONING_SUSPENDED).await;
+    let delete = s3_request("DELETE", &format!("{base_url}/{bucket}/obj"), vec![]).await;
+    assert_eq!(delete.status(), 204);
+
+    delete_objects(&base_url, bucket, &[("obj", v2.as_str())]).await;
+    assert_visible(&base_url, bucket, "obj", None, None).await;
+}
+
+#[tokio::test]
+async fn test_batch_removing_null_version_in_enabled_bucket_adds_no_marker() {
+    let base_url = start_server().await;
+    let bucket = "ver-batch-null-enabled";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    let v1 = put_object(&base_url, bucket, "obj", b"one").await.unwrap();
+    delete_objects(&base_url, bucket, &[("obj", "null")]).await;
+    assert_visible(
+        &base_url,
+        bucket,
+        "obj",
+        Some(b"one".as_slice()),
+        Some(v1.as_str()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_delete_null_version_leaves_real_current_version_untouched() {
+    let base_url = start_server().await;
+    let bucket = "ver-null-delete-real-current";
+    create_versioned_bucket(&base_url, bucket).await;
+
+    let v1 = put_object(&base_url, bucket, "obj", b"one").await.unwrap();
+    delete_version(&base_url, bucket, "obj", "null").await;
+    assert_visible(
+        &base_url,
+        bucket,
+        "obj",
+        Some(b"one".as_slice()),
+        Some(v1.as_str()),
+    )
+    .await;
+}
