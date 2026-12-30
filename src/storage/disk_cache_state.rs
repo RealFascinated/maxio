@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 
 pub type ObjectKey = (String, String);
 
@@ -199,10 +199,11 @@ impl Shard {
     }
 
     fn remove(&mut self, key: &ObjectKey) -> Option<(u64, bool)> {
-        let entry = self.entries.remove(key)?;
-        if !entry.dirty {
+        // Unlink first: `unlink_clean` reads the entry's neighbours from the map.
+        if !self.entries.get(key)?.dirty {
             self.unlink_clean(key);
         }
+        let entry = self.entries.remove(key)?;
         Some((entry.size, entry.dirty))
     }
 
@@ -669,8 +670,8 @@ impl CacheStateHandle {
 
 async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedReceiver<StateOp>) {
     let mut pending: HashMap<ObjectKey, StateOp> = HashMap::new();
-    let mut ticker = tokio::time::interval(Duration::from_millis(BATCH_INTERVAL_MS));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // Armed only while `pending` is non-empty, so an idle worker never wakes.
+    let mut deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -678,6 +679,7 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                 match msg {
                     Some(StateOp::Drain(done)) => {
                         apply_pending(&state, &mut pending);
+                        deadline = None;
                         let _ = done.send(());
                     }
                     Some(op) => {
@@ -688,6 +690,10 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                             StateOp::Remove { bucket, key } => ((bucket.clone(), key.clone()), false),
                             StateOp::Drain(_) => unreachable!(),
                         };
+                        // The first pending op starts the batch window; later ops do not extend it.
+                        if pending.is_empty() {
+                            deadline = Some(Instant::now() + Duration::from_millis(BATCH_INTERVAL_MS));
+                        }
                         // A hit queued after a remove must not revive the entry; the remove wins.
                         if is_hit {
                             pending.entry(key).or_insert(op);
@@ -696,6 +702,7 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                         }
                         if pending.len() >= BATCH_MAX_OPS {
                             apply_pending(&state, &mut pending);
+                            deadline = None;
                         }
                     }
                     None => {
@@ -704,8 +711,9 @@ async fn run_state_worker(state: Arc<DiskCacheState>, mut rx: mpsc::UnboundedRec
                     }
                 }
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 apply_pending(&state, &mut pending);
+                deadline = None;
             }
         }
     }
@@ -726,6 +734,7 @@ fn apply_pending(state: &DiskCacheState, pending: &mut HashMap<ObjectKey, StateO
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn eviction_is_globally_lru_across_shards() {
@@ -770,6 +779,114 @@ mod tests {
         drained_rx.await.unwrap();
 
         assert_eq!(state.entry_count(), 0);
+    }
+
+    /// Asserts every shard's clean list links head to tail and back, and covers each clean entry once.
+    fn assert_clean_lists_valid(state: &DiskCacheState) {
+        for shard in &state.shards {
+            let guard = shard.lock().unwrap();
+            let mut forward = Vec::new();
+            let mut cursor = guard.clean_head.clone();
+            while let Some(key) = cursor {
+                let entry = guard
+                    .entries
+                    .get(&key)
+                    .expect("clean list points at a removed entry");
+                cursor = entry.next_clean.clone();
+                forward.push(key);
+            }
+            let mut backward = Vec::new();
+            let mut cursor = guard.clean_tail.clone();
+            while let Some(key) = cursor {
+                let entry = guard
+                    .entries
+                    .get(&key)
+                    .expect("clean list points at a removed entry");
+                cursor = entry.prev_clean.clone();
+                backward.push(key);
+            }
+            backward.reverse();
+            assert_eq!(forward, backward);
+            let clean_count = guard.entries.values().filter(|entry| !entry.dirty).count();
+            assert_eq!(forward.len(), clean_count);
+        }
+    }
+
+    #[test]
+    fn remove_unlinks_clean_entries_from_shard_list() {
+        let state = DiskCacheState::new();
+        let keys: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
+        let mut shard_members: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for key in &keys {
+            let object_key = ("bucket-a".to_string(), key.clone());
+            shard_members
+                .entry(shard_index(&object_key))
+                .or_default()
+                .push(key.clone());
+        }
+        // Members are in insertion (oldest-first) order.
+        let busy = shard_members
+            .values()
+            .find(|members| members.len() >= 4)
+            .expect("a shard with four keys");
+        let lone = &shard_members
+            .values()
+            .find(|members| members.len() == 1)
+            .expect("a shard with one key")[0];
+        for key in &keys {
+            state.record_hit_sync("bucket-a", key, 1);
+        }
+
+        // Tail (oldest in shard), a middle entry, and the only entry of another shard.
+        let removed = [busy[0].clone(), busy[2].clone(), lone.clone()];
+        for key in &removed {
+            state.remove_sync("bucket-a", key);
+        }
+
+        assert_clean_lists_valid(&state);
+        let expected: Vec<String> = keys
+            .iter()
+            .filter(|key| !removed.contains(key))
+            .cloned()
+            .collect();
+        let evicted: Vec<String> = (0..expected.len())
+            .map(|_| state.pop_clean_lru().unwrap().0.1)
+            .collect();
+        assert_eq!(evicted, expected);
+    }
+
+    #[tokio::test]
+    async fn queued_ops_apply_without_drain() {
+        let state = Arc::new(DiskCacheState::new());
+        let handle = CacheStateHandle::spawn(Arc::clone(&state));
+        handle.record_hit("bucket-a", "k", 10);
+
+        // Poll until the worker has applied the op; no drain is requested.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.entry_count() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(state.entry_count(), 1);
+    }
+
+    #[test]
+    fn idle_state_worker_does_not_wake() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = Arc::new(DiskCacheState::new());
+            let _handle = CacheStateHandle::spawn(state);
+            tokio::task::yield_now().await;
+
+            let metrics = tokio::runtime::Handle::current().metrics();
+            let parks_before = metrics.worker_park_count(0);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let parks = metrics.worker_park_count(0) - parks_before;
+            // A 1 ms ticker would wake the worker about 300 times in this window.
+            assert!(parks < 20, "idle worker parked {parks} times");
+        });
     }
 
     #[test]
