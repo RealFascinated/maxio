@@ -55,6 +55,8 @@ mod lifecycle;
 mod list_v1;
 #[path = "integration/list_v2.rs"]
 mod list_v2;
+#[path = "integration/listing_pagination.rs"]
+mod listing_pagination;
 #[path = "integration/metrics.rs"]
 mod metrics;
 #[path = "integration/multipart.rs"]
