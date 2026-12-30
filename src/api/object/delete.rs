@@ -12,7 +12,10 @@ use crate::error::S3Error;
 use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
-use crate::xml::types::{DeleteChild, DeleteRequest};
+use crate::xml::{
+    response::xml_response,
+    types::{DeleteChild, DeleteRequest},
+};
 
 use super::tagging::delete_object_tagging;
 
@@ -53,8 +56,9 @@ pub async fn delete_object(
                 _ => S3Error::internal(e),
             })?;
 
-        let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
-        builder = builder.header("x-amz-version-id", version_id.as_str());
+        let mut builder = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("x-amz-version-id", version_id.as_str());
         if deleted.is_delete_marker {
             builder = builder.header("x-amz-delete-marker", "true");
         }
@@ -143,18 +147,17 @@ pub async fn delete_objects(
     for (obj, delete_result) in batch_results {
         match delete_result {
             Ok(dr) => {
-                let mut entry = format!(
+                deleted_xml.push_str(&format!(
                     "<Deleted><Key>{}</Key>",
                     quick_xml::escape::escape(&obj.key)
-                );
+                ));
                 if let Some(vid) = &dr.version_id {
-                    entry.push_str(&format!("<VersionId>{}</VersionId>", vid));
+                    deleted_xml.push_str(&format!("<VersionId>{}</VersionId>", vid));
                 }
                 if dr.is_delete_marker {
-                    entry.push_str("<DeleteMarker>true</DeleteMarker>");
+                    deleted_xml.push_str("<DeleteMarker>true</DeleteMarker>");
                 }
-                entry.push_str("</Deleted>");
-                deleted_xml.push_str(&entry);
+                deleted_xml.push_str("</Deleted>");
             }
             Err(e) => {
                 error_xml.push_str(&format!(
@@ -172,9 +175,5 @@ pub async fn delete_objects(
         deleted_xml, error_xml
     );
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/xml")
-        .body(Body::from(response_xml))
-        .unwrap())
+    Ok(xml_response(response_xml))
 }
