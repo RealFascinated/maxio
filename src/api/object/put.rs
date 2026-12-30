@@ -16,7 +16,8 @@ use crate::iam::principal::Principal;
 use crate::server::AppState;
 use crate::storage::StorageError;
 use crate::storage::checksum::{
-    DeclaredDigests, decode_request_body, extract_upload_checksum, is_truncated_body,
+    DeclaredDigests, decode_request_body, extract_upload_checksum, is_malformed_body,
+    is_truncated_body,
 };
 
 pub async fn put_object(
@@ -111,6 +112,9 @@ pub async fn put_object(
             StorageError::ChecksumMismatch(_) => S3Error::bad_checksum("x-amz-checksum"),
             StorageError::DigestMismatch(_) => S3Error::bad_digest(),
             StorageError::Io(error) if is_truncated_body(&error) => S3Error::incomplete_body(),
+            StorageError::Io(error) if is_malformed_body(&error) => {
+                S3Error::invalid_request("The aws-chunked request body is malformed.")
+            }
             _ => S3Error::internal(e),
         })?;
 

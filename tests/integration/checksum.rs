@@ -374,6 +374,76 @@ async fn test_put_object_empty_declared_trailer_value_keeps_existing() {
 }
 
 #[tokio::test]
+async fn test_put_object_malformed_chunk_size_is_invalid_request() {
+    assert_chunked_overwrite_rejected(
+        false,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        b"zz;chunk-signature=abc\r\nhello\r\n0;chunk-signature=abc\r\n\r\n".to_vec(),
+        "InvalidRequest",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_chunk_longer_than_its_size_is_invalid_request() {
+    assert_chunked_overwrite_rejected(
+        false,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        b"5;chunk-signature=abc\r\nhello!!0;chunk-signature=abc\r\n\r\n".to_vec(),
+        "InvalidRequest",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_oversized_chunk_header_is_invalid_request() {
+    let mut framed = vec![b'a'; 20 * 1024];
+    framed.extend_from_slice(b";chunk-signature=abc\r\n");
+    assert_chunked_overwrite_rejected(
+        false,
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+        None,
+        5,
+        framed,
+        "InvalidRequest",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_invalid_utf8_trailer_is_invalid_request() {
+    assert_chunked_overwrite_rejected(
+        true,
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        Some("x-amz-checksum-crc32"),
+        5,
+        b"5\r\nhello\r\n0\r\n\xff\xfe\r\n\r\n".to_vec(),
+        "InvalidRequest",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_put_object_short_raw_body_is_incomplete_body() {
+    let base_url = start_server().await;
+    assert_eq!(
+        s3_request("PUT", &format!("{}/short", base_url), vec![])
+            .await
+            .status(),
+        200
+    );
+
+    let (status, body) =
+        s3_put_short_body(&format!("{}/short/file.txt", base_url), &[b'x'; 100], 10).await;
+    assert_eq!(status, 400);
+    assert!(body.contains("IncompleteBody"), "{body}");
+}
+
+#[tokio::test]
 async fn test_put_object_aws_chunked_clean_end_variants_accepted() {
     let base_url = start_server().await;
     assert_eq!(
@@ -580,7 +650,7 @@ fn single_signed_chunk_body(data: &[u8]) -> Vec<u8> {
 }
 
 /// Overwrites an existing object with a body whose framing is invalid, and asserts the request
-/// fails as `InternalError` (the invalid chunk size error) while the existing object is kept.
+/// fails as `InvalidRequest` (malformed aws-chunked framing) while the existing object is kept.
 async fn assert_invalid_chunk_overwrite_rejected(payload_hash: &str, framed_body: Vec<u8>) {
     let (handle, _storage) = start_server_with_storage().await;
     let base_url = handle.to_string();
@@ -596,9 +666,9 @@ async fn assert_invalid_chunk_overwrite_rejected(payload_hash: &str, framed_body
         framed_body,
     )
     .await;
-    assert_eq!(rejected_put.status(), 500);
+    assert_eq!(rejected_put.status(), 400);
     let body = rejected_put.text().await.unwrap();
-    assert!(body.contains("InternalError"), "{}", body);
+    assert!(body.contains("InvalidRequest"), "{}", body);
 
     let get = s3_request("GET", &format!("{}/guard/report.txt", base_url), vec![]).await;
     assert_eq!(get.status(), 200);
