@@ -32,7 +32,7 @@ async fn start_server_on(database_url: &str, data_dir: &str) -> String {
 
 #[tokio::test]
 async fn test_overwrite_without_checksum_clears_old_checksum() {
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let data_dir = tempfile::TempDir::new().unwrap();
     let data_dir_path = data_dir.path().to_str().unwrap();
     let bucket = "overwrite-checksum";
@@ -76,7 +76,7 @@ async fn test_overwrite_without_checksum_clears_old_checksum() {
 
 #[tokio::test]
 async fn test_overwrite_without_tags_clears_old_tags() {
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let data_dir = tempfile::TempDir::new().unwrap();
     let data_dir_path = data_dir.path().to_str().unwrap();
     let bucket = "overwrite-tags";
@@ -114,7 +114,7 @@ async fn test_overwrite_without_tags_clears_old_tags() {
 
 #[tokio::test]
 async fn test_overwrite_without_acl_drops_public_read() {
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let data_dir = tempfile::TempDir::new().unwrap();
     let data_dir_path = data_dir.path().to_str().unwrap();
     let bucket = "overwrite-acl";
@@ -154,7 +154,7 @@ async fn test_overwrite_without_acl_drops_public_read() {
 /// write lands last, the stored checksum must describe the stored body.
 #[tokio::test]
 async fn test_concurrent_checksum_puts_store_checksum_of_stored_body() {
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     let data_dir = tempfile::TempDir::new().unwrap();
     let data_dir_path = data_dir.path().to_str().unwrap();
     let bucket = "concurrent-checksum";
@@ -215,7 +215,7 @@ async fn overwrite_survives_eviction_during_slow_row_write() {
     let data_dir = tmp.path().join("data").to_str().unwrap().to_string();
     let cache_dir = tmp.path().join("cache").to_str().unwrap().to_string();
     std::fs::create_dir_all(&data_dir).unwrap();
-    let (_postgres, database_url) = start_postgres().await;
+    let database_url = start_postgres().await;
     maxio::db::run_migrations(&database_url).await.unwrap();
     let pool = maxio::db::create_pool(&database_url, Default::default())
         .await
