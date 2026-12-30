@@ -811,6 +811,12 @@ impl BlobStorage {
         temp_payload_path(self.staging_buckets_dir(), bucket)
     }
 
+    /// A fresh path for an object's previous payload. It sits beside the object's write path so
+    /// the swap that keeps it stays on one filesystem.
+    pub fn new_object_backup_path(&self, bucket: &str) -> Result<PathBuf, StorageError> {
+        Ok(temp_payload_path(self.write_buckets_dir()?, bucket))
+    }
+
     pub async fn assemble_multipart_temp(
         &self,
         bucket: &str,
@@ -1228,13 +1234,14 @@ where
     }
 }
 
-struct TempPathGuard {
+/// Removes its temp file on drop unless disarmed by a publish that moved the file into place.
+pub struct TempPathGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
@@ -1254,30 +1261,30 @@ impl Drop for TempPathGuard {
 /// A part body fully written to a temp file with its checksum verified. Dropping it unpublished
 /// removes the temp file.
 pub struct StagedPart {
-    temp: TempPathGuard,
+    pub temp: TempPathGuard,
     pub etag: String,
     pub size: u64,
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
     pub checksum_value: Option<String>,
 }
 
-/// A staged part swapped in over its part file, waiting for its row to be recorded.
-pub struct PublishedPart {
-    part_path: PathBuf,
-    /// Hard link to the previous part's bytes; `None` when the part had no file yet.
+/// A temp file swapped in over its final path, waiting for its row to be recorded.
+pub struct PublishedFile {
+    final_path: PathBuf,
+    /// Hard link to the previous file's bytes; `None` when there was no previous file.
     previous: Option<TempPathGuard>,
     committed: bool,
 }
 
-impl PublishedPart {
-    /// Keeps the new part bytes. Call only after the part's row has been recorded.
+impl PublishedFile {
+    /// Keeps the new bytes. Call only after the row describing them has been recorded.
     pub fn commit(mut self) {
         self.committed = true;
     }
 }
 
-impl Drop for PublishedPart {
-    /// Any drop before `commit` puts the previous part back, so the file keeps matching its row.
+impl Drop for PublishedFile {
+    /// Any drop before `commit` puts the previous file back, so the file keeps matching its row.
     /// Runs synchronously because it may happen while a request future is being cancelled.
     fn drop(&mut self) {
         if self.committed {
@@ -1285,22 +1292,22 @@ impl Drop for PublishedPart {
         }
         match self.previous.as_mut() {
             Some(backup) => {
-                if let Err(error) = std::fs::rename(&backup.path, &self.part_path) {
+                if let Err(error) = std::fs::rename(&backup.path, &self.final_path) {
                     // The backup is the only copy of the old bytes, so it must survive.
                     backup.disarm();
                     tracing::warn!(
-                        "failed to restore part {} from {}: {}",
-                        self.part_path.display(),
+                        "failed to restore {} from {}: {}",
+                        self.final_path.display(),
                         backup.path.display(),
                         error
                     );
                 }
             }
-            None => match std::fs::remove_file(&self.part_path) {
+            None => match std::fs::remove_file(&self.final_path) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     tracing::warn!(
-                        "failed to remove unrecorded part {}: {}",
-                        self.part_path.display(),
+                        "failed to remove unrecorded file {}: {}",
+                        self.final_path.display(),
                         error
                     );
                 }
@@ -1310,57 +1317,79 @@ impl Drop for PublishedPart {
     }
 }
 
-/// Swaps `staged` in over `part_path`. A new part is hard-linked into place, which leaves the
-/// rename-over path (and its flush cost) to re-uploads. A re-upload first moves the previous part
-/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedPart`
-/// can put it back. Must run under the upload's lock.
-pub async fn publish_part_file(
-    part_path: PathBuf,
+/// Swaps `temp` in over `final_path`, keeping the previous file at `backup_path` until the
+/// returned `PublishedFile` is committed. A new file is hard-linked into place, which leaves the
+/// rename-over path (and its flush cost) to overwrites. An overwrite first moves the previous file
+/// aside (a hard link, or a rename on filesystems without one) so an uncommitted `PublishedFile`
+/// can put it back. `backup_path` must be on the same filesystem as `final_path`. Must run under
+/// the key's or upload's lock.
+pub async fn publish_file_over_previous(
+    mut temp: TempPathGuard,
+    final_path: PathBuf,
     backup_path: PathBuf,
-    mut staged: StagedPart,
-) -> Result<PublishedPart, StorageError> {
-    let temp_path = staged.temp.path.clone();
-    let linked =
-        retry_after_creating_uploads_dir(&part_path, |_| fs::hard_link(&temp_path, &part_path))
-            .await;
+) -> Result<PublishedFile, StorageError> {
+    let final_dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let linked = retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
+        fs::hard_link(&temp.path, &final_path)
+    })
+    .await;
     if linked.is_ok() {
-        return Ok(PublishedPart {
-            part_path,
+        return Ok(PublishedFile {
+            final_path,
             previous: None,
             committed: false,
         });
     }
-    if !fs::try_exists(&part_path).await? {
-        fs::rename(&temp_path, &part_path).await?;
-        staged.temp.disarm();
-        return Ok(PublishedPart {
-            part_path,
+    let existing = match fs::symlink_metadata(&final_path).await {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(StorageError::Io(error)),
+    };
+    // A directory is not a previous file; moving it aside would silently relocate it.
+    if existing.as_ref().is_some_and(|metadata| metadata.is_dir()) {
+        return Err(StorageError::Io(std::io::Error::from(
+            std::io::ErrorKind::IsADirectory,
+        )));
+    }
+    if existing.is_none() {
+        retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
+            fs::rename(&temp.path, &final_path)
+        })
+        .await
+        .map_err(StorageError::Io)?;
+        temp.disarm();
+        return Ok(PublishedFile {
+            final_path,
             previous: None,
             committed: false,
         });
     }
-    let previous = move_previous_aside(&part_path, backup_path).await?;
-    let published = PublishedPart {
-        part_path: part_path.clone(),
+    let previous = move_previous_aside(&final_path, backup_path).await?;
+    let published = PublishedFile {
+        final_path: final_path.clone(),
         previous,
         committed: false,
     };
-    fs::rename(&temp_path, &part_path).await?;
-    staged.temp.disarm();
+    retry_after_creating_dir(final_dir, Some(temp.path.as_path()), || {
+        fs::rename(&temp.path, &final_path)
+    })
+    .await
+    .map_err(StorageError::Io)?;
+    temp.disarm();
     Ok(published)
 }
 
-/// Moves the current part to `backup_path` so a rename over `part_path` can be undone. Returns
-/// `None` when the part vanished, since there is nothing to restore.
+/// Moves the current file to `backup_path` so a rename over `final_path` can be undone. Returns
+/// `None` when the file vanished, since there is nothing to restore.
 async fn move_previous_aside(
-    part_path: &Path,
+    final_path: &Path,
     backup_path: PathBuf,
 ) -> Result<Option<TempPathGuard>, StorageError> {
-    match fs::hard_link(part_path, &backup_path).await {
+    match fs::hard_link(final_path, &backup_path).await {
         Ok(()) => Ok(Some(TempPathGuard::new(backup_path))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => {
-            fs::rename(part_path, &backup_path).await?;
+            fs::rename(final_path, &backup_path).await?;
             Ok(Some(TempPathGuard::new(backup_path)))
         }
     }

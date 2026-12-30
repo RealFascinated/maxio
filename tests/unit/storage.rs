@@ -8,7 +8,7 @@ use std::time::Duration;
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
 use maxio::storage::blob::{
-    BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, publish_part_file, stream_to_writer,
+    BlobStorage, IO_BUFFER_SIZE, TEMP_SWEEP_MIN_AGE, publish_file_over_previous, stream_to_writer,
 };
 use maxio::storage::cache::{CacheLayer, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
@@ -32,7 +32,7 @@ async fn write_test_part(
         .unwrap();
     let result = (staged.etag.clone(), staged.size);
     let part_path = blobs.part_path(bucket, upload_id, part_number);
-    publish_part_file(part_path, blobs.new_temp_path(bucket), staged)
+    publish_file_over_previous(staged.temp, part_path, blobs.new_temp_path(bucket))
         .await
         .unwrap()
         .commit();

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::blob::{
-    BlobStorage, publish_part_file, validate_key, validate_upload_id, verify_folder_marker_body,
+    BlobStorage, TempPathGuard, publish_file_over_previous, validate_key, validate_upload_id,
+    verify_folder_marker_body,
 };
 use super::checksum::DeclaredDigests;
 use super::lifecycle::{action_cutoff, rule_matches_prefix, rule_prefix};
@@ -83,9 +84,10 @@ impl KeyLocks {
 }
 
 pub struct ObjectStorage {
-    pub(super) blobs: BlobStorage,
+    pub(super) blobs: Arc<BlobStorage>,
     pub(super) meta: Arc<dyn MetadataStore>,
-    pub(super) key_locks: KeyLocks,
+    /// Shared with the spawned publish tasks, which must outlive the request that started them.
+    pub(super) key_locks: Arc<KeyLocks>,
     /// Keyed by upload id. UploadPart takes it shared; Complete and Abort take it exclusive, so a
     /// part's file and row are never seen apart by them. Kept separate from `key_locks` because
     /// Complete also takes a key lock.
@@ -99,9 +101,9 @@ pub struct ObjectStorage {
 impl ObjectStorage {
     pub fn new(blobs: BlobStorage, meta: Arc<dyn MetadataStore>) -> Self {
         Self {
-            blobs,
+            blobs: Arc::new(blobs),
             meta,
-            key_locks: KeyLocks::new(),
+            key_locks: Arc::new(KeyLocks::new()),
             upload_locks: Arc::new(KeyLocks::new()),
             part_locks: Arc::new(KeyLocks::new()),
             metrics: None,
@@ -131,25 +133,9 @@ impl ObjectStorage {
             .to_string()
     }
 
-    async fn publish_written_payload(
-        &self,
-        bucket: &str,
-        key: &str,
-        written: &super::blob::WrittenPayload,
-        size: u64,
-    ) -> Result<(), StorageError> {
-        let started = crate::perf::start();
-        BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path).await?;
-        if let Some(ref m) = self.metrics {
-            m.record_drive_write_op();
-        }
-        self.blobs
-            .complete_object_write(bucket, key, &written.final_path, size)
-            .await?;
-        crate::perf::done_detail("storage_publish_object", started, bucket);
-        Ok(())
-    }
-
+    /// Publishes a written payload and records its row, keeping the previous file until the row is
+    /// written. Runs in its own task so a dropped request cannot stop the swap between the rename
+    /// and the row write, nor leave the previous file unrestored.
     async fn finalize_written_object(
         &self,
         bucket: &str,
@@ -159,39 +145,58 @@ impl ObjectStorage {
         versioned: bool,
         put_ctx: Option<&PutBucketContext>,
     ) -> Result<PutResult, StorageError> {
-        let _key_guard = self.key_locks.lock(bucket, key).await;
-        self.publish_written_payload(
-            bucket,
-            key,
-            &written,
-            written.compressed_size.unwrap_or(written.size),
-        )
-        .await?;
-        if let Err(e) = self.meta.upsert_object(bucket, &object_meta, put_ctx).await {
-            let _ = BlobStorage::remove_published_payload(&written.final_path).await;
-            return Err(e);
-        }
-
-        if versioned {
-            self.meta.insert_version(bucket, &object_meta).await?;
-            self.blobs
-                .archive_version(
-                    bucket,
-                    key,
-                    object_meta.version_id.as_ref().unwrap(),
-                    &written.final_path,
-                )
+        let backup_path = self.blobs.new_object_backup_path(bucket)?;
+        let size = written.compressed_size.unwrap_or(written.size);
+        let put_ctx = put_ctx.cloned();
+        let blobs = Arc::clone(&self.blobs);
+        let meta = Arc::clone(&self.meta);
+        let key_locks = Arc::clone(&self.key_locks);
+        let metrics = self.metrics.clone();
+        let bucket_owned = bucket.to_string();
+        let key_owned = key.to_string();
+        tokio::spawn(async move {
+            let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
+            let started = crate::perf::start();
+            let published = publish_file_over_previous(
+                TempPathGuard::new(written.tmp_path),
+                written.final_path.clone(),
+                backup_path,
+            )
+            .await?;
+            if let Some(ref m) = metrics {
+                m.record_drive_write_op();
+            }
+            meta.upsert_object(&bucket_owned, &object_meta, put_ctx.as_ref())
                 .await?;
-        }
+            published.commit();
+            blobs
+                .complete_object_write(&bucket_owned, &key_owned, &written.final_path, size)
+                .await?;
+            crate::perf::done_detail("storage_publish_object", started, &bucket_owned);
 
-        Ok(PutResult {
-            size: written.size,
-            etag: object_meta.etag.clone(),
-            last_modified: object_meta.last_modified.clone(),
-            version_id: object_meta.version_id.take(),
-            checksum_algorithm: written.checksum_algorithm,
-            checksum_value: written.checksum_value,
+            if versioned {
+                meta.insert_version(&bucket_owned, &object_meta).await?;
+                blobs
+                    .archive_version(
+                        &bucket_owned,
+                        &key_owned,
+                        object_meta.version_id.as_ref().unwrap(),
+                        &written.final_path,
+                    )
+                    .await?;
+            }
+
+            Ok(PutResult {
+                size: written.size,
+                etag: object_meta.etag.clone(),
+                last_modified: object_meta.last_modified.clone(),
+                version_id: object_meta.version_id.take(),
+                checksum_algorithm: written.checksum_algorithm,
+                checksum_value: written.checksum_value,
+            })
         })
+        .await
+        .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
     }
 
     async fn sync_current_blobs_after_version_change(
@@ -610,7 +615,7 @@ impl ObjectStorage {
             let _upload_guard = upload_locks.read(&bucket_owned, &upload_id_owned).await;
             let _part_guard = part_locks.lock(&bucket_owned, &part_key).await;
             meta.get_multipart_upload(&upload_id_owned).await?;
-            let published = publish_part_file(part_path, backup_path, staged).await?;
+            let published = publish_file_over_previous(staged.temp, part_path, backup_path).await?;
             meta.upsert_part(&upload_id_owned, &committed_part).await?;
             published.commit();
             Ok::<(), StorageError>(())
