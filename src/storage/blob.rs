@@ -5,7 +5,7 @@ use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
 use crate::storage::checksum::ChecksumHasher;
 use rand::RngExt;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -1015,23 +1015,19 @@ impl BlobStorage {
     }
 }
 
-/// Removes each of `leaf_dirs` and its ancestors while they stay empty, deepest first, trying each
-/// directory once. `root` is never removed, and the walk stops at the first directory that still
-/// has entries.
+/// Removes each of `leaf_dirs` and its ancestors while they stay empty. Goes deepest first, so a
+/// parent is tried once, after all its emptied children are gone. `root` is never removed.
 async fn remove_emptied_ancestors(leaf_dirs: HashSet<PathBuf>, root: &Path) {
-    let mut leaves: Vec<PathBuf> = leaf_dirs.into_iter().collect();
-    leaves.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    let mut tried: HashSet<PathBuf> = HashSet::new();
-    for leaf in leaves {
-        let mut dir = leaf;
-        while dir != root && dir.starts_with(root) && tried.insert(dir.clone()) {
-            if fs::remove_dir(&dir).await.is_err() {
-                break;
-            }
-            let Some(parent) = dir.parent() else {
-                break;
-            };
-            dir = parent.to_path_buf();
+    let mut pending: BTreeSet<(usize, PathBuf)> = leaf_dirs
+        .into_iter()
+        .map(|dir| (dir.components().count(), dir))
+        .collect();
+    while let Some((depth, dir)) = pending.pop_last() {
+        if dir == root || !dir.starts_with(root) || fs::remove_dir(&dir).await.is_err() {
+            continue;
+        }
+        if let Some(parent) = dir.parent() {
+            pending.insert((depth - 1, parent.to_path_buf()));
         }
     }
 }
@@ -1136,7 +1132,11 @@ where
             return Err(error);
         }
         attempts_left -= 1;
-        fs::create_dir_all(directory).await?;
+        // A concurrent prune can also remove a folder while this creates the one below it.
+        match fs::create_dir_all(directory).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
     }
 }
 

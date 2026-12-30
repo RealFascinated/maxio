@@ -694,6 +694,27 @@ async fn blob_puts_racing_deletes_in_one_folder_never_fail() {
 }
 
 #[tokio::test]
+async fn blob_batch_delete_prunes_parent_shared_by_emptied_folders() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let keys = ["d/1/f", "d/2/f", "a/b/c/f", "a/x/f"].map(String::from);
+    for key in &keys {
+        put_blob(&blobs, "bucket", key, b"x").await.unwrap();
+    }
+
+    blobs
+        .unlink_objects_batch("bucket", &keys, 4)
+        .await
+        .unwrap();
+
+    // A leftover empty folder would make a later object with the folder's name fail.
+    put_blob(&blobs, "bucket", "d", b"file").await.unwrap();
+    put_blob(&blobs, "bucket", "a", b"file").await.unwrap();
+}
+
+#[tokio::test]
 async fn blob_batch_delete_prunes_emptied_chains_and_keeps_reserved_entries() {
     let data_root = TempDir::new().unwrap();
     let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
