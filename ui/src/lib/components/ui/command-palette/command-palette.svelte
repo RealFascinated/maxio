@@ -173,7 +173,7 @@
         class="max-h-80 overflow-y-auto p-1"
       >
         {#each rows as row, index (row.item.id)}
-          {@const Icon = row.item.icon}
+          {const Icon = $derived(row.item.icon)}
           {#if row.heading}
             <div class="px-2 pt-2 pb-1 text-xs font-medium text-subtle first:pt-1">{row.heading}</div>
           {/if}
