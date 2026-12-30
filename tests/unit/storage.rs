@@ -330,7 +330,7 @@ async fn blob_read_miss_populates_cache_and_records_metrics() {
 
     let object_meta = blob_meta(7);
     blobs
-        .open_object("bucket-a", "obj.txt", &object_meta)
+        .open_object("bucket-a", "obj.txt", &object_meta, false)
         .await
         .unwrap();
     wait_for_cache_file(
@@ -348,7 +348,7 @@ async fn blob_read_miss_populates_cache_and_records_metrics() {
     assert_eq!(disk.hits, 0);
 
     blobs
-        .open_object("bucket-a", "obj.txt", &object_meta)
+        .open_object("bucket-a", "obj.txt", &object_meta, false)
         .await
         .unwrap();
     let disk = metrics
@@ -401,7 +401,12 @@ async fn blob_stale_cache_file_is_skipped_for_read() {
         .with_cache(cache);
 
     let mut stream = blobs
-        .open_object("bucket-a", "obj.txt", &blob_meta(payload.len() as u64))
+        .open_object(
+            "bucket-a",
+            "obj.txt",
+            &blob_meta(payload.len() as u64),
+            false,
+        )
         .await
         .unwrap();
     let mut buf = Vec::new();

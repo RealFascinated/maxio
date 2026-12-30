@@ -276,6 +276,13 @@ impl ObjectStorage {
         Ok((prep.owner_id, prep.owner_display_name))
     }
 
+    /// Whether the bucket has ever been versioned, which makes its current objects' version files
+    /// authoritative. Reads the cached bucket entry, so it costs no query on a warm bucket.
+    pub(super) async fn bucket_is_versioned(&self, bucket: &str) -> Result<bool, StorageError> {
+        Ok(self.meta.get_versioning_state(bucket).await?
+            != crate::storage::VersioningState::Unversioned)
+    }
+
     fn now_ts() -> String {
         chrono::Utc::now()
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -1542,7 +1549,11 @@ impl Storage for ObjectStorage {
             if meta.is_delete_marker {
                 return Err(StorageError::NotFound(key.to_string()));
             }
-            let stream = self.blobs.open_object(bucket, key, &meta).await?;
+            let versioned = self.bucket_is_versioned(bucket).await?;
+            let stream = self
+                .blobs
+                .open_object(bucket, key, &meta, versioned)
+                .await?;
             Ok((stream, meta))
         }
         .await;
@@ -1568,9 +1579,10 @@ impl Storage for ObjectStorage {
             if meta.is_delete_marker {
                 return Err(StorageError::NotFound(key.to_string()));
             }
+            let versioned = self.bucket_is_versioned(bucket).await?;
             let stream = self
                 .blobs
-                .open_object_range(bucket, key, &meta, offset, length)
+                .open_object_range(bucket, key, &meta, offset, length, versioned)
                 .await?;
             Ok((stream, meta))
         }
@@ -1604,8 +1616,9 @@ impl Storage for ObjectStorage {
         offset: u64,
         length: u64,
     ) -> Result<ByteStream, StorageError> {
+        let versioned = self.bucket_is_versioned(bucket).await?;
         self.blobs
-            .open_object_range(bucket, key, meta, offset, length)
+            .open_object_range(bucket, key, meta, offset, length, versioned)
             .await
     }
 
@@ -1873,9 +1886,6 @@ impl Storage for ObjectStorage {
     ) -> Result<(ByteStream, ObjectMeta), StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        if version_id == "null" {
-            return self.get_object(bucket, key).await;
-        }
         let meta = self
             .meta
             .get_object_version_meta(bucket, key, version_id)
@@ -1883,9 +1893,13 @@ impl Storage for ObjectStorage {
         if meta.is_delete_marker {
             return Err(StorageError::NotFound(key.to_string()));
         }
+        // A current null has no version id, so its bytes are the current object's.
+        if meta.version_id.is_none() {
+            return self.get_object(bucket, key).await;
+        }
         let stream = self
             .blobs
-            .open_version(bucket, key, version_id, &meta)
+            .open_version(bucket, key, &meta.version_file_id(), &meta)
             .await?;
         Ok((stream, meta))
     }
@@ -1898,15 +1912,15 @@ impl Storage for ObjectStorage {
     ) -> Result<ObjectMeta, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        if version_id == "null" {
-            return self.head_object(bucket, key).await;
-        }
         let meta = self
             .meta
             .get_object_version_meta(bucket, key, version_id)
             .await?;
         if meta.is_delete_marker {
             return Err(StorageError::NotFound(key.to_string()));
+        }
+        if meta.version_id.is_none() {
+            return self.head_object(bucket, key).await;
         }
         Ok(meta)
     }

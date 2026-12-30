@@ -247,13 +247,26 @@ impl BlobStorage {
         }
     }
 
-    /// Locates the payload file and returns it with its length on disk.
+    /// Locates the payload file and returns it with its length on disk. In a versioned bucket
+    /// the object's version file wins over the cache and the flat file: it is never rewritten,
+    /// while a crash can leave the flat file holding bytes from a write that never committed.
     async fn resolve_read_path(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
+        versioned: bool,
     ) -> Result<(PathBuf, u64), StorageError> {
+        if versioned && !key.ends_with('/') {
+            let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
+            match fs::metadata(&version_path).await {
+                Ok(m) if meta.accepts_stored_len(m.len()) => return Ok((version_path, m.len())),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        }
+
         if let Some(cache) = &self.cache {
             let cache_path = cache.object_path(bucket, key);
             match fs::metadata(&cache_path).await {
@@ -615,13 +628,16 @@ impl BlobStorage {
         remove_file_if_exists(path).await
     }
 
+    /// Opens the current object's bytes. `versioned` is true when the bucket is not Unversioned,
+    /// which makes the object's version file its authoritative payload.
     pub async fn open_object(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta).await?;
+        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(&obj_path, len, meta.size, 0, meta.size).await;
@@ -634,6 +650,7 @@ impl BlobStorage {
         Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, file)))
     }
 
+    /// Range variant of `open_object`; `versioned` has the same meaning.
     pub async fn open_object_range(
         &self,
         bucket: &str,
@@ -641,8 +658,9 @@ impl BlobStorage {
         meta: &ObjectMeta,
         offset: u64,
         length: u64,
+        versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (obj_path, len) = self.resolve_read_path(bucket, key, meta).await?;
+        let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(&obj_path, len, meta.size, offset, length).await;

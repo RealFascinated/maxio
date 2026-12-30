@@ -571,6 +571,127 @@ async fn test_batch_removing_null_version_in_enabled_bucket_adds_no_marker() {
     .await;
 }
 
+/// Where the blob layer keeps `key`'s version payload named `file_id`.
+fn version_file_path(data_dir: &str, bucket: &str, key: &str, file_id: &str) -> std::path::PathBuf {
+    std::path::Path::new(data_dir)
+        .join("buckets")
+        .join(bucket)
+        .join(".versions")
+        .join(key)
+        .join(format!("{file_id}.data"))
+}
+
+#[tokio::test]
+async fn current_version_is_served_from_its_version_file() {
+    let server = start_server().await;
+    let bucket = "ver-read-version-file";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"original")
+        .await
+        .unwrap();
+
+    // Same-length bytes in the flat file, as left by a write that crashed before its row committed.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    std::fs::remove_file(&flat_path).unwrap();
+    std::fs::write(&flat_path, b"replaced").unwrap();
+
+    let get = s3_request("GET", &format!("{server}/{bucket}/obj"), vec![]).await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(&get.bytes().await.unwrap()[..], b"original");
+}
+
+#[tokio::test]
+async fn get_null_version_returns_the_noncurrent_null_bytes() {
+    let (server, _storage, meta) = start_server_with_metadata().await;
+    let bucket = "ver-get-null";
+    assert_eq!(
+        s3_request("PUT", &format!("{server}/{bucket}"), vec![])
+            .await
+            .status(),
+        200
+    );
+    set_versioning(&server, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&server, bucket, "obj", b"null bytes").await;
+
+    // The suspended write is the current null. Keep its bytes under the name a null version
+    // is stored by, as archiving it on overwrite does.
+    let flat_path = std::path::Path::new(server.data_dir())
+        .join("buckets")
+        .join(bucket)
+        .join("obj");
+    let null_meta = meta
+        .get_object_version_meta(bucket, "obj", "null")
+        .await
+        .unwrap();
+    let null_path = version_file_path(
+        server.data_dir(),
+        bucket,
+        "obj",
+        &null_meta.version_file_id(),
+    );
+    std::fs::create_dir_all(null_path.parent().unwrap()).unwrap();
+    std::fs::copy(&flat_path, &null_path).unwrap();
+
+    // A newer version replaces it, which demotes the null row.
+    set_versioning(&server, bucket, VERSIONING_ENABLED).await;
+    let current = maxio::storage::ObjectMeta {
+        version_id: Some("9999999999999999-00000001".to_string()),
+        size: 13,
+        ..null_meta
+    };
+    meta.commit_key_write(bucket, maxio::db::repos::KeyWrite::Version(&current))
+        .await
+        .unwrap();
+    std::fs::write(&flat_path, b"current bytes").unwrap();
+
+    let get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.status(), 200);
+    assert_eq!(&get.bytes().await.unwrap()[..], b"null bytes");
+
+    let head = s3_request(
+        "HEAD",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers().get("content-length").unwrap(), "10");
+}
+
+#[tokio::test]
+async fn get_null_version_without_a_null_is_not_found() {
+    let server = start_server().await;
+    let bucket = "ver-get-missing-null";
+    create_versioned_bucket(&server, bucket).await;
+    put_object(&server, bucket, "obj", b"current")
+        .await
+        .unwrap();
+
+    let get = s3_request(
+        "GET",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(get.status(), 404);
+
+    let head = s3_request(
+        "HEAD",
+        &format!("{server}/{bucket}/obj?versionId=null"),
+        vec![],
+    )
+    .await;
+    assert_eq!(head.status(), 404);
+}
+
 #[tokio::test]
 async fn test_delete_null_version_leaves_real_current_version_untouched() {
     let base_url = start_server().await;
