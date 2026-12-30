@@ -95,11 +95,18 @@ pub async fn get_user_policy_api(
     Path((username, policy_name)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let user = match state.user_store.get_user(&username).await {
-        Some(u) => u,
-        None => {
+        Ok(Some(u)) => u,
+        Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({"error": "User not found"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
             )
                 .into_response();
         }

@@ -64,9 +64,18 @@ async fn require_iam_admin(state: &AppState, principal: &Principal) -> Result<()
     if principal.is_root {
         return Ok(());
     }
-    if let Some(user) = state.user_store.get_user(&principal.username).await {
-        let policies = state.user_store.effective_policies(&user).await;
-        for doc in &policies {
+    if let Some(user) = state
+        .user_store
+        .get_user(&principal.username)
+        .await
+        .map_err(S3Error::internal)?
+    {
+        let policies = state
+            .user_store
+            .effective_policies(&user)
+            .await
+            .map_err(S3Error::internal)?;
+        for doc in policies.iter() {
             for stmt in &doc.statements {
                 if stmt.effect == crate::iam::policy::Effect::Allow
                     && stmt.actions.iter().any(|a| a == "iam:*" || a == "*")
@@ -111,6 +120,7 @@ async fn get_user(state: &AppState, form: &HashMap<String, String>) -> Result<St
         .user_store
         .get_user(username)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     Ok(xml::get_user_response(&user))
 }
@@ -195,6 +205,7 @@ async fn list_access_keys(
         .user_store
         .get_user(username)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     Ok(xml::list_access_keys_response(&user))
 }
@@ -235,6 +246,7 @@ async fn get_user_policy(
         .user_store
         .get_user(username)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     let policy = user
         .inline_policies
@@ -274,6 +286,7 @@ async fn list_user_policies(
         .user_store
         .get_user(username)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     Ok(xml::list_user_policies_response(&user))
 }
@@ -377,6 +390,7 @@ async fn list_attached_user_policies(
         .user_store
         .get_user(username)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     Ok(xml::list_attached_user_policies_response(&user))
 }

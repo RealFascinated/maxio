@@ -44,7 +44,9 @@ pub async fn list_buckets(
             None,
         )
         .await?;
-        filter_buckets_by_access(&state, &principal, buckets).await
+        filter_buckets_by_access(&state, &principal, buckets)
+            .await
+            .map_err(S3Error::internal)?
     };
 
     let owner_id = if principal.is_anonymous {
