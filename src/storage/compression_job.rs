@@ -180,15 +180,20 @@ impl ObjectStorage {
             }
             Err(e) => return Err(e),
         };
+        // A null that is still the current object has no version file; the object phase owns it.
+        if meta.version_id.is_none() {
+            return Ok(CompressOutcome::Skipped);
+        }
         if !is_rewritable(&meta) {
             return Ok(CompressOutcome::Skipped);
         }
 
+        let file_id = meta.version_file_id();
         let source = self
             .blobs
-            .open_version(bucket, key, version_id, &meta)
+            .open_version(bucket, key, &file_id, &meta)
             .await?;
-        let final_path = self.blobs.version_data_path(bucket, key, version_id);
+        let final_path = self.blobs.version_data_path(bucket, key, &file_id);
         let Some(temp) = self
             .blobs
             .compress_to_temp(bucket, &self.blobs.buckets_dir, source, meta.size)
