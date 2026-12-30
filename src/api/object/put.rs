@@ -81,7 +81,7 @@ pub async fn put_object(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream");
 
-    let decoded = decode_request_body(&headers, body).await?;
+    let decoded = decode_request_body(&headers, body);
 
     let declared = DeclaredDigests::from_request(&headers, &decoded);
 

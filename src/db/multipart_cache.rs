@@ -40,7 +40,7 @@ impl MultipartCache {
             .map(|session| session.meta.clone())
     }
 
-    pub fn record_upload_miss(&self) {
+    pub fn record_miss(&self) {
         self.sessions.record_miss();
     }
 
@@ -91,10 +91,6 @@ impl MultipartCache {
             .and_then(|session| Some(session.parts?.into_values().collect()))
     }
 
-    pub fn record_parts_miss(&self) {
-        self.sessions.record_miss();
-    }
-
     /// The upload's current revision. Read it before loading the parts from the database.
     pub fn revision(&self, upload_id: &str) -> Option<u64> {
         self.sessions.get_mut(upload_id, |session| session.revision)
@@ -117,11 +113,5 @@ impl MultipartCache {
 
     pub fn remove(&self, upload_id: &str) {
         self.sessions.remove(upload_id);
-    }
-
-    pub fn remove_many(&self, upload_ids: &[String]) {
-        for upload_id in upload_ids {
-            self.sessions.remove(upload_id);
-        }
     }
 }

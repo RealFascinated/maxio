@@ -637,6 +637,50 @@ impl BlobStorage {
         meta: &ObjectMeta,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
+        match self.try_open_object(bucket, key, meta, versioned).await {
+            Err(error) if self.cache_file_vanished(&error) => {
+                self.try_open_object(bucket, key, meta, versioned).await
+            }
+            opened => opened,
+        }
+    }
+
+    /// Range variant of `open_object`; `versioned` has the same meaning.
+    pub async fn open_object_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        offset: u64,
+        length: u64,
+        versioned: bool,
+    ) -> Result<ByteStream, StorageError> {
+        match self
+            .try_open_object_range(bucket, key, meta, offset, length, versioned)
+            .await
+        {
+            Err(error) if self.cache_file_vanished(&error) => {
+                self.try_open_object_range(bucket, key, meta, offset, length, versioned)
+                    .await
+            }
+            opened => opened,
+        }
+    }
+
+    /// Whether an open failed because the cache dropped the file after the read picked it. The
+    /// bytes are on the data drive by then, so picking the file again finds them.
+    fn cache_file_vanished(&self, error: &StorageError) -> bool {
+        self.cache.is_some()
+            && matches!(error, StorageError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    async fn try_open_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        meta: &ObjectMeta,
+        versioned: bool,
+    ) -> Result<ByteStream, StorageError> {
         let (obj_path, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
@@ -650,8 +694,7 @@ impl BlobStorage {
         Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, file)))
     }
 
-    /// Range variant of `open_object`; `versioned` has the same meaning.
-    pub async fn open_object_range(
+    async fn try_open_object_range(
         &self,
         bucket: &str,
         key: &str,
