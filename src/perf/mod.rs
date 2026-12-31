@@ -27,11 +27,6 @@ pub fn log(phase: &str, elapsed: Duration, detail: &str) {
 }
 
 #[inline]
-pub fn start() -> Instant {
-    Instant::now()
-}
-
-#[inline]
 pub fn done(phase: &str, started: Instant) {
     log(phase, started.elapsed(), "");
 }

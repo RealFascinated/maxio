@@ -16,6 +16,8 @@ mod console_objects;
 mod cors;
 #[path = "unit/db_caches.rs"]
 mod db_caches;
+#[path = "unit/fixtures.rs"]
+mod fixtures;
 #[path = "unit/hashing.rs"]
 mod hashing;
 #[path = "unit/iam.rs"]

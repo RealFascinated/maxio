@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::api::authz::check_object_access;
@@ -106,10 +106,7 @@ pub(super) async fn put_object_tagging(
 
     put_object_tags(&state, &bucket, &key, tags).await?;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::OK.into_response())
 }
 
 pub(super) async fn put_object_tags(
@@ -138,10 +135,7 @@ pub(super) async fn delete_object_tagging(
         .await
         .map_err(|error| object_error(error, &key, None))?;
 
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn parse_tagging_body(body: Body) -> Result<HashMap<String, String>, S3Error> {

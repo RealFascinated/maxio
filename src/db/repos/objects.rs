@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::db::DbContext;
-use crate::db::object_read_cache::ReadCacheLookup;
+use crate::db::object_read_cache::ReadCacheValue;
 use crate::db::schema::{object_acl_grants, object_checksums, object_tags, objects};
 use crate::iam::Acl;
 use crate::storage::{ChecksumAlgorithm, ObjectMeta, StorageError};
@@ -146,13 +146,13 @@ pub async fn get_object_for_read(
     key: &str,
 ) -> Result<ObjectMeta, StorageError> {
     match ctx.object_read_cache().lookup(bucket_name, key) {
-        ReadCacheLookup::Hit(meta) => return Ok(Arc::unwrap_or_clone(meta)),
-        ReadCacheLookup::Absent => return Err(StorageError::NotFound(key.to_string())),
-        ReadCacheLookup::Miss => {}
+        Some(ReadCacheValue::Meta(meta)) => return Ok(Arc::unwrap_or_clone(meta)),
+        Some(ReadCacheValue::Absent) => return Err(StorageError::NotFound(key.to_string())),
+        None => {}
     }
 
     ctx.object_read_cache().record_miss();
-    let started = crate::perf::start();
+    let started = std::time::Instant::now();
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 

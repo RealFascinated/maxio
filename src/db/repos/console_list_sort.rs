@@ -83,20 +83,6 @@ pub async fn list_objects_delimited_page_composed(
     };
 
     let file_slots = max_keys.saturating_sub(prefixes.len());
-    let file_start = encode_file_start_cursor();
-    let file_cursor = if is_file_cursor(start_after) {
-        start_after
-    } else if first_page && file_slots == 0 {
-        Some(file_start.as_str())
-    } else {
-        None
-    };
-
-    let file_limit = if is_file_cursor(start_after) {
-        max_keys
-    } else {
-        file_slots.max(1)
-    };
 
     let (files, mut next_continuation, last_cursor) =
         if file_slots > 0 || is_file_cursor(start_after) {
@@ -107,8 +93,8 @@ pub async fn list_objects_delimited_page_composed(
                 delimiter,
                 sort,
                 order,
-                file_cursor,
-                file_limit,
+                start_after,
+                file_slots,
                 search,
             )
             .await?
@@ -165,10 +151,6 @@ async fn list_delimited_prefixes(
         )
         .await?;
 
-        if batch.is_empty() {
-            break;
-        }
-
         let mut index = 0;
         while index < batch.len() {
             match delimited_common_prefix(&batch[index].key, prefix, delimiter) {
@@ -224,13 +206,8 @@ async fn list_delimited_direct_files_page(
         query = query.filter(key_contains(q));
     }
 
-    if let Some(cursor) = start_after
-        .filter(|c| is_file_cursor(Some(c)))
-        .and_then(parse_file_cursor)
-    {
-        if !matches!(cursor, FileCursor::Start) {
-            query = apply_file_cursor_filter(query, sort, order, cursor);
-        }
+    if let Some(cursor) = start_after.and_then(parse_file_cursor) {
+        query = apply_file_cursor_filter(query, sort, order, cursor);
     }
 
     query = apply_file_sort_order(query, sort, order);

@@ -4,6 +4,8 @@ use maxio::api::object::{
 use maxio::iam::{ROOT_CANONICAL_ID, ROOT_DISPLAY_NAME};
 use maxio::storage::ObjectMeta;
 
+use crate::fixtures::object_meta_fixture;
+
 #[test]
 fn parse_delete_objects_xml_reads_version_id() {
     let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -49,21 +51,11 @@ fn parse_delete_objects_xml_accepts_interleaved_elements() {
 
 fn make_meta(etag: &str, last_modified: &str) -> ObjectMeta {
     ObjectMeta {
-        key: "test.txt".into(),
-        size: 42,
         etag: etag.to_string(),
-        content_type: "text/plain".into(),
         last_modified: last_modified.to_string(),
-        version_id: None,
-        is_delete_marker: false,
-        checksum_algorithm: None,
-        checksum_value: None,
-        tags: None,
-        part_sizes: None,
-        compressed_size: None,
         owner_id: ROOT_CANONICAL_ID.to_string(),
         owner_display_name: ROOT_DISPLAY_NAME.to_string(),
-        acl: None,
+        ..object_meta_fixture("test.txt", 42)
     }
 }
 

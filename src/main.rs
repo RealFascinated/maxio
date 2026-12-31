@@ -59,11 +59,6 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = format!("{}:{}", config.address, config.port);
     let listener = server::bind_nodelay_listener(&addr).await?;
-    if config.access_key == "maxioadmin" && config.secret_key == "maxioadmin" {
-        tracing::warn!(
-            "WARNING: Using default credentials because insecure development mode is enabled."
-        );
-    }
 
     tracing::info!("MaxIO v{} listening on {}", env!("CARGO_PKG_VERSION"), addr);
     tracing::info!("Access Key: {}", config.access_key);
