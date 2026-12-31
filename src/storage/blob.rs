@@ -46,6 +46,20 @@ pub struct WrittenPayload {
     pub final_path: PathBuf,
 }
 
+/// Returns the cache fill's `(requested, size)` for a read of `requested` logical bytes of `meta`.
+/// The cache holds the payload file as stored, so both values are in stored bytes: the size is
+/// the stored length and the request is scaled to it. A full read gives exactly the stored length,
+/// and a zero-size object counts as a full read.
+fn fill_extent(meta: &ObjectMeta, requested: u64) -> (u64, u64) {
+    let stored_size = meta.compressed_size.unwrap_or(meta.size);
+    if meta.size == 0 {
+        return (stored_size, stored_size);
+    }
+    let stored_requested =
+        (u128::from(requested) * u128::from(stored_size) / u128::from(meta.size)) as u64;
+    (stored_requested, stored_size)
+}
+
 pub fn validate_key(key: &str) -> Result<(), StorageError> {
     if key.is_empty() {
         return Err(StorageError::InvalidKey("Key must not be empty".into()));
@@ -299,7 +313,8 @@ impl BlobStorage {
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path, requested, meta.size);
+            let (stored_requested, stored_size) = fill_extent(meta, requested);
+            cache.fill_in_background(bucket, key, data_path, stored_requested, stored_size);
         }
 
         Ok((file, len))
@@ -343,7 +358,14 @@ impl BlobStorage {
                     .await
                     .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
                 if is_current && cache.discard_stale_entry(bucket, key).await {
-                    cache.fill_in_background(bucket, key, object_path, requested, meta.size);
+                    let (stored_requested, stored_size) = fill_extent(meta, requested);
+                    cache.fill_in_background(
+                        bucket,
+                        key,
+                        object_path,
+                        stored_requested,
+                        stored_size,
+                    );
                 }
             }
         }

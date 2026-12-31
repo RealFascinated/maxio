@@ -11,7 +11,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::sync::Notify;
@@ -72,9 +72,12 @@ const RANGE_SEEK_BYTES: u64 = 1 << 20;
 /// must cover a quarter of the object, so a few small ranges do not copy the whole object.
 const RANGE_CREDIT_SIZE_DIVISOR: u64 = 4;
 
-/// While a whole-object read's fill has no room, the bytes being filled may not pass
-/// `max_size / this`, so parallel downloads of large objects cannot flush the cache.
+/// While a whole-object read's fill has no room, the running fills other than the largest one,
+/// plus the new fill, may not pass `max_size / this`. Parallel downloads of large objects cannot
+/// flush the cache, while the largest copy in flight does not block small reads.
 const READ_FILL_SHARE_DIVISOR: u64 = 4;
+
+const CACHE_FULL_MESSAGE: &str = "cache full and no clean entries to evict";
 
 /// Index contents plus the time the index was saved.
 type LoadedIndex = (Vec<(String, String, u64)>, HashSet<ObjectKey>, SystemTime);
@@ -161,7 +164,10 @@ impl WriteTracker {
     }
 
     /// Adds one partial miss of `requested` bytes to the key's credit, counted as at least a seek.
-    /// A key without credit starts one at LRU clock `clock_now`. Returns the credit after the add.
+    /// A key without credit starts one at LRU clock `clock_now`. At the key cap, keys with no more
+    /// than a seek of credit are dropped first; the whole map is cleared only if over half the cap
+    /// is still left, so keys that earned real credit are not lost to a scan of one-off misses.
+    /// Returns the credit after the add.
     fn add_range_credit(
         &mut self,
         object_key: &ObjectKey,
@@ -171,7 +177,11 @@ impl WriteTracker {
         if !self.range_credit.contains_key(object_key)
             && self.range_credit.len() >= RANGE_CREDIT_MAX_KEYS
         {
-            self.range_credit.clear();
+            self.range_credit
+                .retain(|_, credit| credit.bytes > RANGE_SEEK_BYTES);
+            if self.range_credit.len() > RANGE_CREDIT_MAX_KEYS / 2 {
+                self.range_credit.clear();
+            }
         }
         let credit = self
             .range_credit
@@ -200,6 +210,21 @@ impl Drop for PublishPin {
             .unwrap()
             .publishing
             .remove(&self.key);
+    }
+}
+
+/// Ends a read-miss fill when dropped. The fill task holds it, so a task that panics or is
+/// aborted still releases the fill's bytes and its key.
+struct FillGuard {
+    layer: Arc<CacheLayer>,
+    object_key: ObjectKey,
+    fill_id: u64,
+}
+
+impl Drop for FillGuard {
+    fn drop(&mut self) {
+        self.layer
+            .finish_fill(&self.object_key.0, &self.object_key.1, self.fill_id);
     }
 }
 
@@ -720,8 +745,9 @@ impl CacheLayer {
 
     /// Evicts clean LRU entries to make room for `needed` bytes, counting the bytes that fills
     /// still copying will add. `own_fill_id` is the caller's fill, whose bytes are already in
-    /// `needed`. Fails without touching the cache when `needed` alone exceeds the cache size, since
-    /// no eviction can make room for it.
+    /// `needed`. Fails without evicting when `needed` alone exceeds the cache size, or when `needed`
+    /// plus the other bytes being filled do: eviction cannot free those fill bytes, so evicting
+    /// first would only empty the cache for nothing.
     pub async fn reserve_space(
         &self,
         needed: u64,
@@ -745,6 +771,10 @@ impl CacheLayer {
             {
                 break;
             }
+            // Checked each turn, before evicting: a flush cannot shrink the bytes being filled either.
+            if needed + self.bytes_being_filled(own_fill_id) > self.max_size {
+                return Err(StorageError::InvalidKey(CACHE_FULL_MESSAGE.into()));
+            }
             let Some(path) = self.remove_victim()? else {
                 if self.writeback && !flushed && self.state.dirty_count() > 0 {
                     flushed = true;
@@ -752,9 +782,7 @@ impl CacheLayer {
                     self.state_handle.drain().await;
                     continue;
                 }
-                return Err(StorageError::InvalidKey(
-                    "cache full and no clean entries to evict".into(),
-                ));
+                return Err(StorageError::InvalidKey(CACHE_FULL_MESSAGE.into()));
             };
             evicted.push(path);
         }
@@ -798,8 +826,9 @@ impl CacheLayer {
 
     /// Fills the cache after a read miss without delaying the response: the caller streams
     /// straight from `data_path` while this copies it into the cache in the background. `requested`
-    /// is the number of bytes the read asked for and `size` the object's size; a partial read may
-    /// be skipped by `start_fill`'s admission rule.
+    /// is the number of stored bytes the read asked for and `size` the stored length of the
+    /// object's file (compressed or raw); a partial read may be skipped by `start_fill`'s admission
+    /// rule.
     pub fn fill_in_background(
         self: &Arc<Self>,
         bucket: &str,
@@ -808,32 +837,49 @@ impl CacheLayer {
         requested: u64,
         size: u64,
     ) {
+        let object_key = (bucket.to_string(), key.to_string());
         let Some(fill_id) = self.start_fill(bucket, key, requested, size) else {
             return;
         };
-        let object_key = (bucket.to_string(), key.to_string());
-        let layer = Arc::clone(self);
+        let guard = FillGuard {
+            layer: Arc::clone(self),
+            object_key,
+            fill_id,
+        };
         tokio::spawn(async move {
-            if let Err(e) = layer
-                .fill_from_data(&object_key.0, &object_key.1, fill_id, &data_path)
+            if let Err(e) = guard
+                .layer
+                .fill_from_data(
+                    &guard.object_key.0,
+                    &guard.object_key.1,
+                    fill_id,
+                    &data_path,
+                )
                 .await
             {
-                tracing::warn!(bucket = %object_key.0, key = %object_key.1, "cache fill failed: {e}");
+                tracing::warn!(
+                    bucket = %guard.object_key.0,
+                    key = %guard.object_key.1,
+                    "cache fill failed: {e}"
+                );
             }
-            layer.finish_fill(&object_key.0, &object_key.1, fill_id);
         });
     }
 
     /// Registers a read-miss fill for the key of `size` bytes and returns its id. Returns `None`
     /// when the fill is skipped:
+    /// - the object is larger than the cache, so it could never be held;
     /// - the key is being published or already has a fill, so concurrent misses don't copy the
     ///   same file twice;
-    /// - the read is partial and `partial_miss_earns_fill` refuses it;
-    /// - the read is of the whole object, the cache has no room for `size`, and another fill is
-    ///   running that would take the bytes being filled past `max_size / READ_FILL_SHARE_DIVISOR`.
+    /// - the read is partial and `earn_partial_fill` refuses it;
+    /// - the read is of the whole object, the cache has no room for `size`, and
+    ///   `read_fill_has_room` refuses it.
     ///
     /// The checks and the insert share one lock, so two misses cannot both start a fill.
     fn start_fill(&self, bucket: &str, key: &str, requested: u64, size: u64) -> Option<u64> {
+        if self.exceeds_cache(size) {
+            return None;
+        }
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
         if tracker.publishing.contains(&object_key)
@@ -841,16 +887,10 @@ impl CacheLayer {
         {
             return None;
         }
-        let shortfall =
-            (self.state.total_size() + tracker.filling_bytes + size).saturating_sub(self.max_size);
         if requested < size {
-            if !self.partial_miss_earns_fill(&mut tracker, &object_key, requested, size, shortfall)
-            {
-                return None;
-            }
-        } else if shortfall > 0
-            && !tracker.filling.is_empty()
-            && tracker.filling_bytes + size > self.max_size / READ_FILL_SHARE_DIVISOR
+            tracker = self.earn_partial_fill(tracker, &object_key, requested, size)?;
+        } else if self.fill_shortfall(&tracker, size) > 0
+            && !self.read_fill_has_room(&tracker, size)
         {
             return None;
         }
@@ -863,9 +903,9 @@ impl CacheLayer {
         Some(fill_id)
     }
 
-    /// Ends the fill once its task finishes, on success and error alike. The key's entry is
-    /// removed only if it still holds this fill's id, so a cancelled fill cannot remove a newer one.
-    /// The fill's bytes leave the in-progress total either way.
+    /// Ends the fill once its task finishes, on success, error, panic or abort alike; `FillGuard`
+    /// calls it. The key's entry is removed only if it still holds this fill's id, so a cancelled
+    /// fill cannot remove a newer one. The fill's bytes leave the in-progress total either way.
     fn finish_fill(&self, bucket: &str, key: &str, fill_id: u64) {
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
@@ -877,36 +917,75 @@ impl CacheLayer {
         }
     }
 
-    /// Adds a partial miss to the key's credit and says whether the fill may start: the credit must
-    /// reach `size / RANGE_CREDIT_SIZE_DIVISOR`, and the `shortfall` bytes to evict must all come
-    /// from clean entries last used before the credit started, i.e. files nobody read while this
-    /// one earned its place. If they can't, the credit restarts and the key must earn it again.
-    fn partial_miss_earns_fill(
-        &self,
-        tracker: &mut WriteTracker,
+    /// Adds a partial miss to the key's credit and returns the tracker lock if the fill may start,
+    /// or `None` if it may not. The credit must reach `size / RANGE_CREDIT_SIZE_DIVISOR`. When the
+    /// cache lacks room, the shortfall must come from clean entries last used before the credit
+    /// started, i.e. files nobody read while this one earned its place. If those bytes run out,
+    /// the credit restarts and the key must earn it again.
+    ///
+    /// The LRU walk runs with the lock released, so other requests are not held up by it. The
+    /// lock is then retaken and the key and shortfall are rechecked, since either may have changed.
+    fn earn_partial_fill<'a>(
+        &'a self,
+        mut tracker: MutexGuard<'a, WriteTracker>,
         object_key: &ObjectKey,
         requested: u64,
         size: u64,
-        shortfall: u64,
-    ) -> bool {
+    ) -> Option<MutexGuard<'a, WriteTracker>> {
         let credit = tracker.add_range_credit(object_key, requested, self.state.clock_now());
         if credit.bytes < size / RANGE_CREDIT_SIZE_DIVISOR {
+            return None;
+        }
+        let shortfall = self.fill_shortfall(&tracker, size);
+        if shortfall == 0 {
+            return Some(tracker);
+        }
+        drop(tracker);
+        let idle_bytes_found = self
+            .state
+            .has_clean_bytes_used_before(credit.since, shortfall);
+        let mut tracker = self.write_tracker.lock().unwrap();
+        if !idle_bytes_found {
+            tracker.range_credit.insert(
+                object_key.clone(),
+                RangeCredit {
+                    bytes: 0,
+                    since: self.state.clock_now(),
+                },
+            );
+            return None;
+        }
+        // The walk ran unlocked: a publish or another fill may have claimed the key, and a
+        // concurrent write may have grown the shortfall. The credit is kept in both cases.
+        if tracker.publishing.contains(object_key)
+            || tracker.active_fills.contains_key(object_key)
+            || self.fill_shortfall(&tracker, size) > shortfall
+        {
+            return None;
+        }
+        Some(tracker)
+    }
+
+    /// Bytes that adding a fill of `size` bytes would push past the cache size, counting the
+    /// bytes that fills still copying will add.
+    fn fill_shortfall(&self, tracker: &WriteTracker, size: u64) -> u64 {
+        (self.state.total_size() + tracker.filling_bytes + size).saturating_sub(self.max_size)
+    }
+
+    /// Whether a whole-object read fill of `size` bytes may start although the cache has no room
+    /// for it. It is refused if the bytes being filled would pass the cache size, or if the running
+    /// fills other than the largest one, plus this one, pass `max_size / READ_FILL_SHARE_DIVISOR`.
+    /// The largest fill is exempt so one big copy does not block small reads. With no fill running
+    /// the first one is always allowed, since eviction can make room for any object that fits.
+    fn read_fill_has_room(&self, tracker: &WriteTracker, size: u64) -> bool {
+        if tracker.filling_bytes + size > self.max_size {
             return false;
         }
-        if self
-            .state
-            .has_clean_bytes_used_before(credit.since, shortfall)
-        {
+        if tracker.filling.is_empty() {
             return true;
         }
-        tracker.range_credit.insert(
-            object_key.clone(),
-            RangeCredit {
-                bytes: 0,
-                since: self.state.clock_now(),
-            },
-        );
-        false
+        let largest = tracker.filling.values().copied().max().unwrap_or(0);
+        tracker.filling_bytes - largest + size <= self.max_size / READ_FILL_SHARE_DIVISOR
     }
 
     /// Bytes that fills still copying will add to the cache, not counting the caller's own
@@ -1969,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn range_credit_map_clears_when_it_reaches_key_cap() {
         let root = tempfile::tempdir().unwrap();
-        let layer = test_layer(root.path()).await;
+        let layer = test_layer_with_max_size(root.path(), 128 * RANGE_SEEK_BYTES).await;
         // Each miss adds one seek, below a quarter of this object, so no key fills and keeps credit.
         let object_size = 64 * RANGE_SEEK_BYTES;
         for index in 0..RANGE_CREDIT_MAX_KEYS {
@@ -2067,5 +2146,159 @@ mod tests {
         );
 
         layer.finish_fill("bucket", "key", fill_id);
+    }
+
+    #[tokio::test]
+    async fn fill_is_refused_when_object_exceeds_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let object_size = layer.max_size + 1;
+
+        assert!(
+            layer
+                .start_fill("bucket", "whole", object_size, object_size)
+                .is_none()
+        );
+        assert!(
+            layer
+                .start_fill("bucket", "partial", 1, object_size)
+                .is_none()
+        );
+        assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn reserve_space_fails_without_evicting_when_fills_leave_no_room() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let cache_size = layer.max_size;
+        layer
+            .state
+            .mark_clean_sync("bucket", "cached", cache_size / 2);
+        let fill_size = cache_size * 3 / 5;
+        let fill_id = layer
+            .start_fill("bucket", "key", fill_size, fill_size)
+            .unwrap();
+
+        // The fill's 3/5 plus this 1/2 overflow the cache, which eviction cannot fix.
+        assert!(layer.reserve_space(cache_size / 2, None).await.is_err());
+        assert_eq!(layer.state.total_size(), cache_size / 2);
+
+        layer.finish_fill("bucket", "key", fill_id);
+    }
+
+    #[tokio::test]
+    async fn big_read_fill_does_not_block_small_read_fills() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let cache_size = layer.max_size;
+        layer.state.mark_clean_sync("bucket", "cached", cache_size);
+        let big_id = layer
+            .start_fill("bucket", "big", cache_size / 2, cache_size / 2)
+            .unwrap();
+
+        // The big copy is the largest fill, so it is exempt from the share limit.
+        let small_id = layer
+            .start_fill("bucket", "small", cache_size / 8, cache_size / 8)
+            .unwrap();
+        // This one is not the largest: with the small fill it passes a quarter of the cache.
+        assert!(
+            layer
+                .start_fill("bucket", "medium", cache_size / 4, cache_size / 4)
+                .is_none()
+        );
+
+        layer.finish_fill("bucket", "big", big_id);
+        layer.finish_fill("bucket", "small", small_id);
+    }
+
+    #[tokio::test]
+    async fn range_credit_map_keeps_keys_with_real_credit_at_key_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer_with_max_size(root.path(), 128 * RANGE_SEEK_BYTES).await;
+        let object_size = 64 * RANGE_SEEK_BYTES;
+        let half = RANGE_CREDIT_MAX_KEYS / 2;
+        // Two seeks of credit per miss, below a quarter of the object: these keys keep credit.
+        for index in 0..half {
+            layer.start_fill(
+                "bucket",
+                &format!("heavy-{index}"),
+                2 * RANGE_SEEK_BYTES,
+                object_size,
+            );
+        }
+        // One seek per miss is no more than a seek, so the trim drops these.
+        for index in 0..half {
+            layer.start_fill("bucket", &format!("light-{index}"), 1, object_size);
+        }
+
+        layer.start_fill("bucket", "new-key", 1, object_size);
+
+        let tracker = layer.write_tracker.lock().unwrap();
+        assert_eq!(tracker.range_credit.len(), half + 1);
+        assert!(
+            tracker
+                .range_credit
+                .contains_key(&("bucket".to_string(), "heavy-0".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn range_credit_map_clears_when_most_keys_hold_real_credit() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer_with_max_size(root.path(), 128 * RANGE_SEEK_BYTES).await;
+        let object_size = 64 * RANGE_SEEK_BYTES;
+        let heavy = RANGE_CREDIT_MAX_KEYS * 3 / 5;
+        for index in 0..heavy {
+            layer.start_fill(
+                "bucket",
+                &format!("heavy-{index}"),
+                2 * RANGE_SEEK_BYTES,
+                object_size,
+            );
+        }
+        for index in 0..RANGE_CREDIT_MAX_KEYS - heavy {
+            layer.start_fill("bucket", &format!("light-{index}"), 1, object_size);
+        }
+
+        // Over half the cap keeps real credit after the trim, so the whole map is cleared.
+        layer.start_fill("bucket", "new-key", 1, object_size);
+
+        assert_eq!(layer.write_tracker.lock().unwrap().range_credit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aborted_or_panicked_fill_task_ends_its_fill() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+
+        let aborted_id = layer.start_fill("bucket", "aborted", 100, 100).unwrap();
+        let aborted_guard = FillGuard {
+            layer: Arc::clone(&layer),
+            object_key: ("bucket".to_string(), "aborted".to_string()),
+            fill_id: aborted_id,
+        };
+        let aborted_task = tokio::spawn(async move {
+            let _guard = aborted_guard;
+            std::future::pending::<()>().await;
+        });
+        aborted_task.abort();
+        assert!(aborted_task.await.unwrap_err().is_cancelled());
+
+        let panicked_id = layer.start_fill("bucket", "panicked", 100, 100).unwrap();
+        let panicked_guard = FillGuard {
+            layer: Arc::clone(&layer),
+            object_key: ("bucket".to_string(), "panicked".to_string()),
+            fill_id: panicked_id,
+        };
+        let panicked_task = tokio::spawn(async move {
+            let _guard = panicked_guard;
+            panic!("fill task panicked");
+        });
+        assert!(panicked_task.await.unwrap_err().is_panic());
+
+        let tracker = layer.write_tracker.lock().unwrap();
+        assert_eq!(tracker.filling_bytes, 0);
+        assert!(tracker.active_fills.is_empty());
     }
 }

@@ -392,6 +392,42 @@ async fn blob_oversized_read_miss_keeps_small_entries() {
 }
 
 #[tokio::test]
+async fn blob_compressed_read_miss_fills_with_stored_length() {
+    let data_root = TempDir::new().unwrap();
+    let cache_root = TempDir::new().unwrap();
+    let data_buckets = data_root.path().join("buckets");
+    let cache = new_oversized_test_cache(&cache_root, &data_buckets, false).await;
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .with_cache(cache);
+    // The object is larger than the cache, but its compressed file is not.
+    let payload = vec![b'c'; OVERSIZED_PAYLOAD_LEN];
+    let mut stored = Vec::new();
+    let mut encoder = PayloadEncoder::new(Compression::Lz4);
+    encoder.write(&mut stored, &payload).await.unwrap();
+    let stored_size = encoder.finish(&mut stored).await.unwrap().unwrap();
+    assert!(stored_size < OVERSIZED_CACHE_MAX_SIZE);
+    write_data_file(&data_buckets, "packed.txt", &stored).await;
+    let mut meta = object_meta_fixture("packed.txt", payload.len() as u64);
+    meta.compressed_size = Some(stored_size);
+
+    let mut stream = blobs
+        .open_object("bucket-a", "packed.txt", &meta, false)
+        .await
+        .unwrap();
+    let mut read_back = Vec::new();
+    stream.read_to_end(&mut read_back).await.unwrap();
+    assert_eq!(read_back, payload);
+
+    wait_for_cache_file(
+        &cache_root.path().join("buckets/bucket-a/packed.txt"),
+        &stored,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn blob_oversized_put_keeps_small_entries_writeback_off() {
     let data_root = TempDir::new().unwrap();
     let cache_root = TempDir::new().unwrap();
