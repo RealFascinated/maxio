@@ -72,8 +72,8 @@ const RANGE_SEEK_BYTES: u64 = 1 << 20;
 /// must cover a quarter of the object, so a few small ranges do not copy the whole object.
 const RANGE_CREDIT_SIZE_DIVISOR: u64 = 4;
 
-/// While the fill has no room, the bytes being filled may not pass `max_size / this`, so parallel
-/// misses on large objects cannot overshoot the cache. Fills with room run in parallel without it.
+/// While a whole-object read's fill has no room, the bytes being filled may not pass
+/// `max_size / this`, so parallel downloads of large objects cannot flush the cache.
 const READ_FILL_SHARE_DIVISOR: u64 = 4;
 
 /// Index contents plus the time the index was saved.
@@ -829,8 +829,8 @@ impl CacheLayer {
     /// - the key is being published or already has a fill, so concurrent misses don't copy the
     ///   same file twice;
     /// - the read is partial and `partial_miss_earns_fill` refuses it;
-    /// - the cache has no room for `size` and another fill is running that would take the bytes
-    ///   being filled past `max_size / READ_FILL_SHARE_DIVISOR`. With room, fills run in parallel.
+    /// - the read is of the whole object, the cache has no room for `size`, and another fill is
+    ///   running that would take the bytes being filled past `max_size / READ_FILL_SHARE_DIVISOR`.
     ///
     /// The checks and the insert share one lock, so two misses cannot both start a fill.
     fn start_fill(&self, bucket: &str, key: &str, requested: u64, size: u64) -> Option<u64> {
@@ -841,18 +841,18 @@ impl CacheLayer {
         {
             return None;
         }
-        let has_room = self.state.total_size() + tracker.filling_bytes + size <= self.max_size;
-        // A read of the whole object fills at once, so only partial reads need credit.
-        if requested < size
-            && !self.partial_miss_earns_fill(&mut tracker, &object_key, requested, size, has_room)
-        {
-            return None;
-        }
-        if !has_room {
-            let fill_share = self.max_size / READ_FILL_SHARE_DIVISOR;
-            if !tracker.filling.is_empty() && tracker.filling_bytes + size > fill_share {
+        let shortfall =
+            (self.state.total_size() + tracker.filling_bytes + size).saturating_sub(self.max_size);
+        if requested < size {
+            if !self.partial_miss_earns_fill(&mut tracker, &object_key, requested, size, shortfall)
+            {
                 return None;
             }
+        } else if shortfall > 0
+            && !tracker.filling.is_empty()
+            && tracker.filling_bytes + size > self.max_size / READ_FILL_SHARE_DIVISOR
+        {
+            return None;
         }
         tracker.range_credit.remove(&object_key);
         tracker.next_fill_id += 1;
@@ -877,41 +877,36 @@ impl CacheLayer {
         }
     }
 
-    /// Adds a partial miss to the key's credit and says whether the fill may start. The fill may
-    /// start once the credit reaches `size / RANGE_CREDIT_SIZE_DIVISOR`. With room it may start
-    /// then. Without room it may start only if the coldest clean entry was last used before the
-    /// credit started, i.e. no read has hit the cache's contents while the credit was earned. A
-    /// refused full cache restarts the credit at the current clock, so the key must earn it again.
-    /// With no clean entry to evict, the fill is refused and the credit is left as it is.
+    /// Adds a partial miss to the key's credit and says whether the fill may start: the credit must
+    /// reach `size / RANGE_CREDIT_SIZE_DIVISOR`, and the `shortfall` bytes to evict must all come
+    /// from clean entries last used before the credit started, i.e. files nobody read while this
+    /// one earned its place. If they can't, the credit restarts and the key must earn it again.
     fn partial_miss_earns_fill(
         &self,
         tracker: &mut WriteTracker,
         object_key: &ObjectKey,
         requested: u64,
         size: u64,
-        has_room: bool,
+        shortfall: u64,
     ) -> bool {
         let credit = tracker.add_range_credit(object_key, requested, self.state.clock_now());
         if credit.bytes < size / RANGE_CREDIT_SIZE_DIVISOR {
             return false;
         }
-        if has_room {
+        if self
+            .state
+            .has_clean_bytes_used_before(credit.since, shortfall)
+        {
             return true;
         }
-        match self.state.oldest_clean_used() {
-            None => false,
-            Some(used) if used < credit.since => true,
-            Some(_) => {
-                tracker.range_credit.insert(
-                    object_key.clone(),
-                    RangeCredit {
-                        bytes: 0,
-                        since: self.state.clock_now(),
-                    },
-                );
-                false
-            }
-        }
+        tracker.range_credit.insert(
+            object_key.clone(),
+            RangeCredit {
+                bytes: 0,
+                since: self.state.clock_now(),
+            },
+        );
+        false
     }
 
     /// Bytes that fills still copying will add to the cache, not counting the caller's own
@@ -1911,6 +1906,44 @@ mod tests {
             layer
                 .start_fill("bucket", "key", 100, object_size)
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_miss_fills_run_in_parallel_until_idle_bytes_run_out() {
+        let root = tempfile::tempdir().unwrap();
+        let object_size = 4 * RANGE_SEEK_BYTES;
+        let layer = test_layer_with_max_size(root.path(), 4 * object_size).await;
+        for index in 0..4 {
+            layer
+                .state
+                .mark_clean_sync("bucket", &format!("cached-{index}"), object_size);
+        }
+        // One seek is a quarter of this object, so the first miss decides. Credit starts before
+        // the read of `cached-3`, which leaves three idle entries to replace.
+        {
+            let mut tracker = layer.write_tracker.lock().unwrap();
+            let clock_now = layer.state.clock_now();
+            for index in 0..4 {
+                let key = ("bucket".to_string(), format!("key-{index}"));
+                tracker.add_range_credit(&key, 1, clock_now);
+            }
+        }
+        layer
+            .state
+            .record_hit_sync("bucket", "cached-3", object_size);
+
+        for index in 0..3 {
+            assert!(
+                layer
+                    .start_fill("bucket", &format!("key-{index}"), 1, object_size)
+                    .is_some()
+            );
+        }
+        assert!(
+            layer
+                .start_fill("bucket", "key-3", 1, object_size)
+                .is_none()
         );
     }
 

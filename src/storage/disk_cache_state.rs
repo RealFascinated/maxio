@@ -110,6 +110,21 @@ impl Shard {
         self.entries.get(tail).map(|entry| entry.used)
     }
 
+    /// Bytes of clean entries last used before `clock`, counted from the least recently used one
+    /// until `needed` is reached.
+    fn clean_bytes_used_before(&self, clock: u64, needed: u64) -> u64 {
+        let mut found = 0;
+        let mut next = self.clean_tail.as_ref();
+        while found < needed
+            && let Some(entry) = next.and_then(|key| self.entries.get(key))
+            && entry.used < clock
+        {
+            found += entry.size;
+            next = entry.prev_clean.as_ref();
+        }
+        found
+    }
+
     fn link_clean_head(&mut self, key: &ObjectKey) {
         let key = key.clone();
         let used = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -458,18 +473,25 @@ impl DiskCacheState {
     }
 
     /// Current value of the LRU clock. An entry used after this call is stamped with a value at
-    /// or above the returned one, so `oldest_clean_used` below tells earlier uses from later ones.
+    /// or above the returned one, so `has_clean_bytes_used_before` tells earlier uses from later.
     pub fn clock_now(&self) -> u64 {
         self.clock.load(Ordering::Relaxed)
     }
 
-    /// Use stamp of the least recently used clean entry across all shards, or `None` when no
-    /// clean entry exists. Locks one shard at a time.
-    pub fn oldest_clean_used(&self) -> Option<u64> {
-        self.shards
-            .iter()
-            .filter_map(|shard| shard.lock().unwrap().clean_tail_used())
-            .min()
+    /// Whether clean entries last used before LRU clock `clock` add up to at least `needed` bytes.
+    /// Locks one shard at a time and stops as soon as enough bytes are found.
+    pub fn has_clean_bytes_used_before(&self, clock: u64, needed: u64) -> bool {
+        let mut found = 0;
+        for shard in &self.shards {
+            if found >= needed {
+                break;
+            }
+            found += shard
+                .lock()
+                .unwrap()
+                .clean_bytes_used_before(clock, needed - found);
+        }
+        found >= needed
     }
 
     /// Pops the globally least recently used clean entry: each shard keeps its own LRU list,
