@@ -100,23 +100,26 @@
     return allBuckets.filter((bucket) => bucket.name.toLowerCase().includes(q))
   })
 
-  function savedBytes(bucket: Bucket): number | null {
-    if (bucket.sizeBytes === null || bucket.storedBytes === null) return null
+  function savedBytes(bucket: Bucket): number | undefined {
+    if (bucket.sizeBytes === null || bucket.storedBytes === null) return undefined
     return Math.max(0, bucket.sizeBytes - bucket.storedBytes)
   }
 
   const columnHelper = createColumnHelper<typeof sortableTableFeatures, Bucket>()
   const columns = [
     columnHelper.accessor('name', { header: sortableHeader('Name') }),
-    columnHelper.accessor('objectCount', {
+    columnHelper.accessor((bucket) => bucket.objectCount ?? undefined, {
+      id: 'objectCount',
       header: sortableHeader('Objects'),
       sortUndefined: 'last',
     }),
-    columnHelper.accessor('sizeBytes', {
+    columnHelper.accessor((bucket) => bucket.sizeBytes ?? undefined, {
+      id: 'sizeBytes',
       header: sortableHeader('Size'),
       sortUndefined: 'last',
     }),
-    columnHelper.accessor('storedBytes', {
+    columnHelper.accessor((bucket) => bucket.storedBytes ?? undefined, {
+      id: 'storedBytes',
       header: sortableHeader('On disk'),
       sortUndefined: 'last',
     }),

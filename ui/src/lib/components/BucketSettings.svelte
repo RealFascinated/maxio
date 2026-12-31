@@ -251,10 +251,10 @@
     return rule.actions.map((action) => (action.type === 'expire_objects' ? `expire current after ${action.days}d` : `expire old versions after ${action.noncurrent_days}d`)).join('; ')
   }
 
-  async function saveLifecycleRules(rules: LifecycleRule[]) {
-    if (await run('saveLifecycleRules', 'Failed to update lifecycle rules', () => lifecycleMutation.mutateAsync(rules))) {
-      pendingConfirmation = null
-    }
+  async function saveLifecycleRules(rules: LifecycleRule[]): Promise<boolean> {
+    const saved = await run('saveLifecycleRules', 'Failed to update lifecycle rules', () => lifecycleMutation.mutateAsync(rules))
+    if (saved) pendingConfirmation = null
+    return saved
   }
 
   async function toggleLifecycleRule(rule: LifecycleRule) {
@@ -309,7 +309,7 @@
       actions,
     }
 
-    await saveLifecycleRules([...lifecycleRules, rule])
+    if (!(await saveLifecycleRules([...lifecycleRules, rule]))) return
     newRuleId = ''
     newRulePrefix = ''
     newExpireDays = ''

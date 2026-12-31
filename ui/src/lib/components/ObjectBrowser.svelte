@@ -87,6 +87,8 @@
   let shareExpires = $state(3600)
   let shareUrl = $state('')
   let shareLoading = $state(false)
+  /** Lets only the newest presign request update the share URL or clear loading; older replies are ignored. */
+  let latestShareRequestId = 0
   type UploadItem = { id: number; name: string; abort?: AbortController; loaded: number; total: number; status: 'queued' | 'uploading' | 'done' | 'error' | 'cancelled' }
   let uploads = $state<UploadItem[]>([])
   let uploadSeq = 0
@@ -875,15 +877,16 @@
     if (!shareKey) return
     const key = shareKey
     const expires = shareExpires
+    const requestId = ++latestShareRequestId
     shareLoading = true
     try {
       const data = await presignObject(bucket, key, expires)
-      if (shareKey === key && shareExpires === expires) shareUrl = data.url
+      if (requestId === latestShareRequestId && shareKey === key && shareExpires === expires) shareUrl = data.url
     } catch (err) {
       console.error('shareObject failed:', err)
       toastApiError(err, 'Failed to generate share link')
     } finally {
-      shareLoading = false
+      if (requestId === latestShareRequestId) shareLoading = false
     }
   }
 
