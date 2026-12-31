@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 
@@ -77,6 +77,7 @@ pub async fn create_bucket(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
     principal: Principal,
+    headers: HeaderMap,
 ) -> Result<Response<Body>, S3Error> {
     if !is_valid_bucket_name(&bucket) {
         return Err(S3Error::invalid_bucket_name(&bucket));
@@ -92,11 +93,21 @@ pub async fn create_bucket(
     )
     .await?;
 
-    let meta = BucketMeta::new_for_owner(
+    let mut meta = BucketMeta::new_for_owner(
         bucket.clone(),
         principal.canonical_id.clone(),
         principal.display_name.clone(),
     );
+    // Parsed before the insert so an invalid header fails without leaving a bucket behind.
+    if let Some(acl) = super::acl::parse_canned_acl_header(
+        &headers,
+        &principal.canonical_id,
+        &principal.display_name,
+        None,
+        None,
+    )? {
+        meta.acl = Some(acl);
+    }
 
     let created = state
         .storage
@@ -174,18 +185,7 @@ pub async fn handle_bucket_put(
     if params.contains_key("lifecycle") {
         return put_bucket_lifecycle(state, bucket, body, principal).await;
     }
-    let bucket_name = bucket.clone();
-    let state_for_acl = state.clone();
-    let resp = create_bucket(State(state), Path(bucket), principal.clone()).await?;
-    let _ = super::acl::apply_create_bucket_acl(
-        &state_for_acl,
-        &bucket_name,
-        &headers,
-        &principal.canonical_id,
-        &principal.display_name,
-    )
-    .await;
-    Ok(resp)
+    create_bucket(State(state), Path(bucket), principal, headers).await
 }
 
 async fn put_bucket_versioning(
