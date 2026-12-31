@@ -181,7 +181,7 @@
             <Table.Cell>{JOB_KIND_LABELS[job.kind]}</Table.Cell>
             <Table.Cell class="max-w-48 truncate text-muted-foreground">{job.scope ?? '—'}</Table.Cell>
             <Table.Cell>
-              <Badge variant={statusVariant[job.status]} label={job.status} class="capitalize" />
+              <Badge variant={statusVariant[job.status]} label={job.status.charAt(0).toUpperCase() + job.status.slice(1)} />
             </Table.Cell>
             <Table.Cell>
               {#if job.status === 'running' && job.total != null && job.total > 0}
