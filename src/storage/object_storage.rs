@@ -50,7 +50,16 @@ use crate::metrics::MetricsRegistry;
 /// Keys share a fixed set of stripes, so unrelated keys rarely contend. Collisions only add
 /// contention, never deadlock, because `lock_many` takes stripes in order.
 pub(super) struct KeyLocks {
-    stripes: Vec<tokio::sync::RwLock<()>>,
+    stripes: Vec<Arc<tokio::sync::RwLock<()>>>,
+}
+
+/// Where a delete's data-dir file removal runs, which decides who holds the key lock while it runs.
+enum CurrentFileRemoval {
+    /// The removal may finish after the delete returns, so it shares the key's lock. The caller
+    /// keeps its own handle until the delete's metadata writes are done.
+    Background(Arc<tokio::sync::OwnedRwLockWriteGuard<()>>),
+    /// The caller holds the key lock by borrow and waits for the removal before releasing it.
+    Inline,
 }
 
 impl KeyLocks {
@@ -59,7 +68,7 @@ impl KeyLocks {
     fn new() -> Self {
         Self {
             stripes: (0..Self::STRIPES)
-                .map(|_| tokio::sync::RwLock::new(()))
+                .map(|_| Arc::new(tokio::sync::RwLock::new(())))
                 .collect(),
         }
     }
@@ -87,6 +96,17 @@ impl KeyLocks {
         key: &str,
     ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.stripes[Self::stripe(bucket, key)].write().await
+    }
+
+    /// Exclusive guard for the key's stripe that can move into a spawned task.
+    pub(super) async fn lock_owned(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.stripes[Self::stripe(bucket, key)])
+            .write_owned()
+            .await
     }
 
     /// Locks every key's stripe in ascending order, so concurrent callers cannot deadlock.
@@ -571,15 +591,26 @@ impl ObjectStorage {
     }
 
     /// Unlinks the current file of `key`, unless a canonical key with a row owns that file.
-    async fn unlink_current_file(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
-        if self
+    async fn unlink_current_file(
+        &self,
+        bucket: &str,
+        key: &str,
+        removal: CurrentFileRemoval,
+    ) -> Result<(), StorageError> {
+        if !self
             .keys_shadowed_by_canonical(bucket, std::iter::once(key))
             .await?
             .is_empty()
         {
-            self.blobs.unlink_object(bucket, key).await
-        } else {
-            Ok(())
+            return Ok(());
+        }
+        match removal {
+            CurrentFileRemoval::Background(key_guard) => {
+                self.blobs
+                    .unlink_object_in_background(bucket, key, key_guard)
+                    .await
+            }
+            CurrentFileRemoval::Inline => self.blobs.unlink_object(bucket, key).await,
         }
     }
 
@@ -723,20 +754,28 @@ impl ObjectStorage {
     ) -> Result<DeleteResult, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        let _key_guard = self.key_locks.lock(bucket, key).await;
-        self.delete_object_locked(bucket, key).await
+        let key_guard = Arc::new(self.key_locks.lock_owned(bucket, key).await);
+        let removal = CurrentFileRemoval::Background(Arc::clone(&key_guard));
+        self.delete_object_locked(bucket, key, removal).await
     }
 
     /// Deletes one key for a caller that already holds its key lock, so batch paths can lock a
-    /// page once, recheck it, then delete.
+    /// page once, recheck it, then delete. `removal` says whether a background file removal
+    /// shares the key's lock or the caller waits for it.
     async fn delete_object_locked(
         &self,
         bucket: &str,
         key: &str,
+        removal: CurrentFileRemoval,
     ) -> Result<DeleteResult, StorageError> {
         match self.meta.get_versioning_state(bucket).await? {
-            VersioningState::Unversioned => self.delete_unversioned_locked(bucket, key).await,
-            versioning => self.delete_versioned_locked(bucket, key, versioning).await,
+            VersioningState::Unversioned => {
+                self.delete_unversioned_locked(bucket, key, removal).await
+            }
+            versioning => {
+                self.delete_versioned_locked(bucket, key, versioning, removal)
+                    .await
+            }
         }
     }
 
@@ -748,6 +787,7 @@ impl ObjectStorage {
         bucket: &str,
         key: &str,
         versioning: VersioningState,
+        removal: CurrentFileRemoval,
     ) -> Result<DeleteResult, StorageError> {
         let replaced = self.meta.get_replaced_entries(bucket, key).await?;
         // An enabled delete leaves the null version alone, so its marker keeps its own timestamp.
@@ -797,7 +837,7 @@ impl ObjectStorage {
             self.meta.invalidate_object(bucket, key).await;
             return Err(error);
         }
-        self.unlink_current_file(bucket, key).await?;
+        self.unlink_current_file(bucket, key, removal).await?;
 
         // The replaced null version's file is unreferenced now. A non-canonical key shares its
         // version directory with the canonical key, so it never removes a file.
@@ -821,10 +861,11 @@ impl ObjectStorage {
         &self,
         bucket: &str,
         key: &str,
+        removal: CurrentFileRemoval,
     ) -> Result<DeleteResult, StorageError> {
         let (meta_result, blob_result) = tokio::join!(
             self.meta.delete_object_meta(bucket, key),
-            self.unlink_current_file(bucket, key),
+            self.unlink_current_file(bucket, key, removal),
         );
         meta_result?;
         blob_result?;
@@ -921,8 +962,9 @@ impl ObjectStorage {
                 results.insert((key, None), outcome);
             }
             for key in deferred_keys {
-                let _key_guard = self.key_locks.lock(bucket, &key).await;
-                let outcome = self.delete_object_locked(bucket, &key).await;
+                let key_guard = Arc::new(self.key_locks.lock_owned(bucket, &key).await);
+                let removal = CurrentFileRemoval::Background(Arc::clone(&key_guard));
+                let outcome = self.delete_object_locked(bucket, &key, removal).await;
                 results.insert((key, None), outcome);
             }
         }
@@ -994,7 +1036,9 @@ impl ObjectStorage {
             }
             // The caller holds these keys' locks, so each one is deleted without taking another.
             for key in deferred_keys {
-                let outcome = self.delete_object_locked(bucket, &key).await;
+                let outcome = self
+                    .delete_object_locked(bucket, &key, CurrentFileRemoval::Inline)
+                    .await;
                 results.insert((key, None), outcome);
             }
         } else {
@@ -2857,6 +2901,87 @@ impl Storage for ObjectStorage {
             }
         }
         Ok((total, failed_rules))
+    }
+}
+
+#[cfg(test)]
+mod delete_unlink_race_tests {
+    use super::*;
+    use crate::storage::cache::CacheLayer;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    const BUCKET: &str = "bucket-a";
+    const KEY: &str = "obj.txt";
+    const OLD_BYTES: &[u8] = b"old bytes";
+    const NEW_BYTES: &[u8] = b"new bytes uploaded after the delete";
+
+    /// A write-back delete's data-dir unlink must not run after a re-upload of the same key has
+    /// been flushed, or the unlink deletes the new object's data-dir copy.
+    #[tokio::test]
+    async fn reupload_waits_for_the_pending_unlink_of_the_deleted_object() {
+        let data_root = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let data_buckets = data_root.path().join("buckets");
+        let cache = Arc::new(
+            CacheLayer::new(
+                cache_root.path().to_str().unwrap(),
+                data_buckets,
+                1 << 20,
+                true,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap(),
+        );
+        cache.clone().spawn_scan_task();
+        let gate = Arc::new(Semaphore::new(0));
+        let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+            .await
+            .unwrap()
+            .with_cache(Arc::clone(&cache))
+            .with_unlink_gate(Arc::clone(&gate));
+        let data_path = blobs.object_path(BUCKET, KEY);
+        tokio::fs::create_dir_all(data_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&data_path, OLD_BYTES).await.unwrap();
+        let key_locks = Arc::new(KeyLocks::new());
+
+        let delete_guard = Arc::new(key_locks.lock_owned(BUCKET, KEY).await);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            blobs.unlink_object_in_background(BUCKET, KEY, delete_guard),
+        )
+        .await
+        .expect("delete waited for the data-dir unlink")
+        .unwrap();
+
+        let cache_path = cache.object_path(BUCKET, KEY);
+        let mut reupload = tokio::spawn({
+            let key_locks = Arc::clone(&key_locks);
+            let cache = Arc::clone(&cache);
+            let cache_path = cache_path.clone();
+            async move {
+                let _key_guard = key_locks.lock(BUCKET, KEY).await;
+                tokio::fs::create_dir_all(cache_path.parent().unwrap())
+                    .await
+                    .unwrap();
+                tokio::fs::write(&cache_path, NEW_BYTES).await.unwrap();
+                cache.mark_dirty(BUCKET, KEY, NEW_BYTES.len() as u64).await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut reupload)
+                .await
+                .is_err(),
+            "re-upload ran while the delete's data-dir unlink was still pending"
+        );
+
+        gate.add_permits(1);
+        reupload.await.unwrap();
+        cache.flush_dirty().await.unwrap();
+        assert_eq!(tokio::fs::read(&data_path).await.unwrap(), NEW_BYTES);
     }
 }
 
