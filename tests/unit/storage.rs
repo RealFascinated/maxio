@@ -960,18 +960,25 @@ async fn blob_versioned_full_read_fills_cache_at_once() {
     .await;
 }
 
-/// Total bytes of all files under `path`, including temp files in `.uploads` directories.
+/// Total bytes of all files under `path`, including temp files in `.uploads` directories. A fill
+/// links its temp file into place before removing it, so a file with two names is counted once.
 fn dir_size(path: &std::path::Path) -> u64 {
-    let mut total = 0;
-    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            total += dir_size(&entry_path);
-        } else if let Ok(metadata) = entry.metadata() {
-            total += metadata.len();
+    fn add_files(path: &std::path::Path, sizes: &mut std::collections::HashMap<u64, u64>) {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                add_files(&entry_path, sizes);
+            } else if let Ok(metadata) = entry.metadata() {
+                sizes.insert(
+                    std::os::unix::fs::MetadataExt::ino(&metadata),
+                    metadata.len(),
+                );
+            }
         }
     }
-    total
+    let mut sizes = std::collections::HashMap::new();
+    add_files(path, &mut sizes);
+    sizes.values().sum()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2123,7 +2130,7 @@ async fn publishing_pin_blocks_eviction_of_cache_file() {
     // Flushing makes the entry clean, so only the publishing pin keeps it from eviction.
     layer.flush_dirty().await.unwrap();
 
-    let _pin = layer.pin_publishing("bucket-a", "obj.txt");
+    let _pin = layer.pin_publishing("bucket-a", "obj.txt").await;
     let result = layer.reserve_space(60, None).await;
 
     assert!(result.is_err(), "a publishing key must not be evicted");
@@ -2168,7 +2175,7 @@ async fn flush_skips_publishing_key_until_unpinned() {
     layer.mark_dirty("bucket-a", "obj.txt", 4).await;
     let data_path = data_root.path().join("buckets/bucket-a/obj.txt");
 
-    let pin = layer.pin_publishing("bucket-a", "obj.txt");
+    let pin = layer.pin_publishing("bucket-a", "obj.txt").await;
     layer.flush_dirty().await.unwrap();
     assert!(!tokio::fs::try_exists(&data_path).await.unwrap());
 
@@ -2318,7 +2325,7 @@ async fn publish_overwrite_committed_keeps_new_bytes_and_removes_old() {
 
 /// Replaces the cache file the way a writeback publish does (pin, swap, mark dirty, unpin).
 async fn publish_round(layer: &Arc<CacheLayer>, round: u64) {
-    let pin = layer.pin_publishing("bucket-a", "obj");
+    let pin = layer.pin_publishing("bucket-a", "obj").await;
     let path = layer.object_path("bucket-a", "obj");
     tokio::fs::create_dir_all(path.parent().unwrap())
         .await
