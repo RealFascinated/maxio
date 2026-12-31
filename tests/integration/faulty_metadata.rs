@@ -99,6 +99,15 @@ impl FaultPlan {
 
     /// Makes the `nth` (1-based) compression-job call to `method` wait until released.
     pub fn hold_job_call(&self, method: &'static str, nth: usize) -> HeldJobCall {
+        self.register_hold(method, nth)
+    }
+
+    /// Makes the first `delete_object_meta` call, from any task, wait until released.
+    pub fn hold_first_delete_object_meta(&self) -> HeldJobCall {
+        self.register_hold("delete_object_meta", 1)
+    }
+
+    fn register_hold(&self, method: &'static str, nth: usize) -> HeldJobCall {
         let (open_sender, open_receiver) = watch::channel(false);
         let arrived = Arc::new(Notify::new());
         self.job_holds.lock().unwrap().push(JobCallHold {
@@ -119,6 +128,11 @@ impl FaultPlan {
         if COMPRESSION_JOB.try_with(|_| ()).is_err() {
             return;
         }
+        self.pass_hold(method).await;
+    }
+
+    /// Counts a call to `method` and waits if the call is held.
+    async fn pass_hold(&self, method: &'static str) {
         let open = {
             let mut holds = self.job_holds.lock().unwrap();
             let mut waiting_on = None;
@@ -476,6 +490,7 @@ impl MetadataStore for FaultyMetadataStore {
     }
 
     async fn delete_object_meta(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        self.plan.pass_hold("delete_object_meta").await;
         self.inner.delete_object_meta(bucket, key).await
     }
 

@@ -598,6 +598,33 @@ async fn deleting_null_current_keeps_promoted_bytes_after_background_unlink() {
     }
 }
 
+/// A PUT on a key whose DELETE is paused inside its metadata call must wait for the key lock, so
+/// the new bytes survive the delete's file removal.
+#[tokio::test]
+async fn put_waits_for_delete_paused_in_its_metadata_call() {
+    let fixture = fixture(false).await;
+    let storage = Arc::clone(&fixture.storage);
+    write_key(Arc::clone(&storage), payload(1)).await.unwrap();
+    let paused = fixture.plan.hold_first_delete_object_meta();
+    let delete = tokio::spawn({
+        let storage = Arc::clone(&storage);
+        async move { storage.delete_object(BUCKET, KEY).await }
+    });
+    reached(&paused, "the DELETE's metadata call").await;
+
+    let mut put = tokio::spawn(write_key(Arc::clone(&storage), payload(2)));
+    let put_finished = tokio::time::timeout(Duration::from_millis(300), &mut put).await;
+    assert!(
+        put_finished.is_err(),
+        "the PUT finished while the DELETE still held the key lock"
+    );
+
+    paused.release();
+    finished(delete, "the DELETE").await.unwrap();
+    finished(put, "the PUT").await.unwrap();
+    assert_eq!(read(&storage, KEY).await, payload(2));
+}
+
 #[tokio::test]
 async fn request_dropped_during_slow_successful_write_still_commits_consistently() {
     let fixture = fixture(true).await;
