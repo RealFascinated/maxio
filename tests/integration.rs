@@ -115,3 +115,6 @@ mod versioned_delete_batch;
 
 #[path = "integration/version_id_delete_batch.rs"]
 mod version_id_delete_batch;
+
+#[path = "integration/stale_plans.rs"]
+mod stale_plans;

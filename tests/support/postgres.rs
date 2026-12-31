@@ -14,9 +14,9 @@ use diesel::{QueryableByName, sql_query};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use maxio::config::PoolSettings;
 use testcontainers::bollard::query_parameters::RemoveContainerOptions;
-use testcontainers::core::Mount;
+use testcontainers::core::{IntoContainerPort, Mount};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use testcontainers_modules::postgres::Postgres;
 
 const TEMPLATE_DATABASE: &str = "maxio_template";
@@ -61,6 +61,45 @@ pub async fn start_postgres() -> String {
     .await
     .unwrap();
     database_url(shared.port, &name)
+}
+
+/// Starts PgBouncer in transaction mode in front of the shared Postgres and returns it with a URL
+/// for the database named in `direct_url`. Dropping the returned container removes it.
+///
+/// PgBouncer runs in its own container, so it reaches Postgres through the shared container's
+/// bridge IP rather than the host-mapped port.
+// The unit test crate includes this module but only the integration tests start PgBouncer.
+#[allow(dead_code)]
+pub async fn start_pgbouncer(direct_url: &str) -> (ContainerAsync<GenericImage>, String) {
+    let shared = SHARED
+        .get()
+        .expect("start_postgres must run before start_pgbouncer");
+    let bridge_ip = shared._container.get_bridge_ip_address().await.unwrap();
+    let container = GenericImage::new("edoburu/pgbouncer", "v1.26.2-p0")
+        .with_exposed_port(5432.tcp())
+        .with_env_var("DB_HOST", bridge_ip.to_string())
+        .with_env_var("DB_PORT", "5432")
+        .with_env_var("DB_USER", "postgres")
+        .with_env_var("DB_PASSWORD", "postgres")
+        .with_env_var("AUTH_TYPE", "scram-sha-256")
+        .with_env_var("LISTEN_PORT", "5432")
+        .with_env_var("POOL_MODE", "transaction")
+        .with_env_var("MAX_PREPARED_STATEMENTS", "200")
+        .with_env_var("DEFAULT_POOL_SIZE", "3")
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let database = direct_url.rsplit('/').next().unwrap();
+    let url = database_url(port, database);
+    // The image's startup output is not a reliable signal, so poll until PgBouncer accepts a login.
+    for _ in 0..100 {
+        if AsyncPgConnection::establish(&url).await.is_ok() {
+            return (container, url);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("PgBouncer did not accept connections");
 }
 
 async fn start_shared() -> SharedPostgres {

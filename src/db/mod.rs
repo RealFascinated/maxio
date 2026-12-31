@@ -4,11 +4,14 @@ pub mod multipart_cache;
 pub mod object_read_cache;
 pub mod repos;
 pub mod schema;
+mod stale_plans;
 
 pub use bucket_cache::{BucketCache, CachedBucketEntry};
 pub use context::DbContext;
 
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use deadpool::Runtime;
@@ -120,10 +123,13 @@ pub async fn create_pool(
     let mut manager_config = ManagerConfig::<AsyncPgConnection>::default();
     // The default `Verified` runs `SELECT 1` on every checkout, doubling DB round trips per operation.
     manager_config.recycling_method = RecyclingMethod::Fast;
+    let recovery_in_flight = Arc::new(AtomicBool::new(false));
     manager_config.custom_setup = Box::new(move |url| {
+        let recovery_in_flight = Arc::clone(&recovery_in_flight);
         async move {
             let mut conn = establish_with_timeout(url, DATABASE_CONNECT_TIMEOUT).await?;
             conn.set_prepared_statement_cache_size(cache_size);
+            stale_plans::watch_for_stale_plans(&mut conn, url.to_owned(), recovery_in_flight);
             Ok(conn)
         }
         .boxed()
@@ -146,15 +152,23 @@ pub async fn create_pool(
 
 pub async fn run_migrations(database_url: &str) -> Result<(), anyhow::Error> {
     let conn = establish_with_timeout(database_url, DATABASE_CONNECT_TIMEOUT).await?;
-    tokio::task::spawn_blocking(move || {
+    let applied_migrations = tokio::task::spawn_blocking(move || {
         let mut wrapper: AsyncConnectionWrapper<AsyncPgConnection> =
             AsyncConnectionWrapper::from(conn);
         wrapper
             .run_pending_migrations(MIGRATIONS)
-            .map(|_| ())
+            .map(|versions| !versions.is_empty())
             .map_err(|e| anyhow::anyhow!("migration failed: {e}"))
     })
     .await??;
+    if !applied_migrations {
+        return Ok(());
+    }
+    // A migration can change column types that sessions kept from before it still have cached
+    // plans for. Recovery is best effort: the migrations themselves have succeeded.
+    if let Err(error) = stale_plans::close_idle_sessions(database_url).await {
+        tracing::warn!("closing idle sessions after migrations failed: {error:#}");
+    }
     Ok(())
 }
 
