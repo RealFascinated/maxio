@@ -960,18 +960,25 @@ async fn blob_versioned_full_read_fills_cache_at_once() {
     .await;
 }
 
-/// Total bytes of all files under `path`, including temp files in `.uploads` directories.
+/// Total bytes of all files under `path`, including temp files in `.uploads` directories. A fill
+/// links its temp file into place before removing it, so a file with two names is counted once.
 fn dir_size(path: &std::path::Path) -> u64 {
-    let mut total = 0;
-    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            total += dir_size(&entry_path);
-        } else if let Ok(metadata) = entry.metadata() {
-            total += metadata.len();
+    fn add_files(path: &std::path::Path, sizes: &mut std::collections::HashMap<u64, u64>) {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                add_files(&entry_path, sizes);
+            } else if let Ok(metadata) = entry.metadata() {
+                sizes.insert(
+                    std::os::unix::fs::MetadataExt::ino(&metadata),
+                    metadata.len(),
+                );
+            }
         }
     }
-    total
+    let mut sizes = std::collections::HashMap::new();
+    add_files(path, &mut sizes);
+    sizes.values().sum()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
