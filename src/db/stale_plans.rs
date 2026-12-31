@@ -26,7 +26,8 @@ const STALE_PLAN_MESSAGE: &str = "cached plan must not change result type";
 /// Sent as one simple-protocol batch, so PgBouncer runs all of it on one server connection rather
 /// than handing the statements to different ones. The last statement ends its own session, so the
 /// server answers with ADMIN_SHUTDOWN (57P01); that is the success result. Terminated sessions
-/// reconnect on demand.
+/// reconnect on demand. Each termination waits up to a second for the session to end, so a query
+/// sent after this returns does not land on one that is still closing.
 pub async fn close_idle_sessions(database_url: &str) -> Result<(), anyhow::Error> {
     let config = connection_config(database_url)?;
     let close = async {
@@ -34,7 +35,7 @@ pub async fn close_idle_sessions(database_url: &str) -> Result<(), anyhow::Error
         tokio::spawn(connection);
         client
             .batch_execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                "SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity \
                  WHERE datname = current_database() AND usename = current_user \
                  AND state = 'idle' AND pid <> pg_backend_pid(); \
                  SELECT pg_terminate_backend(pg_backend_pid());",
