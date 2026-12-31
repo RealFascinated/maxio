@@ -22,7 +22,7 @@ use super::objects::{
     write_through_read_cache,
 };
 use super::{
-    AclGrantRow, db_err, encode_grantee, format_ts, get_conn, grants_to_acl, parse_ts,
+    AclGrantRow, apply_side_tables, db_err, encode_grantee, format_ts, get_conn, parse_ts,
     part_sizes_from_db, part_sizes_to_db, permission_to_db, prefix_upper_bound, resolve_bucket_id,
 };
 
@@ -166,20 +166,16 @@ async fn insert_version_row(
         .await
         .map_err(db_err)?;
 
-    if meta.tags.as_ref().is_some_and(|t| !t.is_empty()) {
-        replace_version_tags(conn, row_id, meta.tags.as_ref()).await?;
+    if let Some(tags) = meta.tags.as_ref().filter(|tags| !tags.is_empty()) {
+        replace_version_tags(conn, row_id, tags).await?;
     }
-    if meta.acl.is_some() {
-        replace_version_acl(conn, row_id, meta.acl.as_ref()).await?;
+    if let Some(acl) = meta.acl.as_ref() {
+        replace_version_acl(conn, row_id, acl).await?;
     }
-    if meta.checksum_algorithm.is_some() && meta.checksum_value.is_some() {
-        replace_version_checksum(
-            conn,
-            row_id,
-            meta.checksum_algorithm,
-            meta.checksum_value.as_deref(),
-        )
-        .await?;
+    if let (Some(algorithm), Some(value)) =
+        (meta.checksum_algorithm, meta.checksum_value.as_deref())
+    {
+        replace_version_checksum(conn, row_id, algorithm, value).await?;
     }
 
     Ok(row_id)
@@ -912,26 +908,19 @@ pub async fn list_object_versions_page(
 
     let truncated = entries.len() > max_keys || versions_exhausted;
     entries.truncate(max_keys);
-    let next = if truncated {
-        entries.last().map(|(_, entry)| {
-            (
-                entry.meta.key.clone(),
-                entry
-                    .meta
-                    .version_id
-                    .clone()
-                    .unwrap_or_else(|| "null".to_string()),
-            )
-        })
-    } else {
-        None
-    };
+    let next = entries.last().filter(|_| truncated);
 
     Ok(VersionsPage {
-        items: entries.into_iter().map(|(_, entry)| entry).collect(),
         is_truncated: truncated,
-        next_key_marker: next.as_ref().map(|(key, _)| key.clone()),
-        next_version_id_marker: next.map(|(_, version_id)| version_id),
+        next_key_marker: next.map(|(_, entry)| entry.meta.key.clone()),
+        next_version_id_marker: next.map(|(_, entry)| {
+            entry
+                .meta
+                .version_id
+                .clone()
+                .unwrap_or_else(|| "null".to_string())
+        }),
+        items: entries.into_iter().map(|(_, entry)| entry).collect(),
     })
 }
 
@@ -1474,50 +1463,15 @@ async fn version_row_into_meta(
         .optional()
         .map_err(db_err)?;
 
-    let acl = if acl_rows.is_empty() {
-        None
-    } else {
-        Some(grants_to_acl(
-            &row.owner_id,
-            &row.owner_display_name,
-            &acl_rows,
-        )?)
-    };
-
-    let tags_map = if tags.is_empty() {
-        None
-    } else {
-        Some(tags.into_iter().collect())
-    };
-
-    let (checksum_algorithm, checksum_value) = match checksum {
-        Some((algo, value)) => (ChecksumAlgorithm::from_header_str(&algo), Some(value)),
-        None => (None, None),
-    };
-
-    Ok(ObjectMeta {
-        key: row.key,
-        size: row.size as u64,
-        etag: row.etag,
-        content_type: row.content_type,
-        last_modified: format_ts(row.last_modified),
-        owner_id: row.owner_id,
-        owner_display_name: row.owner_display_name,
-        acl,
-        version_id: Some(row.version_id),
-        is_delete_marker: row.is_delete_marker,
-        checksum_algorithm,
-        checksum_value,
-        tags: tags_map,
-        part_sizes: part_sizes_from_db(row.part_sizes),
-        compressed_size: row.compressed_size.map(|s| s as u64),
-    })
+    let mut meta = version_row_into_read_meta(row);
+    apply_side_tables(&mut meta, tags, acl_rows, checksum)?;
+    Ok(meta)
 }
 
 async fn replace_version_tags(
     conn: &mut diesel_async::AsyncPgConnection,
     version_id: Uuid,
-    tags: Option<&HashMap<String, String>>,
+    tags: &HashMap<String, String>,
 ) -> Result<(), StorageError> {
     diesel::delete(
         object_version_tags::table.filter(object_version_tags::object_version_id.eq(version_id)),
@@ -1526,24 +1480,22 @@ async fn replace_version_tags(
     .await
     .map_err(db_err)?;
 
-    if let Some(tags) = tags {
-        if !tags.is_empty() {
-            let rows: Vec<_> = tags
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        object_version_tags::object_version_id.eq(version_id),
-                        object_version_tags::tag_key.eq(k.as_str()),
-                        object_version_tags::tag_value.eq(v.as_str()),
-                    )
-                })
-                .collect();
-            diesel::insert_into(object_version_tags::table)
-                .values(rows)
-                .execute(conn)
-                .await
-                .map_err(db_err)?;
-        }
+    if !tags.is_empty() {
+        let rows: Vec<_> = tags
+            .iter()
+            .map(|(k, v)| {
+                (
+                    object_version_tags::object_version_id.eq(version_id),
+                    object_version_tags::tag_key.eq(k.as_str()),
+                    object_version_tags::tag_value.eq(v.as_str()),
+                )
+            })
+            .collect();
+        diesel::insert_into(object_version_tags::table)
+            .values(rows)
+            .execute(conn)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -1551,7 +1503,7 @@ async fn replace_version_tags(
 async fn replace_version_acl(
     conn: &mut diesel_async::AsyncPgConnection,
     version_id: Uuid,
-    acl: Option<&crate::iam::Acl>,
+    acl: &crate::iam::Acl,
 ) -> Result<(), StorageError> {
     diesel::delete(
         object_version_acl_grants::table
@@ -1561,31 +1513,28 @@ async fn replace_version_acl(
     .await
     .map_err(db_err)?;
 
-    if let Some(acl) = acl {
-        if !acl.grants.is_empty() {
-            let rows: Vec<_> = acl
-                .grants
-                .iter()
-                .map(|grant| {
-                    let (gt, gid, guri, gdn) = encode_grantee(&grant.grantee);
-                    (
-                        object_version_acl_grants::id.eq(Uuid::new_v4()),
-                        object_version_acl_grants::object_version_id.eq(version_id),
-                        object_version_acl_grants::grantee_type.eq(gt),
-                        object_version_acl_grants::grantee_id.eq(gid),
-                        object_version_acl_grants::grantee_uri.eq(guri),
-                        object_version_acl_grants::grantee_display_name.eq(gdn),
-                        object_version_acl_grants::permission
-                            .eq(permission_to_db(grant.permission)),
-                    )
-                })
-                .collect();
-            diesel::insert_into(object_version_acl_grants::table)
-                .values(rows)
-                .execute(conn)
-                .await
-                .map_err(db_err)?;
-        }
+    if !acl.grants.is_empty() {
+        let rows: Vec<_> = acl
+            .grants
+            .iter()
+            .map(|grant| {
+                let (gt, gid, guri, gdn) = encode_grantee(&grant.grantee);
+                (
+                    object_version_acl_grants::id.eq(Uuid::new_v4()),
+                    object_version_acl_grants::object_version_id.eq(version_id),
+                    object_version_acl_grants::grantee_type.eq(gt),
+                    object_version_acl_grants::grantee_id.eq(gid),
+                    object_version_acl_grants::grantee_uri.eq(guri),
+                    object_version_acl_grants::grantee_display_name.eq(gdn),
+                    object_version_acl_grants::permission.eq(permission_to_db(grant.permission)),
+                )
+            })
+            .collect();
+        diesel::insert_into(object_version_acl_grants::table)
+            .values(rows)
+            .execute(conn)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -1593,8 +1542,8 @@ async fn replace_version_acl(
 async fn replace_version_checksum(
     conn: &mut diesel_async::AsyncPgConnection,
     version_id: Uuid,
-    algorithm: Option<crate::storage::ChecksumAlgorithm>,
-    value: Option<&str>,
+    algorithm: ChecksumAlgorithm,
+    value: &str,
 ) -> Result<(), StorageError> {
     diesel::delete(
         object_version_checksums::table
@@ -1604,16 +1553,14 @@ async fn replace_version_checksum(
     .await
     .map_err(db_err)?;
 
-    if let (Some(algo), Some(val)) = (algorithm, value) {
-        diesel::insert_into(object_version_checksums::table)
-            .values((
-                object_version_checksums::object_version_id.eq(version_id),
-                object_version_checksums::algorithm.eq(algo.db_name()),
-                object_version_checksums::value.eq(val),
-            ))
-            .execute(conn)
-            .await
-            .map_err(db_err)?;
-    }
+    diesel::insert_into(object_version_checksums::table)
+        .values((
+            object_version_checksums::object_version_id.eq(version_id),
+            object_version_checksums::algorithm.eq(algorithm.db_name()),
+            object_version_checksums::value.eq(value),
+        ))
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }

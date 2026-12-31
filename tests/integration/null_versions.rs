@@ -866,8 +866,9 @@ async fn demote_over_existing_null_row_refreshes_its_order() {
     commit(store, KeyWrite::NullDeleteMarker(&marker)).await;
     // The suspended PUT of the storage layer as it is after this commit.
     let null_object = object("doc.txt", None, JAN_2025, "new-null");
+    let put_ctx = store.fetch_put_bucket_context(BUCKET).await.unwrap();
     store
-        .upsert_object(BUCKET, &null_object, None)
+        .upsert_object(BUCKET, &null_object, &put_ctx)
         .await
         .unwrap();
     store

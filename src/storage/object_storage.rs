@@ -463,7 +463,7 @@ impl ObjectStorage {
                 }
                 let commit_result = match versioning {
                     VersioningState::Unversioned => {
-                        meta.upsert_object(&bucket_owned, &object_meta, Some(&put_ctx))
+                        meta.upsert_object(&bucket_owned, &object_meta, &put_ctx)
                             .await
                     }
                     VersioningState::Enabled => meta
@@ -654,7 +654,7 @@ impl ObjectStorage {
                 compressed_size: None,
             };
             let version_id = if prep.versioning == VersioningState::Unversioned {
-                self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+                self.meta.upsert_object(bucket, &meta, &prep).await?;
                 None
             } else {
                 // Under the key lock, so the row replaces the key's current entry without a

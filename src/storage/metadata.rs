@@ -150,7 +150,7 @@ pub trait MetadataStore: Send + Sync {
         &self,
         bucket: &str,
         meta: &ObjectMeta,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: &PutBucketContext,
     ) -> Result<(), StorageError>;
     /// Drops the cached copy of an object row. Called after an `upsert_object` error, because the
     /// row may still have been written, so the next read must go to the database.

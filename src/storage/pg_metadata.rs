@@ -451,7 +451,7 @@ impl MetadataStore for PgMetadataStore {
         &self,
         bucket: &str,
         meta: &ObjectMeta,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: &PutBucketContext,
     ) -> Result<(), StorageError> {
         meta_op!(
             self,
