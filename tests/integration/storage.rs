@@ -260,7 +260,6 @@ async fn create_multipart_bucket(storage: &Arc<dyn Storage>, name: &str) {
             name: name.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: false,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -1328,7 +1327,6 @@ async fn test_compression_versions_paging_visits_each_candidate_once() {
             name: "paging-bucket".to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: true,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -1402,7 +1400,6 @@ async fn test_lifecycle_sweep_keeps_noncurrent_age_across_overwrites() {
             name: "lc-overwrite-bucket".to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: true,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -1527,7 +1524,6 @@ async fn test_list_buckets_cold_cache_matches_per_bucket_loads() {
                 name: name.to_string(),
                 created_at: "2026-06-07T00:00:00.000Z".to_string(),
                 versioning,
-                cors_rules: None,
                 owner_id: owner_id.to_string(),
                 owner_display_name: owner_name.to_string(),
                 acl: Some(maxio::iam::Acl::private(owner_id, owner_name)),
@@ -1610,7 +1606,6 @@ async fn test_lifecycle_sweep_keeps_absent_object_under_marker() {
             name: "lc-marker-bucket".to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: true,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -1716,7 +1711,6 @@ async fn test_batch_rollback_keeps_read_cache_consistent() {
             name: "rollback-bucket".to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: true,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -1862,7 +1856,6 @@ async fn create_lifecycle_test_bucket(
             name: name.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(

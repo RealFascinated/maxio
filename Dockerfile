@@ -30,7 +30,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   && rm -rf src
 
 COPY src ./src
-COPY tests ./tests
 COPY ui ./ui
 
 RUN cd ui && bun run build

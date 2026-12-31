@@ -84,7 +84,6 @@ async fn fixture(writeback: bool) -> Fixture {
             name: BUCKET.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: false,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(
@@ -180,7 +179,6 @@ async fn lost_batch_marker_reply_writes_one_marker_per_key() {
                 name: VERSIONED_BUCKET.to_string(),
                 created_at: "2026-06-07T00:00:00.000Z".to_string(),
                 versioning: true,
-                cors_rules: None,
                 owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
                 owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
                 acl: Some(maxio::iam::Acl::private(
@@ -753,7 +751,6 @@ async fn part_uploaded_after_a_restart_keeps_earlier_parts_listed() {
             name: BUCKET.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: false,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: None,

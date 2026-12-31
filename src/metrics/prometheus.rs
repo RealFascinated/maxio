@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use prometheus::{
     CounterVec, Encoder, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
+    register_counter_vec_with_registry, register_gauge_vec_with_registry,
+    register_gauge_with_registry, register_histogram_vec_with_registry,
 };
 
 use crate::stats::BucketStatsCache;
@@ -43,156 +45,160 @@ impl PrometheusMetrics {
             let _ = registry.register(Box::new(pc));
         }
 
-        let http_requests_total = CounterVec::new(
+        let http_requests_total = register_counter_vec_with_registry!(
             Opts::new("maxio_http_requests_total", "Total HTTP requests"),
             &["method", "route", "status"],
+            registry
         )?;
-        registry.register(Box::new(http_requests_total.clone()))?;
 
-        let http_duration = HistogramVec::new(
+        let http_duration = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "maxio_http_request_duration_seconds",
                 "HTTP request duration in seconds",
             )
             .buckets(vec![0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 10.0]),
             &["method", "route"],
+            registry
         )?;
-        registry.register(Box::new(http_duration.clone()))?;
 
-        let storage_duration = HistogramVec::new(
+        let storage_duration = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "maxio_storage_operation_duration_seconds",
                 "Storage operation duration in seconds",
             )
             .buckets(vec![0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0]),
             &["operation"],
+            registry
         )?;
-        registry.register(Box::new(storage_duration.clone()))?;
 
-        let metadata_duration = HistogramVec::new(
+        let metadata_duration = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "maxio_metadata_operation_duration_seconds",
                 "Postgres metadata operation duration in seconds",
             )
             .buckets(vec![0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 30.0]),
             &["operation"],
+            registry
         )?;
-        registry.register(Box::new(metadata_duration.clone()))?;
 
-        let uptime = prometheus::Gauge::new("maxio_uptime_seconds", "Server uptime in seconds")?;
-        registry.register(Box::new(uptime.clone()))?;
-
-        let process_cpu_usage = prometheus::Gauge::new(
-            "maxio_process_cpu_usage_ratio",
-            "Process CPU usage as a fraction of total machine capacity (0-1)",
+        let uptime = register_gauge_with_registry!(
+            Opts::new("maxio_uptime_seconds", "Server uptime in seconds"),
+            registry
         )?;
-        registry.register(Box::new(process_cpu_usage.clone()))?;
 
-        let cache_hits = CounterVec::new(
+        let process_cpu_usage = register_gauge_with_registry!(
+            Opts::new(
+                "maxio_process_cpu_usage_ratio",
+                "Process CPU usage as a fraction of total machine capacity (0-1)",
+            ),
+            registry
+        )?;
+
+        let cache_hits = register_counter_vec_with_registry!(
             Opts::new("maxio_cache_hits_total", "Cache hits"),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_hits.clone()))?;
 
-        let cache_misses = CounterVec::new(
+        let cache_misses = register_counter_vec_with_registry!(
             Opts::new("maxio_cache_misses_total", "Cache misses"),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_misses.clone()))?;
 
-        let cache_evictions = CounterVec::new(
+        let cache_evictions = register_counter_vec_with_registry!(
             Opts::new(
                 "maxio_cache_evictions_total",
                 "LRU evictions when a cache is at capacity",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_evictions.clone()))?;
 
-        let cache_flush_total = CounterVec::new(
+        let cache_flush_total = register_counter_vec_with_registry!(
             Opts::new("maxio_cache_flush_total", "Writeback flush runs"),
             &["cache", "result"],
+            registry
         )?;
-        registry.register(Box::new(cache_flush_total.clone()))?;
 
-        let cache_flush_bytes = CounterVec::new(
+        let cache_flush_bytes = register_counter_vec_with_registry!(
             Opts::new(
                 "maxio_cache_flush_bytes_total",
                 "Bytes flushed from cache to data directory",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_flush_bytes.clone()))?;
 
-        let cache_flush_duration = HistogramVec::new(
+        let cache_flush_duration = register_histogram_vec_with_registry!(
             HistogramOpts::new(
                 "maxio_cache_flush_duration_seconds",
                 "Writeback flush duration in seconds",
             )
             .buckets(vec![0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0]),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_flush_duration.clone()))?;
 
-        let cache_size_bytes = GaugeVec::new(
+        let cache_size_bytes = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_size_bytes",
                 "Current tracked cache size in bytes",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_size_bytes.clone()))?;
 
-        let cache_entries = GaugeVec::new(
+        let cache_entries = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_entries",
                 "Number of entries tracked in the cache",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_entries.clone()))?;
 
-        let cache_dirty_objects = GaugeVec::new(
+        let cache_dirty_objects = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_dirty_objects",
                 "Dirty objects awaiting writeback flush",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_dirty_objects.clone()))?;
 
-        let cache_dirty_bytes = GaugeVec::new(
+        let cache_dirty_bytes = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_dirty_bytes",
                 "Bytes in dirty objects awaiting writeback flush",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_dirty_bytes.clone()))?;
 
-        let cache_max_size_bytes = GaugeVec::new(
+        let cache_max_size_bytes = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_max_size_bytes",
                 "Configured maximum cache size in bytes",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_max_size_bytes.clone()))?;
 
-        let cache_writeback_halted = GaugeVec::new(
+        let cache_writeback_halted = register_gauge_vec_with_registry!(
             Opts::new(
                 "maxio_cache_writeback_halted",
                 "1 when writeback is halted due to flush failures",
             ),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_writeback_halted.clone()))?;
 
-        let cache_enabled = GaugeVec::new(
+        let cache_enabled = register_gauge_vec_with_registry!(
             Opts::new("maxio_cache_enabled", "1 when the cache is active"),
             &["cache"],
+            registry
         )?;
-        registry.register(Box::new(cache_enabled.clone()))?;
 
         Ok(Self {
             registry,
@@ -347,36 +353,36 @@ impl PrometheusMetrics {
         let bucket_data = stats.get_all();
         if !bucket_data.is_empty() {
             let tmp = Registry::new();
-            let obj_gauge = GaugeVec::new(
+            let obj_gauge = register_gauge_vec_with_registry!(
                 Opts::new("maxio_bucket_objects_total", "Number of objects per bucket"),
                 &["bucket"],
+                tmp
             )
             .unwrap();
-            let size_gauge = GaugeVec::new(
+            let size_gauge = register_gauge_vec_with_registry!(
                 Opts::new("maxio_bucket_size_bytes", "Total size in bytes per bucket"),
                 &["bucket"],
+                tmp
             )
             .unwrap();
-            let stored_gauge = GaugeVec::new(
+            let stored_gauge = register_gauge_vec_with_registry!(
                 Opts::new(
                     "maxio_bucket_stored_bytes",
                     "Bytes on disk per bucket after compression",
                 ),
                 &["bucket"],
+                tmp
             )
             .unwrap();
-            let saved_gauge = GaugeVec::new(
+            let saved_gauge = register_gauge_vec_with_registry!(
                 Opts::new(
                     "maxio_bucket_compression_saved_bytes",
                     "Bytes saved by compression per bucket",
                 ),
                 &["bucket"],
+                tmp
             )
             .unwrap();
-            let _ = tmp.register(Box::new(stored_gauge.clone()));
-            let _ = tmp.register(Box::new(saved_gauge.clone()));
-            let _ = tmp.register(Box::new(obj_gauge.clone()));
-            let _ = tmp.register(Box::new(size_gauge.clone()));
 
             for stat in &bucket_data {
                 obj_gauge

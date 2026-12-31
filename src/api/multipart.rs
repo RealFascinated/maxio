@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 
 use crate::api::authz::{check_bucket_access, check_object_access};
@@ -184,10 +184,7 @@ pub async fn abort_multipart_upload(
         .await
         .map_err(map_storage_err)?;
 
-    Ok(Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(Body::empty())
-        .unwrap())
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 pub async fn list_parts(

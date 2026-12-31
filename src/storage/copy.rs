@@ -144,10 +144,10 @@ impl ObjectStorage {
             return Ok(None);
         }
         let compressed_size = stored_compressed.then_some(stored_len);
-        let temp_path = temp_payload_path(self.blobs.write_buckets_dir()?, destination_bucket);
+        let temp_path = temp_payload_path(self.blobs.write_buckets_dir(), destination_bucket);
         let final_path = self
             .blobs
-            .object_write_path(destination_bucket, destination_key)?;
+            .object_write_path(destination_bucket, destination_key);
 
         let source_file = stored_file.into_std().await;
         let copy_temp_path = temp_path.clone();

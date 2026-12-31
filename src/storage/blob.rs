@@ -191,13 +191,13 @@ impl BlobStorage {
             .unwrap_or(&self.buckets_dir)
     }
 
-    pub(crate) fn write_buckets_dir(&self) -> Result<&Path, StorageError> {
+    pub(crate) fn write_buckets_dir(&self) -> &Path {
         if let Some(cache) = &self.cache {
             if cache.writeback() {
-                return Ok(cache.buckets_dir());
+                return cache.buckets_dir();
             }
         }
-        Ok(&self.buckets_dir)
+        &self.buckets_dir
     }
 
     /// Pins the key's cache entry for a publish, when a cache is configured. Hold the guard until
@@ -412,7 +412,7 @@ impl BlobStorage {
         compression: Compression,
         declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
-        let write_base = self.write_buckets_dir()?;
+        let write_base = self.write_buckets_dir();
         let obj_path = object_path_in(write_base, bucket, key);
         let write_path = temp_payload_path(write_base, bucket);
 
@@ -489,7 +489,7 @@ impl BlobStorage {
         declared: &DeclaredDigests,
     ) -> Result<WrittenPayload, StorageError> {
         let size = data.len() as u64;
-        let started = crate::perf::start();
+        let started = Instant::now();
         let (etag, checksum_algorithm, checksum_value) =
             digest_flat_write(&data, checksum, declared)?;
 
@@ -613,8 +613,8 @@ impl BlobStorage {
     }
 
     /// Where a current object's payload is written (the cache dir when write-back is on).
-    pub fn object_write_path(&self, bucket: &str, key: &str) -> Result<PathBuf, StorageError> {
-        Ok(object_path_in(self.write_buckets_dir()?, bucket, key))
+    pub fn object_write_path(&self, bucket: &str, key: &str) -> PathBuf {
+        object_path_in(self.write_buckets_dir(), bucket, key)
     }
 
     /// Streams `source` (`plain_size` bytes) through the LZ4 encoder into a temp file in the
@@ -661,10 +661,6 @@ impl BlobStorage {
             tmp_path,
             stored_size,
         }))
-    }
-
-    pub async fn remove_published_payload(path: &Path) -> Result<(), StorageError> {
-        remove_file_if_exists(path).await
     }
 
     /// Opens the current object's bytes. `versioned` is true when the bucket is not Unversioned,
@@ -911,8 +907,8 @@ impl BlobStorage {
 
     /// A fresh path for an object's previous payload. It sits beside the object's write path so
     /// the swap that keeps it stays on one filesystem.
-    pub fn new_object_backup_path(&self, bucket: &str) -> Result<PathBuf, StorageError> {
-        Ok(temp_payload_path(self.write_buckets_dir()?, bucket))
+    pub fn new_object_backup_path(&self, bucket: &str) -> PathBuf {
+        temp_payload_path(self.write_buckets_dir(), bucket)
     }
 
     pub async fn assemble_multipart_temp(
@@ -923,13 +919,25 @@ impl BlobStorage {
         parts: &[PartMeta],
         compression: Compression,
     ) -> Result<WrittenPayload, StorageError> {
-        let write_base = self.write_buckets_dir()?;
+        let write_base = self.write_buckets_dir();
         let obj_path = object_path_in(write_base, bucket, key);
         let tmp_obj_path = temp_payload_path(write_base, bucket);
         let mut tmp_obj_guard = TempPathGuard::new(tmp_obj_path.clone());
 
+        let mut etag_hasher = EtagMd5::new();
+        for part in parts {
+            let raw_md5 = hex::decode(part.etag.trim_matches('"'))
+                .map_err(|_| StorageError::InvalidKey("invalid part etag".into()))?;
+            etag_hasher.update(&raw_md5);
+        }
+        let etag = format!(
+            "\"{}-{}\"",
+            hex::encode(etag_hasher.finalize()),
+            parts.len()
+        );
+
         let mut compressed_size = None;
-        let (total_size, etag) = if parts.len() == 1 && compression == Compression::None {
+        let total_size = if parts.len() == 1 && compression == Compression::None {
             let part = &parts[0];
             let part_path = self.part_path(bucket, upload_id, part.part_number);
             let source_path = part_path.as_path();
@@ -944,12 +952,7 @@ impl BlobStorage {
                     .await
                     .map_err(StorageError::Io)?;
             }
-            let raw_md5 = hex::decode(part.etag.trim_matches('"'))
-                .map_err(|_| StorageError::InvalidKey("invalid part etag".into()))?;
-            let mut etag_hasher = EtagMd5::new();
-            etag_hasher.update(&raw_md5);
-            let etag = format!("\"{}-1\"", hex::encode(etag_hasher.finalize()));
-            (part.size, etag)
+            part.size
         } else {
             let out =
                 retry_after_creating_uploads_dir(&tmp_obj_path, |path| fs::File::create(path))
@@ -957,7 +960,6 @@ impl BlobStorage {
             let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, out);
             let mut encoder = PayloadEncoder::new(compression);
             let mut total_size = 0u64;
-            let mut etag_hasher = EtagMd5::new();
             let mut buf = vec![0u8; IO_BUFFER_SIZE];
 
             for part in parts {
@@ -966,19 +968,10 @@ impl BlobStorage {
                 let mut part_stream = BufReader::with_capacity(IO_BUFFER_SIZE, part_file);
                 total_size +=
                     stream_to_writer(&mut part_stream, &mut writer, &mut encoder, &mut buf).await?;
-
-                let raw_md5 = hex::decode(part.etag.trim_matches('"'))
-                    .map_err(|_| StorageError::InvalidKey("invalid part etag".into()))?;
-                etag_hasher.update(&raw_md5);
             }
             compressed_size = encoder.finish(&mut writer).await?;
             writer.flush().await?;
-            let etag = format!(
-                "\"{}-{}\"",
-                hex::encode(etag_hasher.finalize()),
-                parts.len()
-            );
-            (total_size, etag)
+            total_size
         };
 
         tmp_obj_guard.disarm();

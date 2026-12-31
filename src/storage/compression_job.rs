@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Objects smaller than this are never rewritten (see `compression::MIN_COMPRESS_SIZE`).
+/// Objects smaller than this are never rewritten: LZ4 framing overhead leaves little to save
+/// on tiny payloads, so a rewrite would cost I/O for almost no gain.
 pub const MIN_REWRITE_SIZE: i64 = 1024;
 
 /// The job first rewrites current objects, then every stored version.
@@ -155,10 +156,10 @@ impl ObjectStorage {
                 .await?;
             (meta, source)
         };
-        let final_path = self.blobs.object_write_path(bucket, key)?;
+        let final_path = self.blobs.object_write_path(bucket, key);
         let temp = match self
             .blobs
-            .compress_to_temp(bucket, self.blobs.write_buckets_dir()?, source, meta.size)
+            .compress_to_temp(bucket, self.blobs.write_buckets_dir(), source, meta.size)
             .await
         {
             Ok(Some(temp)) => temp,

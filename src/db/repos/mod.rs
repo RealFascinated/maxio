@@ -44,7 +44,7 @@ pub(crate) type AclGrantRow = (
 pub(crate) async fn get_conn(
     pool: &DbPool,
 ) -> Result<impl std::ops::DerefMut<Target = AsyncPgConnection> + Send, StorageError> {
-    let started = crate::perf::start();
+    let started = std::time::Instant::now();
     let conn = pool
         .get()
         .await
@@ -71,10 +71,6 @@ pub(crate) fn format_ts(dt: DateTime<Utc>) -> String {
 pub(crate) fn parse_ts(s: &str) -> Result<DateTime<Utc>, StorageError> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
-        .or_else(|_| {
-            chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.3fZ")
-                .map(|ndt| ndt.and_utc())
-        })
         .map_err(|e| db_err(e))
 }
 

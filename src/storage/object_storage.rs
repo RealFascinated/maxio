@@ -391,7 +391,7 @@ impl ObjectStorage {
         written: super::blob::WrittenPayload,
         put_ctx: PutBucketContext,
     ) -> Result<PutResult, StorageError> {
-        let backup_path = self.blobs.new_object_backup_path(bucket)?;
+        let backup_path = self.blobs.new_object_backup_path(bucket);
         let size = written.compressed_size.unwrap_or(written.size);
         let blobs = Arc::clone(&self.blobs);
         let meta = Arc::clone(&self.meta);
@@ -438,7 +438,7 @@ impl ObjectStorage {
                 }
 
                 blobs.discard_cached_object(&bucket_owned, &key_owned).await;
-                let started = crate::perf::start();
+                let started = std::time::Instant::now();
                 let published = match publish_file_over_previous(
                     payload,
                     written.final_path.clone(),
