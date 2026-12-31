@@ -198,9 +198,12 @@ pub async fn get_object_handler(
     }
 
     let presign = if matches!(op, ObjectGetOp::Presign { .. }) {
-        let Some((access_key, secret_key)) = session_signing_credentials(&state, &session).await
-        else {
-            return ConsoleError::Unauthorized("Not authenticated".into()).into_response();
+        let (access_key, secret_key) = match session_signing_credentials(&state, &session).await {
+            Ok(Some(credentials)) => credentials,
+            Ok(None) => {
+                return ConsoleError::Unauthorized("Not authenticated".into()).into_response();
+            }
+            Err(error) => return ConsoleError::Storage(error).into_response(),
         };
         Some(PresignContext {
             headers: &headers,

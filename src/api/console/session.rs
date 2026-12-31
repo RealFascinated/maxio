@@ -9,6 +9,7 @@ use sha2::Sha256;
 use crate::auth::signature_v4;
 use crate::iam::types::KeyStatus;
 use crate::server::AppState;
+use crate::storage::StorageError;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -54,8 +55,18 @@ impl LoginRateLimiter {
         }
     }
 
+    /// Removes the attempt that `check_and_increment` counted for `ip`, for a login that failed
+    /// on a server error rather than on its credentials.
+    pub fn refund_attempt(&self, ip: &str) {
+        if let Some(bucket) = self.buckets.lock().unwrap().get_mut(ip) {
+            bucket.count = bucket.count.saturating_sub(1);
+        }
+    }
+
     /// Returns `Some(retry_after_secs)` if the IP is rate-limited, `None` if allowed.
     /// Increments the counter on every call (success and failure both count).
+    /// Callers that fail for a reason other than the password undo the increment with
+    /// `refund_attempt`.
     pub fn check_and_increment(&self, ip: &str) -> Option<u64> {
         let mut map = self.buckets.lock().unwrap();
         let now = Instant::now();
@@ -126,62 +137,68 @@ fn verify_token(token: &str, secret_key: &str) -> Option<String> {
 }
 
 /// Resolves a session cookie value to its live session: the token must verify, not be revoked,
-/// and still map to an active access key.
-pub(crate) async fn resolve_session(token: &str, state: &AppState) -> Option<ConsoleSession> {
+/// and still map to an active access key. `Err` means the key could not be looked up, which must
+/// not be reported as signed out.
+pub(crate) async fn resolve_session(
+    token: &str,
+    state: &AppState,
+) -> Result<Option<ConsoleSession>, StorageError> {
     if state.revoked_sessions.is_revoked(token) {
-        return None;
+        return Ok(None);
     }
-    let access_key_id = verify_token(token, &state.config.secret_key)?;
+    let Some(access_key_id) = verify_token(token, &state.config.secret_key) else {
+        return Ok(None);
+    };
     session_from_access_key(state, &access_key_id).await
 }
 
 pub(crate) async fn session_from_access_key(
     state: &AppState,
     access_key_id: &str,
-) -> Option<ConsoleSession> {
+) -> Result<Option<ConsoleSession>, StorageError> {
     if signature_v4::constant_time_eq(access_key_id.as_bytes(), state.config.access_key.as_bytes())
     {
-        return Some(ConsoleSession::root(state.config.access_key.clone()));
+        return Ok(Some(ConsoleSession::root(state.config.access_key.clone())));
     }
 
-    let (user, key) = state
-        .user_store
-        .lookup_by_access_key(access_key_id)
-        .await
-        .ok()??;
+    let Some((user, key)) = state.user_store.lookup_by_access_key(access_key_id).await? else {
+        return Ok(None);
+    };
     if key.status != KeyStatus::Active {
-        return None;
+        return Ok(None);
     }
 
-    Some(ConsoleSession {
+    Ok(Some(ConsoleSession {
         username: user.username,
         is_root: false,
         user_id: user.user_id,
         access_key_id: access_key_id.to_string(),
-    })
+    }))
 }
 
 pub(crate) async fn session_signing_credentials(
     state: &AppState,
     session: &ConsoleSession,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, StorageError> {
     if session.is_root {
-        return Some((
+        return Ok(Some((
             state.config.access_key.clone(),
             state.config.secret_key.clone(),
-        ));
+        )));
     }
 
-    let (_, key) = state
+    let Some((_, key)) = state
         .user_store
         .lookup_by_access_key(&session.access_key_id)
-        .await
-        .ok()??;
+        .await?
+    else {
+        return Ok(None);
+    };
     if key.status != KeyStatus::Active {
-        return None;
+        return Ok(None);
     }
 
-    Some((key.access_key_id, key.secret_access_key))
+    Ok(Some((key.access_key_id, key.secret_access_key)))
 }
 
 #[derive(Clone, Debug)]

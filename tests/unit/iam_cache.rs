@@ -69,16 +69,20 @@ impl IamStore for GatedStore {
     ) -> Result<Option<(IamUser, AccessKey)>, StorageError> {
         unimplemented!()
     }
-    async fn lookup_by_credentials(&self, _: &str, _: &str) -> Option<IamUser> {
+    async fn lookup_by_credentials(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<IamUser>, StorageError> {
         unimplemented!()
     }
-    async fn list_users(&self) -> Vec<IamUser> {
+    async fn list_users(&self) -> Result<Vec<IamUser>, StorageError> {
         unimplemented!()
     }
-    async fn get_managed_policy(&self, _: &str) -> Option<ManagedPolicy> {
+    async fn get_managed_policy(&self, _: &str) -> Result<Option<ManagedPolicy>, StorageError> {
         unimplemented!()
     }
-    async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
+    async fn list_managed_policies(&self) -> Result<Vec<ManagedPolicy>, StorageError> {
         unimplemented!()
     }
     async fn create_user(&self, _: &str) -> Result<IamUser, String> {
@@ -325,13 +329,17 @@ impl IamStore for KeyStore {
         })
     }
 
-    async fn lookup_by_credentials(&self, _: &str, _: &str) -> Option<IamUser> {
+    async fn lookup_by_credentials(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<IamUser>, StorageError> {
         unimplemented!()
     }
     async fn get_user(&self, _: &str) -> Result<Option<IamUser>, StorageError> {
         unimplemented!()
     }
-    async fn list_users(&self) -> Vec<IamUser> {
+    async fn list_users(&self) -> Result<Vec<IamUser>, StorageError> {
         unimplemented!()
     }
     async fn effective_policies(
@@ -340,10 +348,10 @@ impl IamStore for KeyStore {
     ) -> Result<Arc<Vec<PolicyDocument>>, StorageError> {
         unimplemented!()
     }
-    async fn get_managed_policy(&self, _: &str) -> Option<ManagedPolicy> {
+    async fn get_managed_policy(&self, _: &str) -> Result<Option<ManagedPolicy>, StorageError> {
         unimplemented!()
     }
-    async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
+    async fn list_managed_policies(&self) -> Result<Vec<ManagedPolicy>, StorageError> {
         unimplemented!()
     }
     async fn create_user(&self, _: &str) -> Result<IamUser, String> {
