@@ -12,7 +12,7 @@ use tokio_util::task::TaskTracker;
 
 use super::ObjectSideRows;
 use super::blob::{
-    BlobStorage, TempPathGuard, canonical_key, is_canonical_key, key_segments,
+    BlobStorage, TempPathGuard, TempSweepScope, canonical_key, is_canonical_key, key_segments,
     publish_file_over_previous, validate_key, validate_new_key, validate_upload_id,
     verify_folder_marker_body,
 };
@@ -2725,7 +2725,11 @@ impl Storage for ObjectStorage {
         }
     }
 
-    async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64) {
+    async fn housekeeping_sweep(
+        &self,
+        stale_after: chrono::Duration,
+        temp_scope: TempSweepScope,
+    ) -> (u64, u64) {
         let stale_before = chrono::Utc::now() - stale_after;
         let stale_uploads = self
             .meta
@@ -2775,7 +2779,7 @@ impl Storage for ObjectStorage {
                 uploads_removed += 1;
             }
         }
-        let temp_removed = self.blobs.housekeeping_temp_sweep().await;
+        let temp_removed = self.blobs.housekeeping_temp_sweep(temp_scope).await;
         (uploads_removed, temp_removed)
     }
 

@@ -37,6 +37,19 @@ fn parse_object_date(iso: &str) -> Option<chrono::DateTime<chrono::FixedOffset>>
     chrono::DateTime::parse_from_rfc3339(iso).ok()
 }
 
+/// True when the request carries any header `check_conditions` reads. Lets a GET skip the metadata
+/// lookup it needs for them when there are none.
+pub fn has_conditional_headers(headers: &HeaderMap) -> bool {
+    [
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
 /// Evaluate conditional request headers against object metadata, following
 /// S3/RFC 7232 precedence rules. Returns Some(result) if the request should
 /// be short-circuited, or None if it should proceed normally.

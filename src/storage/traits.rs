@@ -298,7 +298,11 @@ pub trait Storage: Send + Sync {
     ) -> Result<crate::db::repos::VersionsPage, StorageError>;
 
     // Housekeeping
-    async fn housekeeping_sweep(&self, stale_after: chrono::Duration) -> (u64, u64);
+    async fn housekeeping_sweep(
+        &self,
+        stale_after: chrono::Duration,
+        temp_scope: crate::storage::blob::TempSweepScope,
+    ) -> (u64, u64);
     /// Waits up to `timeout` for detached write tasks. Call after requests have stopped.
     async fn drain_publish_tasks(&self, timeout: std::time::Duration);
     async fn lifecycle_sweep(&self) -> Result<(u64, u64), StorageError>;

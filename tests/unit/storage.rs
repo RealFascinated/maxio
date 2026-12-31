@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime};
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
 use maxio::storage::blob::{
-    BlobStorage, IO_BUFFER_SIZE, PublishedFile, TempPathGuard, publish_file_over_previous,
-    stream_to_writer,
+    BlobStorage, IO_BUFFER_SIZE, PublishedFile, TempPathGuard, TempSweepScope,
+    publish_file_over_previous, stream_to_writer,
 };
 use maxio::storage::cache::{CacheLayer, PayloadRows, decode_index, encode_index};
 use maxio::storage::compression::{Compression, PayloadEncoder};
@@ -1847,7 +1847,9 @@ async fn blob_sweep_keeps_fresh_bucket_root_temp() {
     let temp_path = bucket_dir.join(".maxio-tmp-in-flight");
     tokio::fs::write(&temp_path, b"partial").await.unwrap();
 
-    let removed = blobs.housekeeping_temp_sweep().await;
+    let removed = blobs
+        .housekeeping_temp_sweep(TempSweepScope::BucketRootsAndUploads)
+        .await;
 
     assert_eq!(removed, 0);
     assert!(
@@ -1869,11 +1871,69 @@ async fn blob_sweep_removes_old_bucket_root_temp() {
 
     // A threshold after the write makes the temp look older than the sweep's minimum age.
     let removed = blobs
-        .housekeeping_temp_sweep_before(SystemTime::now() + Duration::from_secs(60))
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::BucketRootsAndUploads,
+            SystemTime::now() + Duration::from_secs(60),
+        )
         .await;
 
     assert_eq!(removed, 1);
     assert!(!tokio::fs::try_exists(&temp_path).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_periodic_sweep_leaves_bucket_roots_unswept() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    let uploads_dir = bucket_dir.join(".uploads");
+    tokio::fs::create_dir_all(&uploads_dir).await.unwrap();
+    let root_temp = bucket_dir.join(".maxio-tmp-root-leftover");
+    let uploads_temp = uploads_dir.join(".maxio-tmp-upload-leftover");
+    tokio::fs::write(&root_temp, b"partial").await.unwrap();
+    tokio::fs::write(&uploads_temp, b"partial").await.unwrap();
+
+    let removed = blobs
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::UploadsOnly,
+            SystemTime::now() + Duration::from_secs(60),
+        )
+        .await;
+
+    assert_eq!(removed, 1);
+    assert!(
+        tokio::fs::try_exists(&root_temp).await.unwrap(),
+        "the hourly sweep must not list bucket roots"
+    );
+    assert!(!tokio::fs::try_exists(&uploads_temp).await.unwrap());
+}
+
+#[tokio::test]
+async fn blob_startup_sweep_removes_bucket_root_and_uploads_temps() {
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    let uploads_dir = bucket_dir.join(".uploads");
+    tokio::fs::create_dir_all(&uploads_dir).await.unwrap();
+    let root_temp = bucket_dir.join(".maxio-tmp-root-leftover");
+    let uploads_temp = uploads_dir.join(".maxio-tmp-upload-leftover");
+    tokio::fs::write(&root_temp, b"partial").await.unwrap();
+    tokio::fs::write(&uploads_temp, b"partial").await.unwrap();
+
+    let removed = blobs
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::BucketRootsAndUploads,
+            SystemTime::now() + Duration::from_secs(60),
+        )
+        .await;
+
+    assert_eq!(removed, 2);
+    assert!(!tokio::fs::try_exists(&root_temp).await.unwrap());
+    assert!(!tokio::fs::try_exists(&uploads_temp).await.unwrap());
 }
 
 #[tokio::test]
@@ -1899,13 +1959,18 @@ async fn blob_nested_key_crash_leftover_is_swept_once_old() {
     let temp_path = written.tmp_path;
     assert!(tokio::fs::try_exists(&temp_path).await.unwrap());
 
-    assert_eq!(blobs.housekeeping_temp_sweep().await, 0);
+    assert_eq!(
+        blobs
+            .housekeeping_temp_sweep(TempSweepScope::UploadsOnly)
+            .await,
+        0
+    );
     assert!(tokio::fs::try_exists(&temp_path).await.unwrap());
 
     let threshold_after_write = SystemTime::now() + Duration::from_secs(60);
     assert_eq!(
         blobs
-            .housekeeping_temp_sweep_before(threshold_after_write)
+            .housekeeping_temp_sweep_before(TempSweepScope::UploadsOnly, threshold_after_write)
             .await,
         1
     );
@@ -1948,7 +2013,12 @@ async fn blob_fresh_multipart_temp_survives_sweep_and_publishes() {
         .await
         .unwrap();
 
-    assert_eq!(blobs.housekeeping_temp_sweep().await, 0);
+    assert_eq!(
+        blobs
+            .housekeeping_temp_sweep(TempSweepScope::UploadsOnly)
+            .await,
+        0
+    );
     assert!(tokio::fs::try_exists(&written.tmp_path).await.unwrap());
 
     BlobStorage::publish_temp_payload(&written.tmp_path, &written.final_path)
@@ -2154,7 +2224,12 @@ async fn publish_keeps_swapped_out_file_past_temp_sweep() {
     .await
     .unwrap();
 
-    assert_eq!(blobs.housekeeping_temp_sweep().await, 0);
+    assert_eq!(
+        blobs
+            .housekeeping_temp_sweep(TempSweepScope::BucketRootsAndUploads)
+            .await,
+        0
+    );
     // Dropping the uncommitted publish restores the previous bytes, which proves they survived.
     drop(published);
     assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"old");
