@@ -885,6 +885,11 @@ impl CacheLayer {
         {
             return Ok(false);
         }
+        // A delete removes the cache file before the data file, so installing the copy after that
+        // would bring the deleted object's bytes back.
+        if !self.object_path(bucket, key).try_exists()? {
+            return Ok(false);
+        }
         stamp_mtime(temp_path, cache_meta.modified()?)?;
         let size = cache_meta.len();
         let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1564,6 +1569,45 @@ mod tests {
 
         assert!(!installed);
         assert!(!cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn flush_skips_copy_whose_cache_file_was_deleted_by_a_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = Arc::new(
+            CacheLayer::new(
+                root.path().join("cache").to_str().unwrap(),
+                root.path().join("data"),
+                1 << 20,
+                true,
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap(),
+        );
+        let cache_path = layer.object_path("bucket", "key");
+        write_file(&cache_path, b"new bytes").await;
+        layer.mark_dirty("bucket", "key", 9).await;
+        let pin_sequence = layer.flush_pin_sequence("bucket", "key").unwrap();
+        let cache_meta = std::fs::metadata(&cache_path).unwrap();
+        let temp_path = layer.buckets_dir().join("bucket/.uploads/flushed");
+        write_file(&temp_path, b"new bytes").await;
+
+        fs::remove_file(&cache_path).await.unwrap();
+        let data_path = root.path().join("data/bucket/key");
+        let installed = layer
+            .install_flushed_copy(
+                "bucket",
+                "key",
+                &temp_path,
+                &data_path,
+                &cache_meta,
+                pin_sequence,
+            )
+            .unwrap();
+
+        assert!(!installed);
+        assert!(!data_path.exists());
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::OwnedRwLockWriteGuard;
 use tokio_util::task::TaskTracker;
 
 pub const IO_BUFFER_SIZE: usize = 256 * 1024;
@@ -27,6 +28,9 @@ pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
     cache: Option<Arc<CacheLayer>>,
     metrics: Option<Arc<MetricsRegistry>>,
+    /// Test seam: the detached data-dir removal waits for a permit from this semaphore.
+    #[cfg(test)]
+    unlink_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A compressed copy of an existing payload, waiting to be swapped in.
@@ -157,11 +161,19 @@ impl BlobStorage {
             buckets_dir,
             cache: None,
             metrics: None,
+            #[cfg(test)]
+            unlink_gate: None,
         })
     }
 
     pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
         self.metrics = Some(metrics);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unlink_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+        self.unlink_gate = Some(gate);
         self
     }
 
@@ -717,38 +729,66 @@ impl BlobStorage {
         Ok(Box::pin(BufReader::with_capacity(IO_BUFFER_SIZE, limited)))
     }
 
+    /// Removes the key's current file and cache entry, waiting for the data-dir removal. Callers
+    /// that hold the key lock by borrow use this; a delete that returns early uses
+    /// `unlink_object_in_background`.
     pub async fn unlink_object(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        self.remove_cache_entry(bucket, key).await;
         let obj_path = self.object_path(bucket, key);
-        let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
-
-        if let Some(cache) = &self.cache {
-            cache.remove_entry(bucket, key).await;
-            let cache_path = cache.object_path(bucket, key);
-            let _ = remove_file_if_exists(&cache_path).await;
-            let cache_bucket_dir = cache.buckets_dir().join(bucket);
-            if let Some(cache_parent) = cache_path.parent() {
-                remove_emptied_ancestors(
-                    HashSet::from([cache_parent.to_path_buf()]),
-                    &cache_bucket_dir,
-                )
-                .await;
-            }
-        }
-
-        if writeback {
-            self.record_drive_write();
-            let bucket_dir = self.buckets_dir.join(bucket);
-            tokio::spawn(async move {
-                let _ = remove_file_if_exists(&obj_path).await;
-                remove_empty_parents(&obj_path, &bucket_dir).await;
-            });
-            return Ok(());
-        }
-
         remove_file_if_exists(&obj_path).await?;
         self.record_drive_write();
         remove_empty_parents(&obj_path, &self.buckets_dir.join(bucket)).await;
         Ok(())
+    }
+
+    /// Removes the key's current file, returning before a write-back removal finishes. That removal
+    /// shares `key_guard`, so the key stays locked until its data-dir file is gone: a re-upload
+    /// flushed before the removal would otherwise lose its new copy to the old file's unlink.
+    pub async fn unlink_object_in_background(
+        &self,
+        bucket: &str,
+        key: &str,
+        key_guard: Arc<OwnedRwLockWriteGuard<()>>,
+    ) -> Result<(), StorageError> {
+        let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
+        if !writeback {
+            return self.unlink_object(bucket, key).await;
+        }
+
+        self.remove_cache_entry(bucket, key).await;
+        let obj_path = self.object_path(bucket, key);
+        self.record_drive_write();
+        let bucket_dir = self.buckets_dir.join(bucket);
+        #[cfg(test)]
+        let gate = self.unlink_gate.clone();
+        tokio::spawn(async move {
+            let _key_guard = key_guard;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+            let _ = remove_file_if_exists(&obj_path).await;
+            remove_empty_parents(&obj_path, &bucket_dir).await;
+        });
+        Ok(())
+    }
+
+    /// Drops the key's cache entry and cache file, then the cache folders they emptied.
+    async fn remove_cache_entry(&self, bucket: &str, key: &str) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        cache.remove_entry(bucket, key).await;
+        let cache_path = cache.object_path(bucket, key);
+        let _ = remove_file_if_exists(&cache_path).await;
+        let cache_bucket_dir = cache.buckets_dir().join(bucket);
+        if let Some(cache_parent) = cache_path.parent() {
+            remove_emptied_ancestors(
+                HashSet::from([cache_parent.to_path_buf()]),
+                &cache_bucket_dir,
+            )
+            .await;
+        }
     }
 
     /// Unlink many object files with bounded concurrency, then remove the folders those deletes
@@ -830,20 +870,14 @@ impl BlobStorage {
     }
 
     pub async fn remove_bucket_tree(&self, bucket: &str) -> Result<(), StorageError> {
-        let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
         if let Some(cache) = &self.cache {
             cache.purge_bucket(bucket).await;
             let cache_path = cache.buckets_dir().join(bucket);
             let _ = fs::remove_dir_all(&cache_path).await;
         }
-        let path = self.buckets_dir.join(bucket);
-        if writeback {
-            tokio::spawn(async move {
-                let _ = remove_dir_all_if_exists(&path).await;
-            });
-            return Ok(());
-        }
-        remove_dir_all_if_exists(&path).await
+        // Waited for in write-back mode too: a bucket recreated under this name could otherwise lose
+        // files flushed before the removal ran.
+        remove_dir_all_if_exists(&self.buckets_dir.join(bucket)).await
     }
 
     /// Streams a part body into a temp file and verifies its checksum. The part file itself is
