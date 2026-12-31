@@ -472,20 +472,32 @@ pub(crate) async fn row_into_meta(
     Ok(meta)
 }
 
-#[derive(Queryable, Selectable)]
+#[derive(Queryable, Selectable, QueryableByName)]
 #[diesel(table_name = objects)]
 pub(crate) struct ObjectRow {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
     pub id: Uuid,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub key: String,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub size: i64,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub etag: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub content_type: String,
+    #[diesel(sql_type = diesel::sql_types::Timestamptz)]
     pub last_modified: chrono::DateTime<Utc>,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub owner_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pub owner_display_name: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     pub version_id: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
     pub is_delete_marker: bool,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Array<diesel::sql_types::BigInt>>)]
     pub part_sizes: Option<Vec<i64>>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
     pub compressed_size: Option<i64>,
 }
 
