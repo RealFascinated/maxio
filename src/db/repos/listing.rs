@@ -1,7 +1,5 @@
 use super::console_list_sort;
 
-use std::collections::BTreeSet;
-
 use crate::db::DbContext;
 use crate::db::schema::objects;
 use crate::storage::traits::DelimitedListPage;
@@ -16,8 +14,6 @@ use super::{db_err, get_conn, resolve_bucket_id};
 
 pub use console_list_sort::{ConsoleListSort, SortOrder, is_file_cursor};
 
-pub(crate) const DELIMITED_SCAN_BATCH: usize = 200;
-
 /// Appended to a folder to form the cursor that resumes after every key the folder covers. U+10FFFF
 /// is the largest code point, so `folder + FOLDER_END` sorts after every `folder...` key in byte order.
 /// Keys added under the folder between two pages are then skipped instead of re-listing the folder.
@@ -25,6 +21,7 @@ pub const FOLDER_END: char = '\u{10FFFF}';
 
 /// Where a key-ordered batch begins: strictly after a key (a continuation token) or at a key (a
 /// seek past a folder to the first key that follows it).
+#[derive(Clone)]
 pub(super) enum KeyStart {
     After(String),
     From(String),
@@ -199,74 +196,300 @@ pub async fn count_objects_under_prefix(
     .map_err(db_err)
 }
 
-/// Reads up to `max_keys` objects in ascending key order from `start` (or the start of `prefix`),
-/// with `search` applied. Returns the objects and whether more matching keys follow them.
-pub(super) async fn list_key_batch(
-    ctx: &DbContext,
-    bucket_name: &str,
-    prefix: &str,
-    start: Option<&KeyStart>,
-    max_keys: usize,
-    search: Option<&str>,
-) -> Result<(Vec<ObjectMeta>, bool), StorageError> {
-    let mut conn = get_conn(ctx.pool()).await?;
-    let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
+/// Rows the first flat batch of a delimited page reads at most, the same cap the key scan always had.
+const FLAT_BATCH_MAX_ROWS: usize = 201;
 
-    let mut query = filter_key_prefix(
-        objects::table
-            .filter(objects::bucket_id.eq(bucket_id))
-            .into_boxed(),
-        prefix,
-    );
-    query = match start {
-        Some(KeyStart::After(marker)) => query.filter(objects::key.gt(marker.as_str())),
-        Some(KeyStart::From(lower)) => query.filter(objects::key.ge(lower.as_str())),
-        None => query,
-    };
-    if let Some(q) = search.filter(|s| !s.is_empty()) {
-        query = query.filter(key_contains(q));
-    }
-
-    let rows: Vec<ObjectRow> = query
-        .order(objects::key.asc())
-        .limit(max_keys.saturating_add(1) as i64)
-        .select(ObjectRow::as_select())
-        .load(&mut conn)
-        .await
-        .map_err(db_err)?;
-
-    let truncated = rows.len() > max_keys;
-    let metas = rows
-        .into_iter()
-        .take(max_keys)
-        .map(row_into_read_meta)
-        .collect();
-    Ok((metas, truncated))
+/// One entry of a delimited listing, in key order: a file (`object` set) or a common prefix (`object`
+/// unset). Rows from `WALK_SQL` decode into this through `(w.obj).*`, which is all NULL for a prefix.
+#[derive(QueryableByName)]
+pub(super) struct ScanEntry {
+    #[diesel(sql_type = Text)]
+    pub name: String,
+    #[diesel(embed)]
+    pub object: Option<ObjectRow>,
 }
 
-/// Where the batch after a fully read `batch` starts, or `None` when no key can follow it. When the
-/// last key is inside a folder, the folder's remaining keys are skipped by seeking to its end.
-pub(super) fn next_batch_start(
-    batch: &[ObjectMeta],
-    prefix: &str,
-    delimiter: &str,
-) -> Option<KeyStart> {
-    let last_key = &batch.last()?.key;
-    match delimited_common_prefix(last_key, prefix, delimiter) {
-        Some(folder) if folder_covers_keys(&folder, delimiter) => {
-            prefix_upper_bound(&folder).map(KeyStart::From)
+/// One delimited listing request. The statements that serve a page all read through it.
+pub(super) struct DelimitedScope<'a> {
+    pub ctx: &'a DbContext,
+    pub bucket_name: &'a str,
+    pub prefix: &'a str,
+    pub delimiter: &'a str,
+    pub search: Option<&'a str>,
+}
+
+impl DelimitedScope<'_> {
+    /// Reads up to `rows` objects from `start` in key order with one statement and turns them into
+    /// entries. Returns the entries, the rows read and whether the key range holds rows after them.
+    async fn flat_batch(
+        &self,
+        start: &KeyStart,
+        rows: usize,
+    ) -> Result<(Vec<ScanEntry>, usize, bool), StorageError> {
+        let mut conn = get_conn(self.ctx.pool()).await?;
+        let bucket_id =
+            resolve_bucket_id(self.ctx.bucket_cache(), &mut conn, self.bucket_name).await?;
+
+        let mut query = filter_key_prefix(
+            objects::table
+                .filter(objects::bucket_id.eq(bucket_id))
+                .into_boxed(),
+            self.prefix,
+        );
+        query = match start {
+            KeyStart::After(marker) => query.filter(objects::key.gt(marker.as_str())),
+            KeyStart::From(lower) => query.filter(objects::key.ge(lower.as_str())),
+        };
+        if let Some(search) = self.search.filter(|s| !s.is_empty()) {
+            query = query.filter(key_contains(search));
         }
-        _ => Some(KeyStart::After(last_key.clone())),
+
+        let fetched: Vec<ObjectRow> = query
+            .order(objects::key.asc())
+            .limit(i64::try_from(rows.saturating_add(1)).unwrap_or(i64::MAX))
+            .select(ObjectRow::as_select())
+            .load(&mut conn)
+            .await
+            .map_err(db_err)?;
+        let truncated = fetched.len() > rows;
+        let batch: Vec<ObjectRow> = fetched.into_iter().take(rows).collect();
+        let rows_read = batch.len();
+        Ok((
+            classify_flat_batch(batch, self.prefix, self.delimiter),
+            rows_read,
+            truncated,
+        ))
+    }
+
+    /// Walks up to `limit` entries from `start` in one statement: one index probe per entry, and each
+    /// covering common prefix is jumped over. `folders_only` returns common prefixes only, probing past
+    /// files without returning them.
+    pub(super) async fn walk(
+        &self,
+        start: &KeyStart,
+        limit: i64,
+        folders_only: bool,
+    ) -> Result<Vec<ScanEntry>, StorageError> {
+        let mut conn = get_conn(self.ctx.pool()).await?;
+        let bucket_id =
+            resolve_bucket_id(self.ctx.bucket_cache(), &mut conn, self.bucket_name).await?;
+        let lower = scan_floor(self.prefix, start);
+
+        // $1-$5 are fixed. Optional values take the next placeholders, in the order they are added.
+        let mut optional_values = Vec::new();
+        let upper_filter = match prefix_upper_bound(self.prefix) {
+            Some(upper) => format!(
+                "AND o.key < {}",
+                push_placeholder(&mut optional_values, upper)
+            ),
+            None => String::new(),
+        };
+        // The CASE hides the predicate's selectivity from the planner. A selective ILIKE makes it expect
+        // almost no matches, and then it picks a bitmap scan plus sort for every probe instead of the
+        // ordered index scan that stops at the first match.
+        let search_filter = match self.search.filter(|s| !s.is_empty()) {
+            Some(search) => format!(
+                "AND CASE WHEN o.key COLLATE \"default\" ILIKE {} THEN true ELSE false END",
+                push_placeholder(
+                    &mut optional_values,
+                    format!("%{}%", super::escape_like(search))
+                )
+            ),
+            None => String::new(),
+        };
+        // A delimiter with no upper bound (only largest code points) cannot be jumped over, so the walk
+        // stays on the covering prefix and skips its keys with the `covered` filter.
+        let (skip_bound, covered_filter) = match prefix_upper_bound(self.delimiter) {
+            Some(succ) => (
+                format!(
+                    "left(c.entry, char_length(c.entry) - char_length($3::text)) || {}",
+                    push_placeholder(&mut optional_values, succ)
+                ),
+                "",
+            ),
+            None => (
+                "c.entry".to_string(),
+                "AND (w.covered IS NULL OR NOT starts_with(o.key, w.covered))",
+            ),
+        };
+        // Folders-only probes never read the row, so the index scan can answer from the key alone.
+        let probed_object = if folders_only { "NULL::objects" } else { "o" };
+        let folders_filter = if folders_only {
+            "AND o.key <> $2::text AND (strpos(substr(o.key, char_length($2::text) + 1), $3::text) > 0 OR right(o.key, 1) = '/')"
+        } else {
+            ""
+        };
+
+        let sql = format!(
+            "WITH RECURSIVE walk(n, entry, next_bound, covered, obj) AS (
+                SELECT 0, NULL::text COLLATE \"C\", $4::text COLLATE \"C\", NULL::text COLLATE \"C\", NULL::objects
+                UNION ALL
+                SELECT w.n + 1, c.entry,
+                       CASE WHEN c.covers THEN {skip_bound} ELSE f.key || chr(1) END,
+                       CASE WHEN c.covers THEN c.entry END,
+                       CASE WHEN c.is_file THEN f.obj END
+                FROM walk w
+                CROSS JOIN LATERAL (
+                    SELECT o.key, {probed_object} AS obj FROM objects o
+                    WHERE o.bucket_id = $1 AND o.key >= w.next_bound {upper_filter} {search_filter} {folders_filter}
+                      {covered_filter}
+                    ORDER BY o.key
+                    LIMIT 1
+                ) f
+                CROSS JOIN LATERAL (SELECT strpos(substr(f.key, char_length($2::text) + 1), $3::text) AS position) s
+                CROSS JOIN LATERAL (
+                    SELECT CASE WHEN s.position > 0
+                                THEN left(f.key, char_length($2::text) + s.position - 1 + char_length($3::text))
+                                ELSE f.key END AS entry,
+                           s.position = 0 AND (f.key = $2::text OR right(f.key, 1) <> '/') AS is_file,
+                           s.position > 0 OR (f.key <> $2::text AND right(f.key, 1) = '/'
+                                              AND right(f.key, char_length($3::text)) = $3::text) AS covers
+                ) c
+                WHERE w.n < $5
+            )
+            SELECT w.entry AS name, (w.obj).* FROM walk w WHERE w.n > 0 ORDER BY w.n"
+        );
+
+        let mut query = diesel::sql_query(sql)
+            .into_boxed::<diesel::pg::Pg>()
+            .bind::<diesel::sql_types::Uuid, _>(bucket_id)
+            .bind::<Text, _>(self.prefix.to_string())
+            .bind::<Text, _>(self.delimiter.to_string())
+            .bind::<Text, _>(lower)
+            .bind::<BigInt, _>(limit);
+        for value in optional_values {
+            query = query.bind::<Text, _>(value);
+        }
+        query.load::<ScanEntry>(&mut conn).await.map_err(db_err)
     }
 }
 
-/// Index of the first entry at or after `from` whose key is not under `folder`. Keys under a
-/// folder are contiguous in byte order, so this is where the folder's keys in `batch` end.
-pub(super) fn first_key_past_folder(batch: &[ObjectMeta], from: usize, folder: &str) -> usize {
-    batch[from..]
-        .iter()
-        .position(|object| !object.key.starts_with(folder))
-        .map_or(batch.len(), |offset| from + offset)
+/// Adds `value` to the optional binds of `DelimitedScope::walk` and returns its placeholder. The five
+/// fixed placeholders come first, so the first optional one is `$6`.
+fn push_placeholder(values: &mut Vec<String>, value: String) -> String {
+    values.push(value);
+    format!("${}", values.len() + 5)
+}
+
+/// Smallest key a scan from `start` may return. A key after `marker` is at least `marker` plus U+0001,
+/// since keys are non-empty and hold no NUL, and it never falls before `prefix`.
+fn scan_floor(prefix: &str, start: &KeyStart) -> String {
+    let lower = match start {
+        KeyStart::After(marker) => format!("{marker}\u{1}"),
+        KeyStart::From(lower) => lower.clone(),
+    };
+    if lower.as_str() < prefix {
+        prefix.to_string()
+    } else {
+        lower
+    }
+}
+
+/// True for a common prefix that covers the keys under it, so a scan jumps past all of them.
+fn is_covering_prefix(entry: &ScanEntry, delimiter: &str) -> bool {
+    entry.object.is_none() && folder_covers_keys(&entry.name, delimiter)
+}
+
+/// Where a scan continues after `entry`, or `None` when no key can follow it. A covering common prefix
+/// continues at its upper bound; any other entry continues after its own key.
+fn next_start(entry: &ScanEntry, delimiter: &str) -> Option<KeyStart> {
+    if is_covering_prefix(entry, delimiter) {
+        prefix_upper_bound(&entry.name).map(KeyStart::From)
+    } else {
+        Some(KeyStart::After(entry.name.clone()))
+    }
+}
+
+/// Where a scan continues after `entries`, or `None` when no key can follow them. With no entries it
+/// continues at `start`.
+fn resume_point(entries: &[ScanEntry], start: &KeyStart, delimiter: &str) -> Option<KeyStart> {
+    match entries.last() {
+        Some(last) => next_start(last, delimiter),
+        None => Some(start.clone()),
+    }
+}
+
+/// Where a key scan resumes from `start_after`. A token naming a covering folder (see
+/// `continuation_token`) resumes at the folder's upper bound: resuming after the token would re-list the
+/// folder's keys that sort after U+10FFFF. `None` when nothing can follow the folder.
+fn scan_start(start_after: Option<&str>, delimiter: &str) -> Option<KeyStart> {
+    let marker = start_after.unwrap_or_default();
+    match marker.strip_suffix(FOLDER_END) {
+        Some(folder) if folder_covers_keys(folder, delimiter) => {
+            prefix_upper_bound(folder).map(KeyStart::From)
+        }
+        _ => Some(KeyStart::After(marker.to_string())),
+    }
+}
+
+/// Continuation token that resumes a listing after `entry`. A covering common prefix resumes after every
+/// key under it, so keys added under it between pages are skipped instead of listed again.
+fn continuation_token(entry: &ScanEntry, delimiter: &str) -> String {
+    if is_covering_prefix(entry, delimiter) {
+        format!("{}{FOLDER_END}", entry.name)
+    } else {
+        entry.name.clone()
+    }
+}
+
+/// Turns rows in key order into entries: files, and common prefixes that skip the rows they cover.
+fn classify_flat_batch(batch: Vec<ObjectRow>, prefix: &str, delimiter: &str) -> Vec<ScanEntry> {
+    let mut entries = Vec::new();
+    let mut rows = batch.into_iter().peekable();
+    while let Some(row) = rows.next() {
+        if delimited_direct_file(&row.key, prefix, delimiter) {
+            entries.push(ScanEntry {
+                name: row.key.clone(),
+                object: Some(row),
+            });
+        } else if let Some(folder) = delimited_common_prefix(&row.key, prefix, delimiter) {
+            if folder_covers_keys(&folder, delimiter) {
+                while rows
+                    .peek()
+                    .is_some_and(|next| next.key.starts_with(&folder))
+                {
+                    rows.next();
+                }
+            }
+            entries.push(ScanEntry {
+                name: folder,
+                object: None,
+            });
+        }
+    }
+    entries
+}
+
+/// Builds a page from `entries` in key order, keeping `max_keys` of them. One entry past `max_keys`
+/// proves the listing is truncated, and the token resumes after the last kept entry.
+fn delimited_page(
+    entries: Vec<ScanEntry>,
+    max_keys: usize,
+    delimiter: &str,
+    start_after: Option<&str>,
+) -> DelimitedListPage {
+    let more = entries.len() > max_keys;
+    let next_continuation = match (more, max_keys.checked_sub(1)) {
+        (false, _) => None,
+        (true, Some(last_index)) => Some(continuation_token(&entries[last_index], delimiter)),
+        // With `max-keys=0` nothing is returned, so the marker is the only place to resume.
+        (true, None) => start_after
+            .filter(|marker| !marker.is_empty())
+            .map(str::to_string),
+    };
+    let mut files = Vec::new();
+    let mut prefixes = Vec::new();
+    for entry in entries.into_iter().take(max_keys) {
+        match entry.object {
+            Some(row) => files.push(row_into_read_meta(row)),
+            None => prefixes.push(entry.name),
+        }
+    }
+    DelimitedListPage {
+        files,
+        prefixes,
+        next_continuation,
+    }
 }
 
 /// List objects collapsed by `delimiter`, skipping entire subtrees after each common prefix.
@@ -308,8 +531,9 @@ pub async fn list_objects_delimited_page(
     .await
 }
 
-/// Ascending key scan that emits files and folders in key order. Each folder is skipped by seeking
-/// past its last key, so the cost follows the entries returned, not the objects inside folders.
+/// Ascending key scan that emits files and folders in key order. Each page takes at most three
+/// statements: a flat batch (the whole page when the keys are mostly files), one more flat batch sized
+/// to what is missing when the first was mostly files, then one walk for folder-heavy pages.
 async fn list_objects_delimited_page_key_scan(
     ctx: &DbContext,
     bucket_name: &str,
@@ -319,104 +543,46 @@ async fn list_objects_delimited_page_key_scan(
     max_keys: usize,
     search: Option<&str>,
 ) -> Result<DelimitedListPage, StorageError> {
-    let mut files = Vec::new();
-    let mut prefix_set = BTreeSet::new();
-    let mut start = start_after
-        .filter(|marker| !marker.is_empty())
-        .map(|marker| KeyStart::After(marker.to_string()));
-    // The folder whose keys were just skipped. Until a file is handled, a continuation token must
-    // land after the folder's last key, not after the last key read.
-    let mut open_folder: Option<String> = None;
-    let mut next_continuation = None;
+    let scope = DelimitedScope {
+        ctx,
+        bucket_name,
+        prefix,
+        delimiter,
+        search,
+    };
+    let wanted = max_keys.saturating_add(1);
+    // An empty marker sorts before every key, so it stands for the start of the listing.
+    let Some(start) = scan_start(start_after, delimiter) else {
+        return Ok(DelimitedListPage {
+            files: Vec::new(),
+            prefixes: Vec::new(),
+            next_continuation: None,
+        });
+    };
 
-    loop {
-        let (batch, batch_truncated) = list_key_batch(
-            ctx,
-            bucket_name,
-            prefix,
-            start.as_ref(),
-            DELIMITED_SCAN_BATCH,
-            search,
-        )
+    // Statement 1: a flat batch, as the scan always read first.
+    let (mut entries, rows_read, mut more) = scope
+        .flat_batch(&start, wanted.min(FLAT_BATCH_MAX_ROWS))
         .await?;
 
-        if batch.is_empty() {
-            break;
-        }
-
-        let mut index = 0;
-        while index < batch.len() && files.len() + prefix_set.len() < max_keys {
-            let key = batch[index].key.as_str();
-            if delimited_direct_file(key, prefix, delimiter) {
-                files.push(batch[index].clone());
-                open_folder = None;
-                index += 1;
-            } else if let Some(common) = delimited_common_prefix(key, prefix, delimiter) {
-                if folder_covers_keys(&common, delimiter) {
-                    index = first_key_past_folder(&batch, index, &common);
-                    open_folder = Some(common.clone());
-                } else {
-                    index += 1;
-                    open_folder = None;
-                }
-                prefix_set.insert(common);
-            } else {
-                index += 1;
-            }
-        }
-
-        if files.len() + prefix_set.len() >= max_keys {
-            // batch[index] is unread (or the batch is spent), so the page resumes right after the
-            // last handled key, or after the open folder's last key.
-            let handled = match index.checked_sub(1) {
-                Some(last_index) => Some(batch[last_index].key.clone()),
-                None => match &start {
-                    Some(KeyStart::After(marker)) => Some(marker.clone()),
-                    _ => None,
-                },
-            };
-            let resume = match &open_folder {
-                Some(folder) => Some(format!("{folder}{FOLDER_END}")),
-                None => handled,
-            };
-            // A pending entry proves more keys; otherwise the batch's truncation or a probe does.
-            let more = if index < batch.len() {
-                true
-            } else if open_folder.is_none() {
-                batch_truncated
-            } else {
-                has_keys_after(ctx, bucket_name, prefix, resume.as_deref(), search).await?
-            };
-            if more {
-                next_continuation = resume;
-            }
-            break;
-        }
-
-        if !batch_truncated {
-            break;
-        }
-        start = match next_batch_start(&batch, prefix, delimiter) {
-            Some(next) => Some(next),
-            None => break,
+    // Statement 2: the batch was mostly files, so one more flat read sized to the entries still missing.
+    if entries.len() < wanted && more && entries.len() * 2 >= rows_read {
+        let Some(resume) = resume_point(&entries, &start, delimiter) else {
+            return Ok(delimited_page(entries, max_keys, delimiter, start_after));
         };
+        let (found, _, found_more) = scope.flat_batch(&resume, wanted - entries.len()).await?;
+        entries.extend(found);
+        more = found_more;
     }
 
-    Ok(DelimitedListPage {
-        files,
-        prefixes: prefix_set.into_iter().collect(),
-        next_continuation,
-    })
-}
+    // Statement 3: folder-heavy, or still short after the flat reads: walk the rest.
+    if entries.len() < wanted && more {
+        let Some(resume) = resume_point(&entries, &start, delimiter) else {
+            return Ok(delimited_page(entries, max_keys, delimiter, start_after));
+        };
+        let limit = i64::try_from(wanted - entries.len()).unwrap_or(i64::MAX);
+        entries.extend(scope.walk(&resume, limit, false).await?);
+    }
 
-async fn has_keys_after(
-    ctx: &DbContext,
-    bucket_name: &str,
-    prefix: &str,
-    after: Option<&str>,
-    search: Option<&str>,
-) -> Result<bool, StorageError> {
-    let start = after.map(|key| KeyStart::After(key.to_string()));
-    let (objects, _) = list_key_batch(ctx, bucket_name, prefix, start.as_ref(), 1, search).await?;
-    Ok(!objects.is_empty())
+    Ok(delimited_page(entries, max_keys, delimiter, start_after))
 }

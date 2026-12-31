@@ -8,10 +8,7 @@ use diesel::prelude::*;
 use diesel::sql_types::Bool;
 use diesel_async::RunQueryDsl;
 
-use super::listing::{
-    DELIMITED_SCAN_BATCH, KeyStart, delimited_common_prefix, first_key_past_folder,
-    folder_covers_keys, key_contains, list_key_batch, next_batch_start,
-};
+use super::listing::{DelimitedScope, KeyStart, key_contains};
 use super::objects::{ObjectRow, row_into_read_meta};
 use super::{db_err, get_conn, resolve_bucket_id};
 
@@ -83,7 +80,6 @@ pub async fn list_objects_delimited_page_composed(
     };
 
     let file_slots = max_keys.saturating_sub(prefixes.len());
-
     let (files, mut next_continuation, last_cursor) =
         if file_slots > 0 || is_file_cursor(start_after) {
             list_delimited_direct_files_page(
@@ -127,6 +123,7 @@ pub async fn list_objects_delimited_page_composed(
     })
 }
 
+/// Every folder under `prefix` in the sort order, from one walk that probes past each folder's keys.
 async fn list_delimited_prefixes(
     ctx: &DbContext,
     bucket_name: &str,
@@ -135,47 +132,18 @@ async fn list_delimited_prefixes(
     search: Option<&str>,
     order: SortOrder,
 ) -> Result<Vec<String>, StorageError> {
-    use std::collections::BTreeSet;
-
-    let mut prefix_set = BTreeSet::new();
-    let mut start: Option<KeyStart> = None;
-
-    loop {
-        let (batch, truncated) = list_key_batch(
-            ctx,
-            bucket_name,
-            prefix,
-            start.as_ref(),
-            DELIMITED_SCAN_BATCH,
-            search,
-        )
+    let scope = DelimitedScope {
+        ctx,
+        bucket_name,
+        prefix,
+        delimiter,
+        search,
+    };
+    // An empty marker sorts before every key, so the walk starts at the top of the listing.
+    let folders = scope
+        .walk(&KeyStart::After(String::new()), i64::MAX, true)
         .await?;
-
-        let mut index = 0;
-        while index < batch.len() {
-            match delimited_common_prefix(&batch[index].key, prefix, delimiter) {
-                Some(common) => {
-                    index = if folder_covers_keys(&common, delimiter) {
-                        first_key_past_folder(&batch, index, &common)
-                    } else {
-                        index + 1
-                    };
-                    prefix_set.insert(common);
-                }
-                None => index += 1,
-            }
-        }
-
-        if !truncated {
-            break;
-        }
-        start = match next_batch_start(&batch, prefix, delimiter) {
-            Some(next) => Some(next),
-            None => break,
-        };
-    }
-
-    let mut prefixes: Vec<String> = prefix_set.into_iter().collect();
+    let mut prefixes: Vec<String> = folders.into_iter().map(|entry| entry.name).collect();
     if order == SortOrder::Desc {
         prefixes.reverse();
     }
@@ -196,7 +164,7 @@ async fn list_delimited_direct_files_page(
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?;
 
-    let limit = max_keys.saturating_add(1) as i64;
+    let limit = i64::try_from(max_keys.saturating_add(1)).unwrap_or(i64::MAX);
     let mut query = objects::table
         .filter(objects::bucket_id.eq(bucket_id))
         .into_boxed();
