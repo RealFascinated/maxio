@@ -875,7 +875,7 @@ async fn assert_range_miss_fills_small_object_at_once(versioned: bool) {
         .await
         .unwrap()
         .with_cache(cache);
-    let meta = blob_meta(payload.len() as u64);
+    let meta = object_meta_fixture("key", payload.len() as u64);
     if versioned {
         write_version_file(&blobs, &data_buckets, "obj.txt", &meta, &payload).await;
     }
@@ -907,7 +907,7 @@ async fn blob_versioned_full_read_fills_cache_at_once() {
         .await
         .unwrap()
         .with_cache(cache);
-    let meta = blob_meta(payload.len() as u64);
+    let meta = object_meta_fixture("key", payload.len() as u64);
     write_version_file(&blobs, &data_buckets, "obj.txt", &meta, &payload).await;
 
     let mut stream = blobs
@@ -979,7 +979,12 @@ async fn blob_parallel_large_read_misses_keep_cache_dir_under_limit() {
         reads.push(tokio::spawn(async move {
             let key = format!("large-{index}.bin");
             let mut stream = blobs
-                .open_object("bucket-a", &key, &blob_meta(OBJECT_SIZE as u64), false)
+                .open_object(
+                    "bucket-a",
+                    &key,
+                    &object_meta_fixture("key", OBJECT_SIZE as u64),
+                    false,
+                )
                 .await
                 .unwrap();
             let mut buf = Vec::new();
@@ -1024,7 +1029,12 @@ async fn blob_parallel_small_read_misses_all_fill_cache() {
         reads.push(tokio::spawn(async move {
             let key = format!("small-{index}.bin");
             let mut stream = blobs
-                .open_object("bucket-a", &key, &blob_meta(OBJECT_SIZE as u64), false)
+                .open_object(
+                    "bucket-a",
+                    &key,
+                    &object_meta_fixture("key", OBJECT_SIZE as u64),
+                    false,
+                )
                 .await
                 .unwrap();
             let mut buf = Vec::new();
