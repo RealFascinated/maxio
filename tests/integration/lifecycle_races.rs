@@ -533,7 +533,7 @@ impl MetadataStore for RacingMetadataStore {
         &self,
         bucket: &str,
         meta: &ObjectMeta,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: &PutBucketContext,
     ) -> Result<(), StorageError> {
         self.inner.upsert_object(bucket, meta, put_ctx).await
     }
