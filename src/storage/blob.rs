@@ -50,6 +50,20 @@ pub struct WrittenPayload {
     pub final_path: PathBuf,
 }
 
+/// Returns the cache fill's `(requested, size)` for a read of `requested` logical bytes of `meta`.
+/// The cache holds the payload file as stored, so both values are in stored bytes: the size is
+/// the stored length and the request is scaled to it. A full read gives exactly the stored length,
+/// and a zero-size object counts as a full read.
+fn fill_extent(meta: &ObjectMeta, requested: u64) -> (u64, u64) {
+    let stored_size = meta.compressed_size.unwrap_or(meta.size);
+    if meta.size == 0 {
+        return (stored_size, stored_size);
+    }
+    let stored_requested =
+        (u128::from(requested) * u128::from(stored_size) / u128::from(meta.size)) as u64;
+    (stored_requested, stored_size)
+}
+
 pub fn validate_key(key: &str) -> Result<(), StorageError> {
     if key.is_empty() {
         return Err(StorageError::InvalidKey("Key must not be empty".into()));
@@ -263,19 +277,21 @@ impl BlobStorage {
     /// open handle, so it always describes the bytes that will be read. In a versioned bucket
     /// the object's version file wins over the cache and the flat file: it is never rewritten,
     /// while a crash can leave the flat file holding bytes from a write that never committed.
+    /// `requested` is the number of bytes the read asks for, which decides whether a miss fills.
     async fn resolve_read_path(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
         versioned: bool,
+        requested: u64,
     ) -> Result<(fs::File, u64), StorageError> {
         if versioned && !key.ends_with('/') {
             let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
             if let Some((file, m)) = open_file_if_present(&version_path).await? {
                 if meta.accepts_stored_len(m.len()) {
                     return Ok(self
-                        .resolve_version_read_path(bucket, key, meta, file, &m)
+                        .resolve_version_read_path(bucket, key, meta, file, &m, requested)
                         .await);
                 }
             }
@@ -309,7 +325,8 @@ impl BlobStorage {
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path);
+            let (stored_requested, stored_size) = fill_extent(meta, requested);
+            cache.fill_in_background(bucket, key, data_path, stored_requested, stored_size);
         }
 
         Ok((file, len))
@@ -329,6 +346,7 @@ impl BlobStorage {
         meta: &ObjectMeta,
         version_file: fs::File,
         version_meta: &std::fs::Metadata,
+        requested: u64,
     ) -> (fs::File, u64) {
         let version_len = version_meta.len();
         let Some(cache) = &self.cache else {
@@ -352,7 +370,14 @@ impl BlobStorage {
                     .await
                     .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
                 if is_current && cache.discard_stale_entry(bucket, key).await {
-                    cache.fill_in_background(bucket, key, object_path);
+                    let (stored_requested, stored_size) = fill_extent(meta, requested);
+                    cache.fill_in_background(
+                        bucket,
+                        key,
+                        object_path,
+                        stored_requested,
+                        stored_size,
+                    );
                 }
             }
         }
@@ -681,7 +706,9 @@ impl BlobStorage {
         meta: &ObjectMeta,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        let (file, len) = self
+            .resolve_read_path(bucket, key, meta, versioned, meta.size)
+            .await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(file, len, meta.size, 0, meta.size).await;
@@ -712,7 +739,9 @@ impl BlobStorage {
         length: u64,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (mut file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        let (mut file, len) = self
+            .resolve_read_path(bucket, key, meta, versioned, length)
+            .await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(file, len, meta.size, offset, length).await;
