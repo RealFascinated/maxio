@@ -1,6 +1,7 @@
 use super::cache::{CacheLayer, PublishPin, is_copy, stamp_mtime};
 use super::compression::{self, Compression, PayloadEncoder};
 use super::hashing::EtagMd5;
+use super::object_storage::KeyGuard;
 use super::{ByteStream, ChecksumAlgorithm, ObjectMeta, PartMeta, StorageError};
 use crate::metrics::MetricsRegistry;
 use crate::storage::checksum::{
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::sync::OwnedRwLockWriteGuard;
+use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
 
 pub const IO_BUFFER_SIZE: usize = 256 * 1024;
@@ -35,13 +36,22 @@ pub enum TempSweepScope {
     UploadsOnly,
 }
 
+/// Background data-dir unlinks that may be queued at once. Deletes wait for a slot beyond this.
+pub(super) const MAX_PENDING_BACKGROUND_UNLINKS: usize = 1024;
+/// Background data-dir unlinks that may run at once, so a bulk delete cannot flood the slow disk.
+const MAX_RUNNING_BACKGROUND_UNLINKS: usize = 16;
+
 pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
     cache: Option<Arc<CacheLayer>>,
     metrics: Option<Arc<MetricsRegistry>>,
+    /// One permit per queued background unlink, held until its task ends.
+    pending_unlinks: Arc<Semaphore>,
+    /// One permit per running background unlink.
+    running_unlinks: Arc<Semaphore>,
     /// Test seam: the detached data-dir removal waits for a permit from this semaphore.
     #[cfg(test)]
-    unlink_gate: Option<Arc<tokio::sync::Semaphore>>,
+    unlink_gate: Option<Arc<Semaphore>>,
 }
 
 /// A compressed copy of an existing payload, waiting to be swapped in.
@@ -186,6 +196,8 @@ impl BlobStorage {
             buckets_dir,
             cache: None,
             metrics: None,
+            pending_unlinks: Arc::new(Semaphore::new(MAX_PENDING_BACKGROUND_UNLINKS)),
+            running_unlinks: Arc::new(Semaphore::new(MAX_RUNNING_BACKGROUND_UNLINKS)),
             #[cfg(test)]
             unlink_gate: None,
         })
@@ -197,7 +209,7 @@ impl BlobStorage {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_unlink_gate(mut self, gate: Arc<tokio::sync::Semaphore>) -> Self {
+    pub(crate) fn with_unlink_gate(mut self, gate: Arc<Semaphore>) -> Self {
         self.unlink_gate = Some(gate);
         self
     }
@@ -785,25 +797,37 @@ impl BlobStorage {
     /// Removes the key's current file, returning before a write-back removal finishes. That removal
     /// shares `key_guard`, so the key stays locked until its data-dir file is gone: a re-upload
     /// flushed before the removal would otherwise lose its new copy to the old file's unlink.
+    /// A pending slot is taken before the removal is queued, so deletes wait once
+    /// `MAX_PENDING_BACKGROUND_UNLINKS` removals are queued.
     pub async fn unlink_object_in_background(
         &self,
         bucket: &str,
         key: &str,
-        key_guard: Arc<OwnedRwLockWriteGuard<()>>,
+        key_guard: Arc<KeyGuard>,
     ) -> Result<(), StorageError> {
         let writeback = self.cache.as_ref().is_some_and(|c| c.writeback());
         if !writeback {
             return self.unlink_object(bucket, key).await;
         }
 
+        let pending_permit = Arc::clone(&self.pending_unlinks)
+            .acquire_owned()
+            .await
+            .expect("background unlink semaphore is never closed");
         self.remove_cache_entry(bucket, key).await;
         let obj_path = self.object_path(bucket, key);
         self.record_drive_write();
         let bucket_dir = self.buckets_dir.join(bucket);
+        let running_unlinks = Arc::clone(&self.running_unlinks);
         #[cfg(test)]
         let gate = self.unlink_gate.clone();
         tokio::spawn(async move {
             let _key_guard = key_guard;
+            let _pending_permit = pending_permit;
+            let _running_permit = running_unlinks
+                .acquire_owned()
+                .await
+                .expect("background unlink semaphore is never closed");
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.acquire().await;
@@ -844,7 +868,6 @@ impl BlobStorage {
         if keys.is_empty() {
             return Ok(());
         }
-        use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let buckets_dir = self.buckets_dir.clone();
@@ -1286,8 +1309,6 @@ impl BlobStorage {
         pairs: &[(String, String)],
         concurrency: usize,
     ) -> Result<(), StorageError> {
-        use tokio::sync::Semaphore;
-
         let sem = Arc::new(Semaphore::new(concurrency.max(1)));
         let mut handles = Vec::with_capacity(pairs.len());
         for (key, version_id) in pairs {

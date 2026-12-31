@@ -47,35 +47,48 @@ use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
 /// rewrite all swap a payload file and its metadata row, which must not interleave.
-/// Keys share a fixed set of stripes, so unrelated keys rarely contend. Collisions only add
-/// contention, never deadlock, because `lock_many` takes stripes in order.
+/// Each key has its own lock, found by hashing its canonical spelling. A table entry exists only
+/// while a guard holds or waits for that key's lock, and the table is split into shards so that
+/// lookups for unrelated keys rarely contend. `lock_many` takes locks in hash order, so
+/// concurrent callers cannot deadlock.
 pub(super) struct KeyLocks {
-    stripes: Vec<Arc<tokio::sync::RwLock<()>>>,
+    shards: Vec<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// Holds one key's lock. Dropping it releases the lock and removes the key's table entry once
+/// no other guard or waiter still refers to it.
+pub struct KeyGuard {
+    table: Arc<KeyLocks>,
+    key_hash: u64,
+    /// Empty only once dropping has started.
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Empty only while the guard waits for the lock, so a cancelled wait still cleans up.
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// Where a delete's data-dir file removal runs, which decides who holds the key lock while it runs.
 enum CurrentFileRemoval {
     /// The removal may finish after the delete returns, so it shares the key's lock. The caller
     /// keeps its own handle until the delete's metadata writes are done.
-    Background(Arc<tokio::sync::OwnedRwLockWriteGuard<()>>),
+    Background(Arc<KeyGuard>),
     /// The caller holds the key lock by borrow and waits for the removal before releasing it.
     Inline,
 }
 
 impl KeyLocks {
-    const STRIPES: usize = 256;
+    const SHARDS: usize = 64;
 
     fn new() -> Self {
         Self {
-            stripes: (0..Self::STRIPES)
-                .map(|_| Arc::new(tokio::sync::RwLock::new(())))
+            shards: (0..Self::SHARDS)
+                .map(|_| std::sync::Mutex::new(HashMap::new()))
                 .collect(),
         }
     }
 
-    /// Hashes the canonical segments of `key`, so every spelling of one file shares a stripe.
+    /// Hashes the canonical segments of `key`, so every spelling of one file shares a lock.
     /// Walks the key without allocating.
-    fn stripe(bucket: &str, key: &str) -> usize {
+    fn key_hash(bucket: &str, key: &str) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bucket.hash(&mut hasher);
@@ -86,43 +99,81 @@ impl KeyLocks {
         if key.ends_with('/') {
             hasher.write(b"/");
         }
-        hasher.finish() as usize % Self::STRIPES
+        hasher.finish()
     }
 
-    /// Exclusive guard for the key's stripe.
-    pub(super) async fn lock(
+    /// Returns the shard that owns `key_hash`'s table entry.
+    fn shard(
         &self,
-        bucket: &str,
-        key: &str,
-    ) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.stripes[Self::stripe(bucket, key)].write().await
+        key_hash: u64,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<tokio::sync::Mutex<()>>>> {
+        self.shards[key_hash as usize % Self::SHARDS]
+            .lock()
+            .unwrap()
     }
 
-    /// Exclusive guard for the key's stripe that can move into a spawned task.
-    pub(super) async fn lock_owned(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-        Arc::clone(&self.stripes[Self::stripe(bucket, key)])
-            .write_owned()
-            .await
+    /// Exclusive guard for the key. The guard owns its lock, so it can move into a spawned task.
+    pub(super) async fn lock(self: &Arc<Self>, bucket: &str, key: &str) -> KeyGuard {
+        self.lock_hash(Self::key_hash(bucket, key)).await
     }
 
-    /// Locks every key's stripe in ascending order, so concurrent callers cannot deadlock.
+    /// Locks every key in hash order, after removing duplicates, so concurrent callers cannot
+    /// deadlock.
     async fn lock_many<'a>(
-        &self,
+        self: &Arc<Self>,
         bucket: &str,
         keys: impl Iterator<Item = &'a str>,
-    ) -> Vec<tokio::sync::RwLockWriteGuard<'_, ()>> {
-        let mut indexes: Vec<usize> = keys.map(|key| Self::stripe(bucket, key)).collect();
-        indexes.sort_unstable();
-        indexes.dedup();
-        let mut guards = Vec::with_capacity(indexes.len());
-        for index in indexes {
-            guards.push(self.stripes[index].write().await);
+    ) -> Vec<KeyGuard> {
+        let mut key_hashes: Vec<u64> = keys.map(|key| Self::key_hash(bucket, key)).collect();
+        key_hashes.sort_unstable();
+        key_hashes.dedup();
+        let mut guards = Vec::with_capacity(key_hashes.len());
+        for key_hash in key_hashes {
+            guards.push(self.lock_hash(key_hash).await);
         }
         guards
+    }
+
+    async fn lock_hash(self: &Arc<Self>, key_hash: u64) -> KeyGuard {
+        let lock = {
+            let mut shard = self.shard(key_hash);
+            Arc::clone(shard.entry(key_hash).or_default())
+        };
+        // Built before the wait, so a cancelled wait still cleans up.
+        let mut guard = KeyGuard {
+            table: Arc::clone(self),
+            key_hash,
+            lock: Some(Arc::clone(&lock)),
+            held: None,
+        };
+        guard.held = Some(lock.lock_owned().await);
+        guard
+    }
+
+    /// Number of keys that currently have a table entry.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().len())
+            .sum()
+    }
+}
+
+impl Drop for KeyGuard {
+    /// Releases the lock, then gives up this guard's handle under the shard mutex and removes the
+    /// entry if only the table is left. Handles are taken and given up under that mutex, so the
+    /// last guard of a key always sees it, even when two drop at once.
+    fn drop(&mut self) {
+        self.held = None;
+        let mut shard = self.table.shard(self.key_hash);
+        self.lock = None;
+        if shard
+            .get(&self.key_hash)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            shard.remove(&self.key_hash);
+        }
     }
 }
 
@@ -754,7 +805,7 @@ impl ObjectStorage {
     ) -> Result<DeleteResult, StorageError> {
         validate_bucket_name(bucket)?;
         validate_key(key)?;
-        let key_guard = Arc::new(self.key_locks.lock_owned(bucket, key).await);
+        let key_guard = Arc::new(self.key_locks.lock(bucket, key).await);
         let removal = CurrentFileRemoval::Background(Arc::clone(&key_guard));
         self.delete_object_locked(bucket, key, removal).await
     }
@@ -962,7 +1013,7 @@ impl ObjectStorage {
                 results.insert((key, None), outcome);
             }
             for key in deferred_keys {
-                let key_guard = Arc::new(self.key_locks.lock_owned(bucket, &key).await);
+                let key_guard = Arc::new(self.key_locks.lock(bucket, &key).await);
                 let removal = CurrentFileRemoval::Background(Arc::clone(&key_guard));
                 let outcome = self.delete_object_locked(bucket, &key, removal).await;
                 results.insert((key, None), outcome);
@@ -1079,7 +1130,7 @@ impl ObjectStorage {
     }
 
     /// Deletes `keys` (sorted, unique) that were named without a version id, for a caller that
-    /// holds their stripes. The versioning state is read here, under those stripes, so a bucket
+    /// holds their key locks. The versioning state is read here, under those locks, so a bucket
     /// versioned while the batch waited takes the marker path. Returns each settled key's outcome
     /// and the keys left undone, which the caller deletes one at a time. When the state cannot be
     /// read or the unversioned delete fails, every key is left undone.
@@ -1127,7 +1178,7 @@ impl ObjectStorage {
     }
 
     /// Writes one delete marker per key of `keys` (sorted, unique) in one commit, for a caller that
-    /// holds their stripes. Each key gets its own outcome, so one key that fails does not fail the
+    /// holds their key locks. Each key gets its own outcome, so one key that fails does not fail the
     /// others. Payloads are linked before the commit and files are removed after it. A key whose
     /// payload could not be linked, or whose marker did not land, gets no marker and no unlink here:
     /// it is returned in the second value for the caller to delete on its own.
@@ -2907,6 +2958,7 @@ impl Storage for ObjectStorage {
 #[cfg(test)]
 mod delete_unlink_race_tests {
     use super::*;
+    use crate::storage::blob::MAX_PENDING_BACKGROUND_UNLINKS;
     use crate::storage::cache::CacheLayer;
     use std::time::Duration;
     use tokio::sync::Semaphore;
@@ -2948,7 +3000,7 @@ mod delete_unlink_race_tests {
         tokio::fs::write(&data_path, OLD_BYTES).await.unwrap();
         let key_locks = Arc::new(KeyLocks::new());
 
-        let delete_guard = Arc::new(key_locks.lock_owned(BUCKET, KEY).await);
+        let delete_guard = Arc::new(key_locks.lock(BUCKET, KEY).await);
         tokio::time::timeout(
             Duration::from_secs(5),
             blobs.unlink_object_in_background(BUCKET, KEY, delete_guard),
@@ -2983,14 +3035,81 @@ mod delete_unlink_race_tests {
         cache.flush_dirty().await.unwrap();
         assert_eq!(tokio::fs::read(&data_path).await.unwrap(), NEW_BYTES);
     }
+
+    #[tokio::test]
+    async fn queued_background_unlinks_are_bounded() {
+        let data_root = tempfile::tempdir().unwrap();
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            CacheLayer::new(
+                cache_root.path().to_str().unwrap(),
+                data_root.path().join("buckets"),
+                1 << 20,
+                true,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap(),
+        );
+        cache.clone().spawn_scan_task();
+        let gate = Arc::new(Semaphore::new(0));
+        let blobs = Arc::new(
+            BlobStorage::new(data_root.path().to_str().unwrap())
+                .await
+                .unwrap()
+                .with_cache(Arc::clone(&cache))
+                .with_unlink_gate(Arc::clone(&gate)),
+        );
+        let key_locks = Arc::new(KeyLocks::new());
+
+        for index in 0..MAX_PENDING_BACKGROUND_UNLINKS {
+            let key = format!("pending-{index}");
+            let key_guard = Arc::new(key_locks.lock(BUCKET, &key).await);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                blobs.unlink_object_in_background(BUCKET, &key, key_guard),
+            )
+            .await
+            .expect("an unlink within the bound waited")
+            .unwrap();
+        }
+
+        let overflow_guard = Arc::new(key_locks.lock(BUCKET, "pending-overflow").await);
+        let mut overflow = tokio::spawn({
+            let blobs = Arc::clone(&blobs);
+            async move {
+                blobs
+                    .unlink_object_in_background(BUCKET, "pending-overflow", overflow_guard)
+                    .await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut overflow)
+                .await
+                .is_err(),
+            "an unlink beyond the bound was queued while the others were pending"
+        );
+
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), overflow)
+            .await
+            .expect("the unlink waited after a pending slot freed")
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
-mod key_lock_stripe_tests {
+mod key_lock_tests {
     use super::KeyLocks;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const BUCKET: &str = "bucket-a";
 
     #[test]
-    fn non_canonical_spellings_share_a_stripe_with_their_canonical_key() {
+    fn non_canonical_spellings_share_a_lock_with_their_canonical_key() {
         for (spelling, canonical) in [
             ("a//b", "a/b"),
             ("a/./b", "a/b"),
@@ -3000,11 +3119,140 @@ mod key_lock_stripe_tests {
             ("g/./", "g/"),
         ] {
             assert_eq!(
-                KeyLocks::stripe("bucket", spelling),
-                KeyLocks::stripe("bucket", canonical),
+                KeyLocks::key_hash(BUCKET, spelling),
+                KeyLocks::key_hash(BUCKET, canonical),
                 "{spelling} should lock with {canonical}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn held_key_does_not_block_2000_other_keys() {
+        let key_locks = Arc::new(KeyLocks::new());
+        let _held = key_locks.lock(BUCKET, "held").await;
+
+        let mut guards = Vec::new();
+        let locked_all = tokio::time::timeout(Duration::from_secs(5), async {
+            for index in 0..2000 {
+                guards.push(key_locks.lock(BUCKET, &format!("other-{index}")).await);
+            }
+        })
+        .await;
+
+        assert!(locked_all.is_ok(), "other keys waited for the held key");
+        assert_eq!(guards.len(), 2000);
+    }
+
+    #[tokio::test]
+    async fn same_key_and_alias_spelling_wait_for_the_holder() {
+        let key_locks = Arc::new(KeyLocks::new());
+        let _held = key_locks.lock(BUCKET, "a/b").await;
+
+        for spelling in ["a/b", "a//b"] {
+            let waited =
+                tokio::time::timeout(Duration::from_millis(100), key_locks.lock(BUCKET, spelling))
+                    .await;
+            assert!(waited.is_err(), "{spelling} locked while a/b was held");
+        }
+    }
+
+    #[tokio::test]
+    async fn table_is_empty_once_guards_drop() {
+        let key_locks = Arc::new(KeyLocks::new());
+        {
+            let _first = key_locks.lock(BUCKET, "a/b").await;
+            let _second = key_locks.lock(BUCKET, "c").await;
+            assert_eq!(key_locks.len(), 2);
+        }
+
+        assert_eq!(key_locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_leaves_no_entry() {
+        let key_locks = Arc::new(KeyLocks::new());
+        let held = key_locks.lock(BUCKET, "a/b").await;
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(50), key_locks.lock(BUCKET, "a//b")).await;
+        assert!(cancelled.is_err());
+        assert_eq!(key_locks.len(), 1);
+
+        drop(held);
+        assert_eq!(key_locks.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn contending_tasks_on_one_key_never_overlap() {
+        let key_locks = Arc::new(KeyLocks::new());
+        let inside = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            let key_locks = Arc::clone(&key_locks);
+            let inside = Arc::clone(&inside);
+            tasks.push(tokio::spawn(async move {
+                let _guard = key_locks.lock(BUCKET, "shared").await;
+                assert_eq!(
+                    inside.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "two holders overlapped"
+                );
+                tokio::task::yield_now().await;
+                inside.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        assert_eq!(key_locks.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guards_dropped_at_once_leave_no_entry() {
+        let key_locks = Arc::new(KeyLocks::new());
+        for _ in 0..20_000 {
+            let held = key_locks.lock(BUCKET, "shared").await;
+            let waiter = tokio::spawn({
+                let key_locks = Arc::clone(&key_locks);
+                async move { drop(key_locks.lock(BUCKET, "shared").await) }
+            });
+            tokio::task::yield_now().await;
+            drop(held);
+            waiter.await.unwrap();
+            assert_eq!(key_locks.len(), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lock_many_with_duplicates_and_opposite_order_does_not_deadlock() {
+        let key_locks = Arc::new(KeyLocks::new());
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let forward = Arc::clone(&key_locks);
+            tasks.push(tokio::spawn(async move {
+                let _guards = forward
+                    .lock_many(BUCKET, ["a", "b", "a", "c"].into_iter())
+                    .await;
+                tokio::task::yield_now().await;
+            }));
+            let backward = Arc::clone(&key_locks);
+            tasks.push(tokio::spawn(async move {
+                let _guards = backward
+                    .lock_many(BUCKET, ["c", "b", "a", "b"].into_iter())
+                    .await;
+            }));
+        }
+
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        })
+        .await;
+
+        assert!(finished.is_ok(), "lock_many deadlocked");
+        assert_eq!(key_locks.len(), 0);
     }
 }
 
