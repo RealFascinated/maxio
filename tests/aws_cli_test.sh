@@ -586,10 +586,14 @@ $AWS s3api get-object --bucket "$VER_BUCKET" --key obj --version-id null \
 assert_eq "get-object --version-id null retrieves suspended current" "v-null" "$(cat "$TMPDIR/v-null-out.txt" 2>/dev/null)"
 
 # Remove everything left in the versioned bucket
-$AWS s3 rm "s3://$VER_BUCKET" --recursive > /dev/null 2>&1 || true
-# remove any lingering version files on disk (versioning tests leave .versions/ dirs)
-rm -rf "$DATA_DIR/buckets/$VER_BUCKET"
-$AWS s3api delete-bucket --bucket "$VER_BUCKET" > /dev/null 2>&1 || true
+$AWS s3api list-object-versions --bucket "$VER_BUCKET" --output json 2>/dev/null | python3 -c '
+import json, sys
+listing = json.load(sys.stdin)
+entries = listing.get("Versions", []) + listing.get("DeleteMarkers", [])
+print(json.dumps({"Objects": [{"Key": e["Key"], "VersionId": e["VersionId"]} for e in entries]}))
+' > "$TMPDIR/ver-delete.json"
+$AWS s3api delete-objects --bucket "$VER_BUCKET" --delete "file://$TMPDIR/ver-delete.json" > /dev/null 2>&1
+assert "delete emptied versioned bucket" $AWS s3api delete-bucket --bucket "$VER_BUCKET"
 
 # --- ListObjectsV1 pagination ---
 echo ""

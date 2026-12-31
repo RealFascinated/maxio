@@ -24,6 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   mkdir src && echo "fn main() {}" > src/main.rs \
   && for i in 1 2 3 4 5; do \
     cargo fetch --locked && break; \
+    [ "$i" -lt 5 ] || exit 1; \
     echo "cargo fetch attempt $i failed, retrying..."; \
     sleep $((i * 5)); \
   done \
@@ -38,6 +39,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
   --mount=type=cache,target=/app/target \
   for i in 1 2 3 4 5; do \
     cargo build --release --locked && break; \
+    [ "$i" -lt 5 ] || exit 1; \
     echo "cargo build attempt $i failed, retrying..."; \
     sleep $((i * 5)); \
   done \
