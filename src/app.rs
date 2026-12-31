@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::api::console::{LoginRateLimiter, RevokedSessions};
@@ -121,6 +122,7 @@ pub fn build_job_manager(
                 JobKind::Housekeeping,
                 Arc::new(HousekeepingJob {
                     storage: Arc::clone(&storage),
+                    startup_pending: AtomicBool::new(true),
                 }),
             ),
             (
