@@ -9,10 +9,11 @@ use axum::{
 };
 
 use crate::auth::signature_v4;
+use crate::error::S3Error;
 use crate::server::AppState;
 
 use super::access::session_capabilities;
-use super::error::error_response;
+use super::error::{ConsoleError, error_response};
 use super::session::{
     ConsoleSession, TOKEN_MAX_AGE_SECS, cookies_require_https, extract_cookie, generate_token,
     make_cookie, resolve_session, session_from_access_key,
@@ -25,11 +26,13 @@ pub(crate) async fn console_auth_middleware(
 ) -> Response {
     let session = match extract_cookie(request.headers()) {
         Some(token) => resolve_session(&token, &state).await,
-        None => None,
+        None => Ok(None),
     };
 
-    let Some(session) = session else {
-        return error_response(StatusCode::UNAUTHORIZED, "Not authenticated");
+    let session = match session {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Not authenticated"),
+        Err(error) => return ConsoleError::S3(S3Error::internal(error)).into_response(),
     };
 
     request.extensions_mut().insert(session);
@@ -74,15 +77,20 @@ pub async fn login(
     );
     let access_key_id = if key_match && secret_match {
         state.config.access_key.clone()
-    } else if state
-        .user_store
-        .lookup_by_credentials(&body.access_key, &body.secret_key)
-        .await
-        .is_some()
-    {
-        body.access_key.clone()
     } else {
-        return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials");
+        match state
+            .user_store
+            .lookup_by_credentials(&body.access_key, &body.secret_key)
+            .await
+        {
+            Ok(Some(_)) => body.access_key.clone(),
+            Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials"),
+            Err(error) => {
+                // A database outage says nothing about the password, so it must not lock the IP out.
+                state.login_rate_limiter.refund_attempt(&ip);
+                return ConsoleError::S3(S3Error::internal(error)).into_response();
+            }
+        }
     };
 
     let now = chrono::Utc::now().timestamp();
@@ -92,8 +100,13 @@ pub async fn login(
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert("Set-Cookie", cookie.parse().unwrap());
 
-    let Some(session) = session_from_access_key(&state, &access_key_id).await else {
-        return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials");
+    let session = match session_from_access_key(&state, &access_key_id).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Invalid credentials"),
+        Err(error) => {
+            state.login_rate_limiter.refund_attempt(&ip);
+            return ConsoleError::S3(S3Error::internal(error)).into_response();
+        }
     };
 
     (
@@ -123,11 +136,13 @@ async fn session_response_body(state: &AppState, session: &ConsoleSession) -> se
 pub async fn check(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let session = match extract_cookie(&headers) {
         Some(token) => resolve_session(&token, &state).await,
-        None => None,
+        None => Ok(None),
     };
 
-    let Some(session) = session else {
-        return error_response(StatusCode::UNAUTHORIZED, "Not authenticated");
+    let session = match session {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::UNAUTHORIZED, "Not authenticated"),
+        Err(error) => return ConsoleError::S3(S3Error::internal(error)).into_response(),
     };
 
     (

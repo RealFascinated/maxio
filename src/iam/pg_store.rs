@@ -35,20 +35,18 @@ impl IamStore for PgIamStore {
         &self,
         access_key_id: &str,
         secret_access_key: &str,
-    ) -> Option<IamUser> {
+    ) -> Result<Option<IamUser>, StorageError> {
         self.repo
             .lookup_by_credentials(access_key_id, secret_access_key)
             .await
-            .ok()
-            .flatten()
     }
 
     async fn get_user(&self, username: &str) -> Result<Option<IamUser>, StorageError> {
         self.repo.get_user(username).await
     }
 
-    async fn list_users(&self) -> Vec<IamUser> {
-        self.repo.list_users().await.unwrap_or_default()
+    async fn list_users(&self) -> Result<Vec<IamUser>, StorageError> {
+        self.repo.list_users().await
     }
 
     async fn effective_policies(
@@ -58,12 +56,12 @@ impl IamStore for PgIamStore {
         self.repo.effective_policies(user).await.map(Arc::new)
     }
 
-    async fn get_managed_policy(&self, name: &str) -> Option<ManagedPolicy> {
-        self.repo.get_managed_policy(name).await.ok().flatten()
+    async fn get_managed_policy(&self, name: &str) -> Result<Option<ManagedPolicy>, StorageError> {
+        self.repo.get_managed_policy(name).await
     }
 
-    async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
-        self.repo.list_managed_policies().await.unwrap_or_default()
+    async fn list_managed_policies(&self) -> Result<Vec<ManagedPolicy>, StorageError> {
+        self.repo.list_managed_policies().await
     }
 
     async fn create_user(&self, username: &str) -> Result<IamUser, String> {

@@ -404,3 +404,174 @@ async fn test_add_user_with_keys_is_all_or_nothing() {
         1
     );
 }
+
+/// Renames an IAM table in the test's own database so every query against it fails, the way a
+/// database outage would, without stopping the server.
+async fn rename_iam_table(database_url: &str, from: &str, to: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    connection
+        .batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .await
+        .unwrap();
+}
+
+/// Returns the status of a console login with the given IAM user credentials.
+async fn console_login_status(base_url: &str, access_key: &str, secret_key: &str) -> u16 {
+    client()
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&serde_json::json!({"accessKey": access_key, "secretKey": secret_key}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn test_iam_reads_report_database_errors_instead_of_empty_results() {
+    let (handle, _storage, _meta, database_url) = start_server_with_database().await;
+    let base_url = handle.to_string();
+    // The root session needs no database lookup, so it keeps working during the outage.
+    let session = console_login(&base_url).await;
+    let created = create_console_user(&base_url, &session, "outage-user").await;
+    let (access_key, secret_key) = console_access_key(&created);
+    let document = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["*"]}]}"#;
+    let created_policy = iam_action(
+        &base_url,
+        &[
+            ("Action", "CreatePolicy"),
+            ("PolicyName", "outage-policy"),
+            ("PolicyDocument", document),
+        ],
+    )
+    .await;
+    assert_eq!(created_policy.status(), 200);
+    assert_eq!(
+        console_login_status(&base_url, &access_key, "wrong-secret").await,
+        401
+    );
+
+    let login = client()
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&serde_json::json!({"accessKey": access_key, "secretKey": secret_key}))
+        .send()
+        .await
+        .unwrap();
+    let user_cookie = login.headers()["set-cookie"].to_str().unwrap();
+    let user_cookie = user_cookie.split(';').next().unwrap().to_string();
+    // Drops the user's key from the IAM cache, so its session needs the database.
+    let evicted = iam_action(
+        &base_url,
+        &[
+            ("Action", "UpdateAccessKey"),
+            ("UserName", "outage-user"),
+            ("AccessKeyId", &access_key),
+            ("Status", "Active"),
+        ],
+    )
+    .await;
+    assert_eq!(evicted.status(), 200);
+
+    rename_iam_table(&database_url, "iam_users", "iam_users_offline").await;
+    rename_iam_table(
+        &database_url,
+        "iam_managed_policies",
+        "iam_managed_policies_offline",
+    )
+    .await;
+
+    for path in ["auth/check", "buckets"] {
+        let signed_in = client()
+            .get(format!("{base_url}/api/{path}"))
+            .header("cookie", &user_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(signed_in.status(), 500, "{path}");
+    }
+    // One more than the login limiter allows: database errors must not count as failed attempts,
+    // or the restored login below would be rate limited.
+    for _ in 0..11 {
+        assert_eq!(
+            console_login_status(&base_url, &access_key, &secret_key).await,
+            500
+        );
+    }
+    let list_users = client()
+        .get(format!("{base_url}/api/users"))
+        .header("cookie", format!("maxio_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_users.status(), 500);
+    let list_policies = client()
+        .get(format!("{base_url}/api/policies"))
+        .header("cookie", format!("maxio_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_policies.status(), 500);
+    let get_policy = client()
+        .get(format!("{base_url}/api/policies/outage-policy"))
+        .header("cookie", format!("maxio_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_policy.status(), 500);
+    assert_eq!(
+        iam_action(&base_url, &[("Action", "ListUsers")])
+            .await
+            .status(),
+        500
+    );
+    assert_eq!(
+        iam_action(
+            &base_url,
+            &[("Action", "GetPolicy"), ("PolicyName", "outage-policy")],
+        )
+        .await
+        .status(),
+        500
+    );
+    assert_eq!(
+        iam_action(&base_url, &[("Action", "ListPolicies")])
+            .await
+            .status(),
+        500
+    );
+
+    rename_iam_table(&database_url, "iam_users_offline", "iam_users").await;
+    rename_iam_table(
+        &database_url,
+        "iam_managed_policies_offline",
+        "iam_managed_policies",
+    )
+    .await;
+
+    assert_eq!(
+        console_login_status(&base_url, &access_key, &secret_key).await,
+        200
+    );
+    let users = client()
+        .get(format!("{base_url}/api/users"))
+        .header("cookie", format!("maxio_session={session}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(users.status(), 200);
+    let users: serde_json::Value = users.json().await.unwrap();
+    assert!(field_strings(&users["users"], "username").contains(&"outage-user".to_string()));
+    let policy = iam_action(
+        &base_url,
+        &[("Action", "GetPolicy"), ("PolicyName", "outage-policy")],
+    )
+    .await;
+    assert_eq!(policy.status(), 200);
+    assert!(policy.text().await.unwrap().contains("outage-policy"));
+    assert_eq!(
+        iam_action(&base_url, &[("Action", "ListUsers")])
+            .await
+            .status(),
+        200
+    );
+}

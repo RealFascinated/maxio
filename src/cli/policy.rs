@@ -48,7 +48,7 @@ pub async fn run(cmd: PolicyCmd) -> anyhow::Result<()> {
         }
         PolicyCmd::List { database_url } => {
             let store = load_iam_store(&database_url).await?;
-            for p in store.list_managed_policies().await {
+            for p in store.list_managed_policies().await? {
                 println!("{} {}", p.policy_name, p.arn);
             }
         }
@@ -56,7 +56,7 @@ pub async fn run(cmd: PolicyCmd) -> anyhow::Result<()> {
             let store = load_iam_store(&database_url).await?;
             let policy = store
                 .get_managed_policy(&name)
-                .await
+                .await?
                 .ok_or_else(|| anyhow::anyhow!("policy not found"))?;
             println!("{}", serde_json::to_string_pretty(&policy.document)?);
         }
