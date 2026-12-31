@@ -6,7 +6,7 @@ use tokio::io::AsyncReadExt;
 use crate::common::*;
 use diesel::sql_query;
 use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
-use maxio::storage::blob::BlobStorage;
+use maxio::storage::blob::{BlobStorage, TempSweepScope};
 use maxio::storage::compression_job::{CompressionPhase, CompressionState};
 use maxio::storage::{MetadataStore, ObjectStorage, PgMetadataStore, Storage, VersioningState};
 use tempfile::TempDir;
@@ -240,7 +240,10 @@ async fn test_housekeeping_removes_stale_multipart_uploads() {
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::milliseconds(10))
+        .housekeeping_sweep(
+            chrono::Duration::milliseconds(10),
+            TempSweepScope::UploadsOnly,
+        )
         .await;
     assert!(removed >= 1);
 
@@ -315,7 +318,10 @@ async fn test_housekeeping_removes_stale_upload_rows_and_part_files() {
 
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::milliseconds(10))
+        .housekeeping_sweep(
+            chrono::Duration::milliseconds(10),
+            TempSweepScope::UploadsOnly,
+        )
         .await;
 
     assert_eq!(removed, 1);
@@ -362,7 +368,7 @@ async fn test_housekeeping_keeps_fresh_upload_and_completes_it() {
         .unwrap();
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::seconds(3))
+        .housekeeping_sweep(chrono::Duration::seconds(3), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 1);
@@ -428,7 +434,10 @@ async fn test_housekeeping_continues_past_failed_upload_abort() {
     // The oldest stale upload is aborted first, so it takes the failure.
     plan.fail_next_abort(WriteFault::FailBeforeWrite);
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::milliseconds(50))
+        .housekeeping_sweep(
+            chrono::Duration::milliseconds(50),
+            TempSweepScope::UploadsOnly,
+        )
         .await;
 
     assert_eq!(removed, 1);
@@ -489,7 +498,7 @@ async fn test_housekeeping_removes_orphan_upload_dir_without_row() {
         create_aged_orphan_upload_dir(&uploads_dir, &uuid::Uuid::new_v4().to_string(), ONE_HOUR);
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 1);
@@ -513,7 +522,7 @@ async fn test_housekeeping_keeps_recent_orphan_upload_dir() {
     );
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 0);
@@ -540,7 +549,7 @@ async fn test_housekeeping_keeps_orphan_upload_dir_with_recent_part() {
     age_path(&orphan_dir, ONE_HOUR);
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 0);
@@ -583,7 +592,9 @@ async fn test_housekeeping_keeps_aged_upload_dir_with_live_row_and_completes_it(
     age_upload_dir(&upload_dir, TWO_HOURS);
 
     // The row is fresh, so only the directory's age makes it a candidate.
-    let (removed, _) = storage.housekeeping_sweep(chrono::Duration::hours(1)).await;
+    let (removed, _) = storage
+        .housekeeping_sweep(chrono::Duration::hours(1), TempSweepScope::UploadsOnly)
+        .await;
 
     assert_eq!(removed, 0);
     assert!(upload_dir.exists());
@@ -637,7 +648,7 @@ async fn test_housekeeping_keeps_orphan_dir_when_row_exists_in_another_bucket() 
     age_upload_dir(&misplaced_dir, TWO_HOURS);
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 0);
@@ -675,14 +686,14 @@ async fn test_housekeeping_keeps_orphan_dir_when_row_lookup_fails() {
 
     plan.fail_next_upload_lookup();
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
     assert_eq!(removed, 0);
     assert!(orphan_dir.exists());
 
     // The same directory goes once the lookup succeeds, so the failure was the only reason to keep it.
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
     assert_eq!(removed, 1);
     assert!(!orphan_dir.exists());
@@ -721,7 +732,7 @@ async fn test_housekeeping_keeps_entries_that_are_not_orphan_upload_dirs() {
     std::os::unix::fs::symlink(&outside_dir, &symlink).unwrap();
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 0);
@@ -770,7 +781,7 @@ async fn test_housekeeping_removes_orphan_upload_dir_in_write_back_cache() {
         create_aged_orphan_upload_dir(&uploads_dir, &uuid::Uuid::new_v4().to_string(), ONE_HOUR);
 
     let (removed, _) = storage
-        .housekeeping_sweep(chrono::Duration::minutes(10))
+        .housekeeping_sweep(chrono::Duration::minutes(10), TempSweepScope::UploadsOnly)
         .await;
 
     assert_eq!(removed, 1);

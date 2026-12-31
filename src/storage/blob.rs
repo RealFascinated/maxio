@@ -23,6 +23,16 @@ const SMALL_WRITE_READ_CHUNK: usize = 8192;
 /// Temp files not modified for this long are crash leftovers; younger ones may belong to a write in progress.
 pub const TEMP_SWEEP_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Which directories a temp sweep lists. Bucket roots are only read at startup: they can hold
+/// millions of entries, and current temps live in `.uploads`, so the hourly sweep skips them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempSweepScope {
+    /// Bucket roots and their `.uploads`, to catch leftovers from older versions.
+    BucketRootsAndUploads,
+    /// Only each bucket's `.uploads`.
+    UploadsOnly,
+}
+
 pub struct BlobStorage {
     pub(crate) buckets_dir: PathBuf,
     cache: Option<Arc<CacheLayer>>,
@@ -1377,10 +1387,10 @@ impl BlobStorage {
         Ok(())
     }
 
-    pub async fn housekeeping_temp_sweep(&self) -> u64 {
-        let mut temp_removed = sweep_buckets_dir(&self.buckets_dir).await;
+    pub async fn housekeeping_temp_sweep(&self, scope: TempSweepScope) -> u64 {
+        let mut temp_removed = sweep_buckets_dir(&self.buckets_dir, scope).await;
         if let Some(cache) = &self.cache {
-            temp_removed += sweep_buckets_dir(cache.buckets_dir()).await;
+            temp_removed += sweep_buckets_dir(cache.buckets_dir(), scope).await;
         }
         temp_removed
     }
@@ -1544,7 +1554,7 @@ async fn remove_emptied_ancestors(leaf_dirs: HashSet<PathBuf>, root: &Path) {
     }
 }
 
-async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
+async fn sweep_buckets_dir(buckets_dir: &Path, scope: TempSweepScope) -> u64 {
     let mut temp_removed = 0u64;
     let mut bucket_entries = match fs::read_dir(buckets_dir).await {
         Ok(e) => e,
@@ -1559,7 +1569,9 @@ async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
             continue;
         }
         let bucket_dir = bucket_entry.path();
-        temp_removed += sweep_temp_files(&bucket_dir).await;
+        if scope == TempSweepScope::BucketRootsAndUploads {
+            temp_removed += sweep_temp_files(&bucket_dir).await;
+        }
         temp_removed += sweep_temp_files(&bucket_dir.join(".uploads")).await;
     }
 

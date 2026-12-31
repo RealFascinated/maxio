@@ -16,7 +16,8 @@ use crate::server::AppState;
 use crate::storage::{ByteStream, ObjectMeta};
 
 use super::conditions::{
-    ConditionalResult, check_conditions, not_modified_response, parse_range, to_http_date,
+    ConditionalResult, check_conditions, has_conditional_headers, not_modified_response,
+    parse_range, to_http_date,
 };
 use super::object_error;
 use super::tagging::get_object_tagging;
@@ -205,6 +206,17 @@ pub async fn get_object(
             Err(()) => {
                 return Err(S3Error::invalid_range());
             }
+        }
+    }
+
+    // Decide 304/412 from metadata alone, so they never open (or cache-fill from) the payload.
+    if has_conditional_headers(&headers) {
+        let meta = head_requested_object(&state, &bucket, &key, version_id).await?;
+        if let Some(result) = check_conditions(&headers, &meta) {
+            return match result {
+                ConditionalResult::NotModified => Ok(not_modified_response(&meta)),
+                ConditionalResult::PreconditionFailed => Err(S3Error::precondition_failed()),
+            };
         }
     }
 
