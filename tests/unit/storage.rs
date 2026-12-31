@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use maxio::metrics::MetricsRegistry;
 use maxio::metrics::cache_name::OBJECT_DISK;
 use maxio::storage::blob::{
-    BlobStorage, IO_BUFFER_SIZE, PublishedFile, TEMP_SWEEP_MIN_AGE, TempPathGuard, TempSweepScope,
+    BlobStorage, IO_BUFFER_SIZE, PublishedFile, TempPathGuard, TempSweepScope,
     publish_file_over_previous, stream_to_writer,
 };
 use maxio::storage::cache::{CacheLayer, PayloadRows, decode_index, encode_index};
@@ -1836,18 +1836,6 @@ async fn assemble_multipart_single_part_links_and_keeps_part() {
     let _ = tokio::fs::remove_file(&written.tmp_path).await;
 }
 
-/// Backdates a temp file past the sweep's minimum age, as if its writer crashed long ago.
-fn backdate_temp_file(path: &std::path::Path) {
-    let old_modified =
-        std::time::SystemTime::now() - (TEMP_SWEEP_MIN_AGE + Duration::from_secs(60));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(old_modified)
-        .unwrap();
-}
-
 #[tokio::test]
 async fn blob_sweep_keeps_fresh_bucket_root_temp() {
     let data_root = TempDir::new().unwrap();
@@ -1880,10 +1868,13 @@ async fn blob_sweep_removes_old_bucket_root_temp() {
     tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
     let temp_path = bucket_dir.join(".maxio-tmp-crashed");
     tokio::fs::write(&temp_path, b"partial").await.unwrap();
-    backdate_temp_file(&temp_path);
 
+    // A threshold after the write makes the temp look older than the sweep's minimum age.
     let removed = blobs
-        .housekeeping_temp_sweep(TempSweepScope::BucketRootsAndUploads)
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::BucketRootsAndUploads,
+            SystemTime::now() + Duration::from_secs(60),
+        )
         .await;
 
     assert_eq!(removed, 1);
@@ -1903,11 +1894,12 @@ async fn blob_periodic_sweep_leaves_bucket_roots_unswept() {
     let uploads_temp = uploads_dir.join(".maxio-tmp-upload-leftover");
     tokio::fs::write(&root_temp, b"partial").await.unwrap();
     tokio::fs::write(&uploads_temp, b"partial").await.unwrap();
-    backdate_temp_file(&root_temp);
-    backdate_temp_file(&uploads_temp);
 
     let removed = blobs
-        .housekeeping_temp_sweep(TempSweepScope::UploadsOnly)
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::UploadsOnly,
+            SystemTime::now() + Duration::from_secs(60),
+        )
         .await;
 
     assert_eq!(removed, 1);
@@ -1931,11 +1923,12 @@ async fn blob_startup_sweep_removes_bucket_root_and_uploads_temps() {
     let uploads_temp = uploads_dir.join(".maxio-tmp-upload-leftover");
     tokio::fs::write(&root_temp, b"partial").await.unwrap();
     tokio::fs::write(&uploads_temp, b"partial").await.unwrap();
-    backdate_temp_file(&root_temp);
-    backdate_temp_file(&uploads_temp);
 
     let removed = blobs
-        .housekeeping_temp_sweep(TempSweepScope::BucketRootsAndUploads)
+        .housekeeping_temp_sweep_before(
+            TempSweepScope::BucketRootsAndUploads,
+            SystemTime::now() + Duration::from_secs(60),
+        )
         .await;
 
     assert_eq!(removed, 2);
@@ -1974,10 +1967,10 @@ async fn blob_nested_key_crash_leftover_is_swept_once_old() {
     );
     assert!(tokio::fs::try_exists(&temp_path).await.unwrap());
 
-    backdate_temp_file(&temp_path);
+    let threshold_after_write = SystemTime::now() + Duration::from_secs(60);
     assert_eq!(
         blobs
-            .housekeeping_temp_sweep(TempSweepScope::UploadsOnly)
+            .housekeeping_temp_sweep_before(TempSweepScope::UploadsOnly, threshold_after_write)
             .await,
         1
     );
@@ -2202,14 +2195,20 @@ async fn stale_discard_keeps_dirty_cache_file() {
 }
 
 #[tokio::test]
-async fn publish_stamps_backup_mtime_so_temp_sweep_keeps_it() {
-    let root = TempDir::new().unwrap();
-    let final_path = root.path().join("obj.txt");
-    let backup_path = root.path().join(".maxio-tmp-backup");
-    let temp_path = root.path().join(".maxio-tmp-new");
+async fn publish_keeps_swapped_out_file_past_temp_sweep() {
+    // The previous file keeps its two-day-old mtime when swapped out, so the sweep must judge it
+    // by its ctime, which the swap updates.
+    let data_root = TempDir::new().unwrap();
+    let blobs = BlobStorage::new(data_root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let bucket_dir = data_root.path().join("buckets").join("bucket");
+    tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
+    let final_path = bucket_dir.join("obj.txt");
+    let temp_path = bucket_dir.join(".maxio-tmp-new");
     tokio::fs::write(&final_path, b"old").await.unwrap();
     tokio::fs::write(&temp_path, b"new").await.unwrap();
-    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    let two_days_ago = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
     std::fs::File::options()
         .write(true)
         .open(&final_path)
@@ -2217,24 +2216,104 @@ async fn publish_stamps_backup_mtime_so_temp_sweep_keeps_it() {
         .set_modified(two_days_ago)
         .unwrap();
 
-    let _published = publish_file_over_previous(
-        maxio::storage::blob::TempPathGuard::new(temp_path),
-        final_path,
-        backup_path.clone(),
+    let published = publish_file_over_previous(
+        TempPathGuard::new(temp_path),
+        final_path.clone(),
+        bucket_dir.join(".maxio-tmp-backup"),
     )
     .await
     .unwrap();
 
-    let backup_age = std::fs::metadata(&backup_path)
-        .unwrap()
-        .modified()
-        .unwrap()
-        .elapsed()
-        .unwrap();
-    assert!(
-        backup_age < Duration::from_secs(60),
-        "backup age {backup_age:?}"
+    assert_eq!(
+        blobs
+            .housekeeping_temp_sweep(TempSweepScope::BucketRootsAndUploads)
+            .await,
+        0
     );
+    // Dropping the uncommitted publish restores the previous bytes, which proves they survived.
+    drop(published);
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"old");
+}
+
+/// Names of the `.maxio-tmp-*` files directly inside `directory`.
+fn temp_file_names(directory: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".maxio-tmp-"))
+        .collect()
+}
+
+#[tokio::test]
+async fn publish_new_file_moves_temp_inode_into_place() {
+    use std::os::unix::fs::MetadataExt;
+    let root = TempDir::new().unwrap();
+    let final_path = root.path().join("obj.txt");
+    let temp_path = root.path().join(".maxio-tmp-new");
+    tokio::fs::write(&temp_path, b"new").await.unwrap();
+    let temp_inode = std::fs::metadata(&temp_path).unwrap().ino();
+
+    let published = publish_file_over_previous(
+        TempPathGuard::new(temp_path.clone()),
+        final_path.clone(),
+        root.path().join(".maxio-tmp-backup"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::metadata(&final_path).unwrap().ino(), temp_inode);
+    assert!(temp_file_names(root.path()).is_empty());
+    let tasks = tokio_util::task::TaskTracker::new();
+    published.commit(&tasks);
+    tasks.close();
+    tasks.wait().await;
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn publish_overwrite_not_committed_restores_previous_bytes() {
+    let root = TempDir::new().unwrap();
+    let final_path = root.path().join("obj.txt");
+    let temp_path = root.path().join(".maxio-tmp-new");
+    tokio::fs::write(&final_path, b"old").await.unwrap();
+    tokio::fs::write(&temp_path, b"new").await.unwrap();
+
+    let published = publish_file_over_previous(
+        TempPathGuard::new(temp_path),
+        final_path.clone(),
+        root.path().join(".maxio-tmp-backup"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
+    drop(published);
+
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"old");
+    assert!(temp_file_names(root.path()).is_empty());
+}
+
+#[tokio::test]
+async fn publish_overwrite_committed_keeps_new_bytes_and_removes_old() {
+    let root = TempDir::new().unwrap();
+    let final_path = root.path().join("obj.txt");
+    let temp_path = root.path().join(".maxio-tmp-new");
+    tokio::fs::write(&final_path, b"old").await.unwrap();
+    tokio::fs::write(&temp_path, b"new").await.unwrap();
+
+    let published = publish_file_over_previous(
+        TempPathGuard::new(temp_path),
+        final_path.clone(),
+        root.path().join(".maxio-tmp-backup"),
+    )
+    .await
+    .unwrap();
+    let tasks = tokio_util::task::TaskTracker::new();
+    published.commit(&tasks);
+    tasks.close();
+    tasks.wait().await;
+
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
+    assert!(temp_file_names(root.path()).is_empty());
 }
 
 /// Replaces the cache file the way a writeback publish does (pin, swap, mark dirty, unpin).
@@ -2350,9 +2429,9 @@ async fn overlapping_flushes_keep_newest_publish() {
 }
 
 #[tokio::test]
-async fn publish_copies_previous_when_hard_links_fail() {
-    // A backup on another filesystem makes the hard link fail with EXDEV, as it would on a
-    // filesystem without hard links. The previous file must be copied, not renamed away.
+async fn publish_overwrite_ignores_backup_location() {
+    // The overwrite swaps in place, so a backup on another filesystem is never used. The copy
+    // fallback that needs it is covered by `move_previous_aside` tests in blob.rs.
     let root = TempDir::new().unwrap();
     let backup_path =
         std::path::PathBuf::from("/dev/shm").join(format!("maxio-backup-{}", uuid::Uuid::new_v4()));
@@ -2379,12 +2458,15 @@ async fn publish_copies_previous_when_hard_links_fail() {
     .unwrap();
 
     assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
-    assert_eq!(tokio::fs::read(&backup_path).await.unwrap(), b"old");
+    assert!(
+        !backup_path.exists(),
+        "an in-place overwrite never writes a backup"
+    );
     let tasks = tokio_util::task::TaskTracker::new();
     published.commit(&tasks);
     tasks.close();
     tasks.wait().await;
-    assert!(!backup_path.exists(), "committed backup should be removed");
+    assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new");
 }
 
 #[tokio::test]
