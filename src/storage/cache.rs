@@ -2044,10 +2044,18 @@ mod tests {
         let temp_path = layer.buckets_dir().join("bucket/.uploads/flushed");
         write_file(&temp_path, b"new bytes").await;
 
+        let copied_meta = fs::metadata(&cache_path).await.unwrap();
         fs::remove_file(&cache_path).await.unwrap();
         let data_path = root.path().join("data/bucket/key");
         let installed = layer
-            .install_flushed_copy("bucket", "key", &temp_path, &data_path, 9, pin_sequence)
+            .install_flushed_copy(
+                "bucket",
+                "key",
+                &temp_path,
+                &data_path,
+                &copied_meta,
+                pin_sequence,
+            )
             .await
             .unwrap();
 
