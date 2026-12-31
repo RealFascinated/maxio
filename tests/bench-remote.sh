@@ -32,6 +32,11 @@ BENCH_ARGS="$*"
 REMOTE_DIR="/tmp/maxio-bench"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+cleanup() {
+    ssh "$SSH_TARGET" "rm -rf $REMOTE_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
 # --- Copy bench.sh to server ---
 bold "Copying bench.sh to $SSH_TARGET..."
 ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR"
@@ -43,6 +48,3 @@ green "  Done"
 bold "Running benchmark on $SSH_TARGET..."
 echo ""
 ssh -t "$SSH_TARGET" "cd $REMOTE_DIR && ./bench.sh $BENCH_ARGS"
-
-# --- Cleanup remote ---
-ssh "$SSH_TARGET" "rm -rf $REMOTE_DIR" 2>/dev/null || true
