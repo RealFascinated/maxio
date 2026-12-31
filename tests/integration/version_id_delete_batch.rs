@@ -9,7 +9,8 @@ use base64::Engine;
 use diesel::sql_types::{Nullable, Text};
 use diesel::{QueryableByName, sql_query};
 use diesel_async::RunQueryDsl;
-use maxio::storage::{BatchDeleteObject, MetadataStore};
+use maxio::storage::checksum::ChecksumHasher;
+use maxio::storage::{BatchDeleteObject, ChecksumAlgorithm, MetadataStore};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -1138,6 +1139,506 @@ async fn version_id_batch_with_writeback_cache_restores_older_bytes() {
         )
         .await;
     }
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// Base64 CRC32 of `payload`, the value an `x-amz-checksum-crc32` header carries.
+fn crc32_base64(payload: &[u8]) -> String {
+    let mut hasher = ChecksumHasher::new(ChecksumAlgorithm::CRC32);
+    hasher.update(payload);
+    hasher.finalize_base64()
+}
+
+/// Base64 SHA-256 of `payload`, the value an `x-amz-checksum-sha256` header carries.
+fn sha256_base64(payload: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(payload))
+}
+
+/// HEAD of `key`, at `version_id` when one is given. Returns the response headers.
+async fn head_headers(
+    base_url: &str,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+) -> reqwest::header::HeaderMap {
+    let query = version_id
+        .map(|id| format!("?versionId={id}"))
+        .unwrap_or_default();
+    let response = s3_request("HEAD", &format!("{base_url}/{bucket}/{key}{query}"), vec![]).await;
+    assert_eq!(response.status(), 200, "{key}");
+    response.headers().clone()
+}
+
+/// Two keys in one batch. `same.txt` has identical bytes in both versions, which differ only in
+/// tags, ACL and checksum: the older version's must be served once the newer is deleted. `bare.txt`
+/// has its tags, public ACL and checksum only on the deleted version, so none may remain.
+#[tokio::test]
+async fn promotion_serves_older_side_rows_and_clears_deleted_ones() {
+    let (server, _storage, meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-side-rows";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let payload = b"identical bytes".to_vec();
+    let sha256 = sha256_base64(&payload);
+    let crc32 = crc32_base64(&payload);
+
+    let same_older = put_version_with_headers(
+        &base_url,
+        bucket,
+        "same.txt",
+        &payload,
+        vec![
+            ("x-amz-tagging", "env=prod"),
+            ("x-amz-acl", "public-read"),
+            ("x-amz-checksum-sha256", &sha256),
+        ],
+    )
+    .await;
+    let same_newer = put_version_with_headers(
+        &base_url,
+        bucket,
+        "same.txt",
+        &payload,
+        vec![
+            ("x-amz-tagging", "env=dev"),
+            ("x-amz-checksum-crc32", &crc32),
+        ],
+    )
+    .await;
+    let bare_older = put_version(&base_url, bucket, "bare.txt", &payload).await;
+    let bare_newer = put_version_with_headers(
+        &base_url,
+        bucket,
+        "bare.txt",
+        &payload,
+        vec![
+            ("x-amz-tagging", "env=prod"),
+            ("x-amz-acl", "public-read"),
+            ("x-amz-checksum-sha256", &sha256),
+        ],
+    )
+    .await;
+
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let same = ExpectedKey {
+        key: "same.txt".to_string(),
+        current_body: Some(payload.clone()),
+        tags: vec![("env", "prod")],
+        acl_public: true,
+        listed: vec![(same_older.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "same.txt", &same_older).await,
+            payload_of(meta, &data_dir, bucket, "same.txt", &same_newer).await,
+        ],
+        removed: vec![same_newer.clone()],
+    };
+    let bare = ExpectedKey {
+        key: "bare.txt".to_string(),
+        current_body: Some(payload.clone()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(bare_older.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "bare.txt", &bare_older).await,
+            payload_of(meta, &data_dir, bucket, "bare.txt", &bare_newer).await,
+        ],
+        removed: vec![bare_newer.clone()],
+    };
+
+    let body = delete_pairs(
+        &base_url,
+        bucket,
+        &[
+            ("same.txt", Some(&same_newer)),
+            ("bare.txt", Some(&bare_newer)),
+        ],
+    )
+    .await;
+    assert_eq!(deleted_entries(&body).len(), 2, "{body}");
+    assert_key_state(&base_url, bucket, &same).await;
+    assert_key_state(&base_url, bucket, &bare).await;
+    assert_eq!(
+        head_headers(&base_url, bucket, "same.txt", None).await["x-amz-checksum-sha256"],
+        sha256
+    );
+    let bare_head = head_headers(&base_url, bucket, "bare.txt", None).await;
+    assert!(bare_head.get("x-amz-checksum-sha256").is_none());
+    assert!(bare_head.get("x-amz-checksum-crc32").is_none());
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// After promotion, HEAD of the current object carries the older version's checksum, ETag,
+/// Content-Type and Last-Modified, the same as HEAD of that version by id. A promoted multipart
+/// version keeps its part boundaries, so `partNumber` reads return each part's own bytes.
+#[tokio::test]
+async fn promoted_current_serves_older_headers_and_part_sizes() {
+    let (server, _storage, meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-promoted-headers";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let json = br#"{"older":true}"#.to_vec();
+    let json_older_id = put_version_with_headers(
+        &base_url,
+        bucket,
+        "doc.json",
+        &json,
+        vec![
+            ("content-type", "application/json"),
+            ("x-amz-checksum-sha256", &sha256_base64(&json)),
+        ],
+    )
+    .await;
+    let json_newer_id = put_version(&base_url, bucket, "doc.json", b"plain newer bytes").await;
+    let parts = vec![
+        vec![b'm'; 5 * 1024 * 1024],
+        b"tail of the multipart object".to_vec(),
+    ];
+    let parts_older_id = multipart_put(&base_url, bucket, "parts.bin", &parts).await;
+    let parts_newer_id = put_version(&base_url, bucket, "parts.bin", b"plain newer bytes").await;
+
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let json_expected = ExpectedKey {
+        key: "doc.json".to_string(),
+        current_body: Some(json.clone()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(json_older_id.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "doc.json", &json_older_id).await,
+            payload_of(meta, &data_dir, bucket, "doc.json", &json_newer_id).await,
+        ],
+        removed: vec![json_newer_id.clone()],
+    };
+    let parts_expected = ExpectedKey {
+        key: "parts.bin".to_string(),
+        current_body: Some(parts.concat()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(parts_older_id.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "parts.bin", &parts_older_id).await,
+            payload_of(meta, &data_dir, bucket, "parts.bin", &parts_newer_id).await,
+        ],
+        removed: vec![parts_newer_id.clone()],
+    };
+
+    let body = delete_pairs(
+        &base_url,
+        bucket,
+        &[
+            ("doc.json", Some(&json_newer_id)),
+            ("parts.bin", Some(&parts_newer_id)),
+        ],
+    )
+    .await;
+    assert_eq!(deleted_entries(&body).len(), 2, "{body}");
+
+    let older_head = head_headers(&base_url, bucket, "doc.json", Some(&json_older_id)).await;
+    let current_head = head_headers(&base_url, bucket, "doc.json", None).await;
+    for header_name in [
+        "etag",
+        "content-type",
+        "last-modified",
+        "x-amz-checksum-sha256",
+    ] {
+        assert_eq!(
+            current_head[header_name], older_head[header_name],
+            "{header_name}"
+        );
+    }
+    assert_eq!(current_head["content-type"], "application/json");
+    assert_key_state(&base_url, bucket, &json_expected).await;
+    assert_key_state(&base_url, bucket, &parts_expected).await;
+    for (part_number, expected) in [(1, &parts[0]), (2, &parts[1])] {
+        let part = s3_request(
+            "GET",
+            &format!("{base_url}/{bucket}/parts.bin?partNumber={part_number}"),
+            vec![],
+        )
+        .await;
+        assert_eq!(part.status(), 206, "part {part_number}");
+        assert_eq!(part.bytes().await.unwrap().as_ref(), expected.as_slice());
+    }
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// A `null` row carrying tags, a public ACL and a checksum becomes current with all three when the
+/// version above it is deleted.
+#[tokio::test]
+async fn promoted_null_row_serves_its_tags_acl_and_checksum() {
+    let (server, _storage, meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-null-side-rows";
+    create_bucket(&base_url, bucket).await;
+    let payload = null_bytes("null-side.txt");
+    let response = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/{bucket}/null-side.txt"),
+        payload.clone(),
+        vec![
+            ("x-amz-tagging", "env=prod&team=core"),
+            ("x-amz-acl", "public-read"),
+            ("x-amz-checksum-sha256", &sha256_base64(&payload)),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let newer_id = put_version(&base_url, bucket, "null-side.txt", b"versioned newer bytes").await;
+
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let expected = ExpectedKey {
+        key: "null-side.txt".to_string(),
+        current_body: Some(payload.clone()),
+        tags: vec![("env", "prod"), ("team", "core")],
+        acl_public: true,
+        listed: vec![("null".to_string(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "null-side.txt", "null").await,
+            payload_of(meta, &data_dir, bucket, "null-side.txt", &newer_id).await,
+        ],
+        removed: vec![newer_id.clone()],
+    };
+    let body = delete_pairs(&base_url, bucket, &[("null-side.txt", Some(&newer_id))]).await;
+    assert_eq!(deleted_entries(&body).len(), 1, "{body}");
+    assert_key_state(&base_url, bucket, &expected).await;
+    assert_eq!(
+        head_headers(&base_url, bucket, "null-side.txt", None).await["x-amz-checksum-sha256"],
+        sha256_base64(&payload)
+    );
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// In a suspended bucket the top entry is a `null` object or a `null` delete marker. Deleting either
+/// promotes the real version under it. A third key, with only real versions, is batched alongside.
+#[tokio::test]
+async fn suspended_bucket_null_object_and_null_marker_promote_real_versions() {
+    let (server, _storage, meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-suspended-promote";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let null_top_older = put_version(&base_url, bucket, "null-top.txt", b"real one").await;
+    let null_top_newer = put_version(&base_url, bucket, "null-top.txt", b"real two").await;
+    let marker_older = put_version(&base_url, bucket, "marker-top.txt", b"marker real").await;
+    let real_older = put_version(&base_url, bucket, "real-only.txt", b"real a").await;
+    let real_newer = put_version(&base_url, bucket, "real-only.txt", b"real b").await;
+    set_versioning(&base_url, bucket, VERSIONING_SUSPENDED).await;
+    put_object(&base_url, bucket, "null-top.txt", b"null top").await;
+    let marker_id = delete_markers(&base_url, bucket, &["marker-top.txt"]).await[0]
+        .delete_marker_version_id
+        .clone()
+        .unwrap();
+
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let null_top = ExpectedKey {
+        key: "null-top.txt".to_string(),
+        current_body: Some(b"real two".to_vec()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![
+            (null_top_newer.clone(), false),
+            (null_top_older.clone(), false),
+        ],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "null-top.txt", "null").await,
+            payload_of(meta, &data_dir, bucket, "null-top.txt", &null_top_newer).await,
+            payload_of(meta, &data_dir, bucket, "null-top.txt", &null_top_older).await,
+        ],
+        removed: vec!["null".to_string()],
+    };
+    let marker_top = ExpectedKey {
+        key: "marker-top.txt".to_string(),
+        current_body: Some(b"marker real".to_vec()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(marker_older.clone(), false)],
+        payloads: vec![payload_of(meta, &data_dir, bucket, "marker-top.txt", &marker_older).await],
+        removed: vec![],
+    };
+    let real_only = ExpectedKey {
+        key: "real-only.txt".to_string(),
+        current_body: Some(b"real a".to_vec()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(real_older.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "real-only.txt", &real_older).await,
+            payload_of(meta, &data_dir, bucket, "real-only.txt", &real_newer).await,
+        ],
+        removed: vec![real_newer.clone()],
+    };
+
+    let body = delete_pairs(
+        &base_url,
+        bucket,
+        &[
+            ("null-top.txt", Some("null")),
+            ("marker-top.txt", Some(&marker_id)),
+            ("real-only.txt", Some(&real_newer)),
+        ],
+    )
+    .await;
+    assert_eq!(deleted_entries(&body).len(), 3, "{body}");
+    assert_key_state(&base_url, bucket, &null_top).await;
+    assert_key_state(&base_url, bucket, &marker_top).await;
+    assert_key_state(&base_url, bucket, &real_only).await;
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// 300 keys in one request, more than one lock chunk. Each key's newest version goes, and its older
+/// version becomes current with its own bytes.
+#[tokio::test]
+async fn batch_of_300_keys_promotes_every_older_version() {
+    let (server, _storage, _meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let bucket = "vid-300-keys";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let mut newest: Vec<(String, String)> = Vec::new();
+    for index in 0..300 {
+        let key = format!("bulk-{index:03}.txt");
+        put_version(&base_url, bucket, &key, format!("older {key}").as_bytes()).await;
+        let newest_id =
+            put_version(&base_url, bucket, &key, format!("newer {key}").as_bytes()).await;
+        newest.push((key, newest_id));
+    }
+
+    let pairs: Vec<(&str, Option<&str>)> = newest
+        .iter()
+        .map(|(key, version_id)| (key.as_str(), Some(version_id.as_str())))
+        .collect();
+    let body = delete_pairs(&base_url, bucket, &pairs).await;
+    assert_eq!(deleted_entries(&body).len(), 300, "{body}");
+    for (key, _) in &newest {
+        assert_current_bytes(
+            &base_url,
+            bucket,
+            key,
+            Some(format!("older {key}").as_bytes()),
+        )
+        .await;
+    }
+    assert_one_current_version_per_key(&database_url, bucket).await;
+    assert_objects_agree_with_versions(&database_url, bucket).await;
+}
+
+/// One key's older payload file is missing on disk. The request fails as a whole with a 500, which
+/// is today's behaviour and is pinned here, but the other keys are still promoted and serve their
+/// own older bytes. The broken key's bytes are not asserted.
+#[tokio::test]
+async fn missing_older_payload_leaves_other_keys_serving_their_bytes() {
+    let (server, _storage, meta, _database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-missing-payload";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let keys = ["miss-0.txt", "miss-1.txt", "miss-2.txt", "miss-3.txt"];
+    let mut older_ids = Vec::new();
+    let mut newer_ids = Vec::new();
+    for key in keys {
+        older_ids
+            .push(put_version(&base_url, bucket, key, format!("older {key}").as_bytes()).await);
+        newer_ids
+            .push(put_version(&base_url, bucket, key, format!("newer {key}").as_bytes()).await);
+    }
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let (_, missing_path) = payload_of(meta, &data_dir, bucket, "miss-1.txt", &older_ids[1]).await;
+    std::fs::remove_file(&missing_path).unwrap();
+
+    let pairs: Vec<(&str, Option<&str>)> = keys
+        .iter()
+        .zip(&newer_ids)
+        .map(|(key, version_id)| (*key, Some(version_id.as_str())))
+        .collect();
+    let response = s3_request(
+        "POST",
+        &format!("{base_url}/{bucket}?delete"),
+        delete_pairs_body(&pairs),
+    )
+    .await;
+    assert_eq!(response.status(), 500);
+    for (index, key) in keys.iter().enumerate() {
+        if index == 1 {
+            continue;
+        }
+        assert_current_bytes(
+            &base_url,
+            bucket,
+            key,
+            Some(format!("older {key}").as_bytes()),
+        )
+        .await;
+        assert_listed(
+            &base_url,
+            bucket,
+            key,
+            &[(older_ids[index].as_str(), false)],
+        )
+        .await;
+    }
+}
+
+/// A folder key `d/` and its child `d/x` in one batch. A key ending in `/` is always a zero-byte
+/// folder marker, so both versions of `d/` are markers: the newest goes and the older one becomes
+/// current. The child's newest version goes too, and its older version becomes current.
+#[tokio::test]
+async fn folder_key_and_child_key_in_one_batch_promote_their_own_versions() {
+    let (server, _storage, meta, database_url) = start_server_with_database().await;
+    let base_url = server.to_string();
+    let data_dir = server.data_dir().to_string();
+    let bucket = "vid-folder-child";
+    create_bucket(&base_url, bucket).await;
+    set_versioning(&base_url, bucket, VERSIONING_ENABLED).await;
+    let folder_older = put_version(&base_url, bucket, "d/", b"").await;
+    let folder_marker = put_version(&base_url, bucket, "d/", b"").await;
+    let child_older = put_version(&base_url, bucket, "d/x", b"child older").await;
+    let child_newer = put_version(&base_url, bucket, "d/x", b"child newer").await;
+
+    let meta: &dyn MetadataStore = meta.as_ref();
+    let folder = ExpectedKey {
+        key: "d/".to_string(),
+        current_body: Some(Vec::new()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(folder_older.clone(), false)],
+        payloads: vec![],
+        removed: vec![],
+    };
+    let child = ExpectedKey {
+        key: "d/x".to_string(),
+        current_body: Some(b"child older".to_vec()),
+        tags: vec![],
+        acl_public: false,
+        listed: vec![(child_older.clone(), false)],
+        payloads: vec![
+            payload_of(meta, &data_dir, bucket, "d/x", &child_older).await,
+            payload_of(meta, &data_dir, bucket, "d/x", &child_newer).await,
+        ],
+        removed: vec![child_newer.clone()],
+    };
+
+    let body = delete_pairs(
+        &base_url,
+        bucket,
+        &[("d/", Some(&folder_marker)), ("d/x", Some(&child_newer))],
+    )
+    .await;
+    assert_eq!(deleted_entries(&body).len(), 2, "{body}");
+    assert_key_state(&base_url, bucket, &folder).await;
+    assert_key_state(&base_url, bucket, &child).await;
     assert_one_current_version_per_key(&database_url, bucket).await;
     assert_objects_agree_with_versions(&database_url, bucket).await;
 }

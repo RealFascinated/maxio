@@ -1279,8 +1279,9 @@ async fn repoint_current_many(
 }
 
 /// Copies the newest regular entry of each promoted key into `objects`. The object keeps its id
-/// when the key already has one, and the etag change in the upsert fires the trigger that drops its
-/// old side rows. A typed fragment, as `DemoteCurrentEntries` is.
+/// when the key already has one. The upsert assigns `etag`, and the `objects` etag trigger fires on
+/// every etag assignment, even an unchanged value, so it drops the old side rows either way. A typed
+/// fragment, as `DemoteCurrentEntries` is.
 #[derive(diesel::QueryId)]
 struct PromoteToObjects {
     row_ids: Vec<Uuid>,
@@ -1316,9 +1317,9 @@ impl QueryFragment<Pg> for PromoteToObjects {
     }
 }
 
-/// Copies the tags, ACL grants and checksum of each promoted version row to its `objects` row, then
-/// drops the `null` rows among them, which now live only in `objects`. Runs after
-/// `PromoteToObjects`, which creates the `objects` rows it copies into. A typed fragment, as
+/// Copies the tags, ACL grants and checksum of each promoted version row to its `objects` row. Runs
+/// after `PromoteToObjects`, which creates the `objects` rows it copies into. The caller drops the
+/// promoted `null` rows in a separate statement afterwards. A typed fragment, as
 /// `DemoteCurrentNulls` is.
 #[derive(diesel::QueryId)]
 struct CopyPromotedSideRows {

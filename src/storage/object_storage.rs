@@ -42,7 +42,7 @@ const LOST_REPLY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const LIFECYCLE_VERSIONED_CHUNK: usize = 16;
 /// Keys per lock hold when a DeleteObjects batch deletes explicit version ids or writes delete
 /// markers. Each hold costs a fixed number of statements for the whole chunk, not one per key.
-const DELETE_MARKERS_KEY_CHUNK: usize = 256;
+const DELETE_OBJECTS_KEY_CHUNK: usize = 256;
 use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
@@ -878,7 +878,7 @@ impl ObjectStorage {
             .collect();
         version_keys.sort_unstable();
         version_keys.dedup();
-        for key_chunk in version_keys.chunks(DELETE_MARKERS_KEY_CHUNK) {
+        for key_chunk in version_keys.chunks(DELETE_OBJECTS_KEY_CHUNK) {
             let chunk_objects: Vec<BatchDeleteObject> = version_objects
                 .iter()
                 .filter(|object| key_chunk.binary_search(&object.key.as_str()).is_ok())
@@ -910,7 +910,7 @@ impl ObjectStorage {
             .collect();
         marker_keys.sort_unstable();
         marker_keys.dedup();
-        for key_chunk in marker_keys.chunks(DELETE_MARKERS_KEY_CHUNK) {
+        for key_chunk in marker_keys.chunks(DELETE_OBJECTS_KEY_CHUNK) {
             let key_guards = self
                 .key_locks
                 .lock_many(bucket, key_chunk.iter().map(String::as_str))

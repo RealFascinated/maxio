@@ -164,13 +164,18 @@ pub async fn list_versions(base_url: &str, bucket: &str) -> Vec<ListedVersion> {
     listed
 }
 
-/// Path of a version payload file, as `ObjectStorage` lays it out under `.versions/`.
+/// Path of a version payload file, as `BlobStorage::versions_dir` lays it out: a `.versions/`
+/// directory in the key's parent directory, holding one directory named by the key's last segment.
 pub fn version_file_path(data_dir: &str, bucket: &str, key: &str, file_id: &str) -> PathBuf {
+    let key_path = Path::new(key);
+    let parent = key_path.parent().unwrap_or(Path::new(""));
+    let name = key_path.file_name().unwrap_or(std::ffi::OsStr::new(key));
     Path::new(data_dir)
         .join("buckets")
         .join(bucket)
+        .join(parent)
         .join(".versions")
-        .join(key)
+        .join(name)
         .join(format!("{file_id}.data"))
 }
 
