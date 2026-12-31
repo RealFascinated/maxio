@@ -27,7 +27,6 @@ async fn store_keys(storage: &Arc<dyn Storage>, bucket: &str, keys: &[String]) {
             name: bucket.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning: false,
-            cors_rules: None,
             owner_id: maxio::iam::ROOT_CANONICAL_ID.to_string(),
             owner_display_name: maxio::iam::ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(

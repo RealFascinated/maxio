@@ -78,7 +78,7 @@ async fn test_get_object_tagging_no_tags() {
     .await;
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
-    assert!(body.contains("<Tagging>") || body.contains("<TagSet"));
+    assert!(body.contains("<TagSet"));
     assert!(!body.contains("<Tag>"));
 }
 
@@ -138,83 +138,52 @@ async fn test_get_object_tagging_no_such_key() {
 }
 
 #[tokio::test]
-async fn test_put_object_tagging_too_many_tags() {
+async fn test_put_object_tagging_rejects_invalid_tags() {
     let base = start_server().await;
-    s3_request("PUT", &format!("{}/manytagbucket", base), vec![]).await;
+    s3_request("PUT", &format!("{}/invalidtag-bucket", base), vec![]).await;
     s3_request(
         "PUT",
-        &format!("{}/manytagbucket/obj.txt", base),
+        &format!("{}/invalidtag-bucket/obj.txt", base),
         b"data".to_vec(),
     )
     .await;
 
-    let tags: String = (1..=11)
+    let too_many_tags: String = (1..=11)
         .map(|i| format!("<Tag><Key>key{}</Key><Value>val{}</Value></Tag>", i, i))
         .collect();
-    let tagging_xml = format!("<Tagging><TagSet>{}</TagSet></Tagging>", tags);
-    let resp = s3_request(
-        "PUT",
-        &format!("{}/manytagbucket/obj.txt?tagging", base),
-        tagging_xml.into_bytes(),
-    )
-    .await;
-    assert_eq!(resp.status(), 400);
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("InvalidArgument"));
-}
-
-#[tokio::test]
-async fn test_put_object_tagging_key_too_long() {
-    let base = start_server().await;
-    s3_request("PUT", &format!("{}/longtag-bucket", base), vec![]).await;
-    s3_request(
-        "PUT",
-        &format!("{}/longtag-bucket/obj.txt", base),
-        b"data".to_vec(),
-    )
-    .await;
-
     let long_key = "k".repeat(129);
-    let tagging_xml = format!(
-        "<Tagging><TagSet><Tag><Key>{}</Key><Value>v</Value></Tag></TagSet></Tagging>",
-        long_key
-    );
-    let resp = s3_request(
-        "PUT",
-        &format!("{}/longtag-bucket/obj.txt?tagging", base),
-        tagging_xml.into_bytes(),
-    )
-    .await;
-    assert_eq!(resp.status(), 400);
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("InvalidArgument"));
-}
-
-#[tokio::test]
-async fn test_put_object_tagging_value_too_long() {
-    let base = start_server().await;
-    s3_request("PUT", &format!("{}/longval-bucket", base), vec![]).await;
-    s3_request(
-        "PUT",
-        &format!("{}/longval-bucket/obj.txt", base),
-        b"data".to_vec(),
-    )
-    .await;
-
     let long_val = "v".repeat(257);
-    let tagging_xml = format!(
-        "<Tagging><TagSet><Tag><Key>k</Key><Value>{}</Value></Tag></TagSet></Tagging>",
-        long_val
-    );
-    let resp = s3_request(
-        "PUT",
-        &format!("{}/longval-bucket/obj.txt?tagging", base),
-        tagging_xml.into_bytes(),
-    )
-    .await;
-    assert_eq!(resp.status(), 400);
-    let body = resp.text().await.unwrap();
-    assert!(body.contains("InvalidArgument"));
+    let cases = [
+        (
+            "too many tags",
+            format!("<Tagging><TagSet>{}</TagSet></Tagging>", too_many_tags),
+        ),
+        (
+            "key too long",
+            format!(
+                "<Tagging><TagSet><Tag><Key>{}</Key><Value>v</Value></Tag></TagSet></Tagging>",
+                long_key
+            ),
+        ),
+        (
+            "value too long",
+            format!(
+                "<Tagging><TagSet><Tag><Key>k</Key><Value>{}</Value></Tag></TagSet></Tagging>",
+                long_val
+            ),
+        ),
+    ];
+    for (case, tagging_xml) in cases {
+        let resp = s3_request(
+            "PUT",
+            &format!("{}/invalidtag-bucket/obj.txt?tagging", base),
+            tagging_xml.into_bytes(),
+        )
+        .await;
+        assert_eq!(resp.status(), 400, "{case}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("InvalidArgument"), "{case}");
+    }
 }
 
 // UploadPartCopy: copy entire source object as a multipart part

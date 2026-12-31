@@ -57,21 +57,6 @@ pub async fn create_bucket(ctx: &DbContext, meta: &BucketMeta) -> Result<bool, S
         .await
         .map_err(db_err)?;
 
-    if let Some(ref policy) = meta.policy {
-        diesel::insert_into(bucket_policies::table)
-            .values((
-                bucket_policies::bucket_id.eq(bucket_id),
-                bucket_policies::document.eq(policy),
-            ))
-            .execute(&mut conn)
-            .await
-            .map_err(db_err)?;
-    }
-
-    if let Some(ref rules) = meta.cors_rules {
-        replace_cors_rules(&mut conn, bucket_id, rules).await?;
-    }
-
     if let Some(ref acl) = meta.acl {
         replace_bucket_acl(&mut conn, bucket_id, acl).await?;
     }
@@ -85,9 +70,9 @@ pub async fn create_bucket(ctx: &DbContext, meta: &BucketMeta) -> Result<bool, S
             compression: crate::storage::compression::Compression::Lz4,
             owner_id: meta.owner_id.clone(),
             owner_display_name: meta.owner_display_name.clone(),
-            policy: meta.policy.clone(),
+            policy: None,
             acl: meta.acl.clone(),
-            cors_rules: meta.cors_rules.clone().unwrap_or_default(),
+            cors_rules: Vec::new(),
             cors_loaded: true,
         },
     );
@@ -224,7 +209,6 @@ pub async fn list_buckets(ctx: &DbContext) -> Result<Vec<BucketMeta>, StorageErr
             name,
             created_at: format_ts(created_at),
             versioning,
-            cors_rules: None,
             owner_id,
             owner_display_name,
             acl,
@@ -353,7 +337,7 @@ pub async fn fetch_put_bucket_context(
     }
 
     ctx.bucket_cache().record_miss();
-    let started = crate::perf::start();
+    let started = std::time::Instant::now();
     let mut conn = get_conn(ctx.pool()).await?;
     let entry = load_bucket_cache_entry_core(&mut conn, bucket).await?;
     ctx.bucket_cache().insert(bucket, entry.clone());

@@ -19,6 +19,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncRead, BufWriter, ReadBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::fixtures::object_meta_fixture;
+
 /// Stages and publishes a part the way an upload does; returns its etag and size.
 async fn write_test_part(
     blobs: &BlobStorage,
@@ -295,7 +297,12 @@ async fn new_oversized_test_cache(
 /// Reads `key` through the blob layer; a read miss fills the cache in the background.
 async fn read_blob(blobs: &BlobStorage, key: &str, size: u64) -> Vec<u8> {
     let mut stream = blobs
-        .open_object("bucket-a", key, &blob_meta(size), false)
+        .open_object(
+            "bucket-a",
+            key,
+            &object_meta_fixture("obj.txt", size),
+            false,
+        )
         .await
         .unwrap();
     let mut buf = Vec::new();
@@ -552,7 +559,7 @@ async fn blob_read_racing_a_cache_file_removal_serves_data_path() {
         let removal = tokio::spawn(async move {
             let _ = tokio::fs::remove_file(&cache_path).await;
         });
-        let meta = blob_meta(payload.len() as u64);
+        let meta = object_meta_fixture("obj.txt", payload.len() as u64);
         let opened = if i % 2 == 0 {
             blobs.open_object("bucket-a", &key, &meta, false).await
         } else {
@@ -654,26 +661,6 @@ async fn blob_writeback_off_eviction_keeps_newest_clean_entry() {
     );
 }
 
-fn blob_meta(size: u64) -> ObjectMeta {
-    ObjectMeta {
-        key: "obj.txt".to_string(),
-        size,
-        etag: "\"abc\"".to_string(),
-        content_type: "text/plain".to_string(),
-        last_modified: "2025-01-01T00:00:00.000Z".to_string(),
-        owner_id: "owner".to_string(),
-        owner_display_name: "Owner".to_string(),
-        acl: None,
-        version_id: None,
-        is_delete_marker: false,
-        checksum_algorithm: None,
-        checksum_value: None,
-        tags: None,
-        part_sizes: None,
-        compressed_size: None,
-    }
-}
-
 /// Read misses fill the cache in the background; wait for the fill to land.
 async fn wait_for_cache_file(path: &std::path::Path, expected: &[u8]) {
     for _ in 0..200 {
@@ -718,7 +705,7 @@ async fn blob_read_miss_populates_cache_and_records_metrics() {
         .unwrap()
         .with_cache(cache);
 
-    let object_meta = blob_meta(7);
+    let object_meta = object_meta_fixture("obj.txt", 7);
     blobs
         .open_object("bucket-a", "obj.txt", &object_meta, false)
         .await
@@ -797,7 +784,7 @@ async fn blob_stale_cache_file_is_skipped_for_read() {
         .open_object(
             "bucket-a",
             "obj.txt",
-            &blob_meta(payload.len() as u64),
+            &object_meta_fixture("obj.txt", payload.len() as u64),
             false,
         )
         .await
@@ -1088,7 +1075,7 @@ async fn blob_writeback_batch_delete_then_put_in_same_folder_succeeds() {
     put_blob(&blobs, "bucket", "p/b", b"second").await.unwrap();
 
     assert_eq!(
-        tokio::fs::read(blobs.object_write_path("bucket", "p/b").unwrap())
+        tokio::fs::read(blobs.object_write_path("bucket", "p/b"))
             .await
             .unwrap(),
         b"second"
@@ -1186,7 +1173,7 @@ async fn assert_put_at_parent_name_after_delete(writeback: bool) {
         .with_cache(cache);
     put_blob(&blobs, "bucket", "p/a", b"first").await.unwrap();
     blobs
-        .open_object("bucket", "p/a", &blob_meta(5), false)
+        .open_object("bucket", "p/a", &object_meta_fixture("obj.txt", 5), false)
         .await
         .unwrap();
     wait_for_cache_file(&cache_root.path().join("buckets/bucket/p/a"), b"first").await;
@@ -1197,7 +1184,7 @@ async fn assert_put_at_parent_name_after_delete(writeback: bool) {
         .unwrap();
 
     assert_eq!(
-        tokio::fs::read(blobs.object_write_path("bucket", "p").unwrap())
+        tokio::fs::read(blobs.object_write_path("bucket", "p"))
             .await
             .unwrap(),
         b"file"
@@ -2230,7 +2217,9 @@ impl PayloadRows for FakePayloadRows {
         if call < self.failing_calls {
             return Err(StorageError::Io(std::io::Error::other("row read failed")));
         }
-        Ok(self.row_size.map(blob_meta))
+        Ok(self
+            .row_size
+            .map(|size| object_meta_fixture("obj.txt", size)))
     }
 }
 
@@ -2584,7 +2573,7 @@ async fn versioned_read_fixture(
 
 /// Metadata of a versioned object `obj.txt` whose version file is named `v1`.
 fn versioned_read_meta(size: u64) -> ObjectMeta {
-    let mut meta = blob_meta(size);
+    let mut meta = object_meta_fixture("obj.txt", size);
     meta.version_id = Some("v1".to_string());
     meta
 }
@@ -2769,7 +2758,7 @@ async fn versioned_read_of_a_replaced_version_never_enters_the_cache() {
             "cached {cached}"
         );
         assert_eq!(
-            read_versioned_object(&blobs, &blob_meta(11)).await,
+            read_versioned_object(&blobs, &object_meta_fixture("obj.txt", 11)).await,
             b"null-object",
             "cached {cached}"
         );

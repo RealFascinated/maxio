@@ -8,22 +8,11 @@ fn cache_key(bucket: &str, key: &str) -> String {
     format!("{bucket}\0{key}")
 }
 
-fn bucket_prefix(bucket: &str) -> String {
-    format!("{bucket}\0")
-}
-
+/// A cached read result: the object's metadata, or a tombstone saying the key does not exist.
 #[derive(Debug, Clone)]
-enum ReadCacheValue {
+pub enum ReadCacheValue {
     Meta(Arc<ObjectMeta>),
     Absent,
-}
-
-/// Result of a read-cache lookup before hitting Postgres.
-#[derive(Debug, Clone)]
-pub enum ReadCacheLookup {
-    Hit(Arc<ObjectMeta>),
-    Absent,
-    Miss,
 }
 
 /// In-memory cache of current-object read metadata for GET/HEAD hot paths.
@@ -38,12 +27,8 @@ impl ObjectReadCache {
         }
     }
 
-    pub fn lookup(&self, bucket: &str, key: &str) -> ReadCacheLookup {
-        match self.map.get(&cache_key(bucket, key)) {
-            Some(ReadCacheValue::Meta(meta)) => ReadCacheLookup::Hit(meta),
-            Some(ReadCacheValue::Absent) => ReadCacheLookup::Absent,
-            None => ReadCacheLookup::Miss,
-        }
+    pub fn lookup(&self, bucket: &str, key: &str) -> Option<ReadCacheValue> {
+        self.map.get(&cache_key(bucket, key))
     }
 
     pub fn record_miss(&self) {
@@ -73,7 +58,7 @@ impl ObjectReadCache {
     }
 
     pub fn remove_bucket(&self, bucket: &str) {
-        let prefix = bucket_prefix(bucket);
+        let prefix = format!("{bucket}\0");
         self.map.remove_where(|key| key.starts_with(&prefix));
     }
 }

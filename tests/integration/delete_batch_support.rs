@@ -185,7 +185,6 @@ pub async fn create_storage_bucket(storage: &dyn Storage, name: &str, versioning
             name: name.to_string(),
             created_at: "2026-06-07T00:00:00.000Z".to_string(),
             versioning,
-            cors_rules: None,
             owner_id: ROOT_CANONICAL_ID.to_string(),
             owner_display_name: ROOT_DISPLAY_NAME.to_string(),
             acl: Some(maxio::iam::Acl::private(

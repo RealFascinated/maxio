@@ -18,7 +18,7 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Result<Response, S3Error> {
-    let started = crate::perf::start();
+    let started = std::time::Instant::now();
     let query = request.uri().query().unwrap_or("");
 
     tracing::debug!("{} {}", request.method(), request.uri());
@@ -74,7 +74,7 @@ pub async fn auth_middleware(
         ));
     }
 
-    let cred_started = crate::perf::start();
+    let cred_started = std::time::Instant::now();
     let (secret_key, principal) = resolve_credentials(&state, &parsed.access_key).await?;
     crate::perf::done("auth_resolve_credentials", cred_started);
 
@@ -84,7 +84,7 @@ pub async fn auth_middleware(
         &parsed.region,
         &secret_key,
     );
-    let verify_started = crate::perf::start();
+    let verify_started = std::time::Instant::now();
     let valid = signature_v4::verify_with_signing_key(
         method,
         path,
