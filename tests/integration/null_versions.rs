@@ -696,6 +696,9 @@ async fn migration_adds_version_rows_for_objects_without_one() {
             row("lost-version", "1672531200000000-00000001", false)
         ]
     );
+    // Migrating closed the idle connection held above.
+    drop(conn);
+    let mut conn = pool.get().await.unwrap();
     let counts = diesel::sql_query(
         "SELECT (SELECT count(*) FROM object_version_tags t JOIN object_versions v ON v.id = t.object_version_id
                   WHERE v.key = 'lost-version') AS tags,

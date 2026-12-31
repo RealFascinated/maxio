@@ -89,7 +89,7 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
         }
         UserCmd::List { database_url } => {
             let store = load_iam_store(&database_url).await?;
-            for u in store.list_users().await {
+            for u in store.list_users().await? {
                 println!(
                     "{} ({}) keys={}",
                     u.username,

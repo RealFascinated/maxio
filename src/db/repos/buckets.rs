@@ -44,21 +44,35 @@ pub async fn create_bucket(ctx: &DbContext, meta: &BucketMeta) -> Result<bool, S
     let bucket_id = Uuid::new_v4();
     let created_at = parse_ts(&meta.created_at)?;
 
-    diesel::insert_into(buckets::table)
-        .values((
-            buckets::id.eq(bucket_id),
-            buckets::name.eq(&meta.name),
-            buckets::created_at.eq(created_at),
-            buckets::versioning.eq(meta.versioning),
-            buckets::owner_id.eq(&meta.owner_id),
-            buckets::owner_display_name.eq(&meta.owner_display_name),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(db_err)?;
+    // The bucket and its ACL commit together. A concurrent create of the same name loses on the
+    // unique name constraint, which reports the bucket as already existing.
+    let inserted = conn
+        .transaction::<_, diesel::result::Error, _>(async |conn| {
+            diesel::insert_into(buckets::table)
+                .values((
+                    buckets::id.eq(bucket_id),
+                    buckets::name.eq(&meta.name),
+                    buckets::created_at.eq(created_at),
+                    buckets::versioning.eq(meta.versioning),
+                    buckets::owner_id.eq(&meta.owner_id),
+                    buckets::owner_display_name.eq(&meta.owner_display_name),
+                ))
+                .execute(conn)
+                .await?;
 
-    if let Some(ref acl) = meta.acl {
-        replace_bucket_acl(&mut conn, bucket_id, acl).await?;
+            if let Some(ref acl) = meta.acl {
+                replace_bucket_acl(conn, bucket_id, acl).await?;
+            }
+            Ok(())
+        })
+        .await;
+    match inserted {
+        Ok(()) => {}
+        Err(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _,
+        )) => return Ok(false),
+        Err(error) => return Err(db_err(error)),
     }
 
     ctx.bucket_cache().insert(
@@ -576,11 +590,10 @@ async fn replace_bucket_acl(
     conn: &mut diesel_async::AsyncPgConnection,
     bucket_id: Uuid,
     acl: &Acl,
-) -> Result<(), StorageError> {
+) -> Result<(), diesel::result::Error> {
     diesel::delete(bucket_acl_grants::table.filter(bucket_acl_grants::bucket_id.eq(bucket_id)))
         .execute(conn)
-        .await
-        .map_err(db_err)?;
+        .await?;
 
     if !acl.grants.is_empty() {
         let rows: Vec<_> = acl
@@ -602,8 +615,7 @@ async fn replace_bucket_acl(
         diesel::insert_into(bucket_acl_grants::table)
             .values(rows)
             .execute(conn)
-            .await
-            .map_err(db_err)?;
+            .await?;
     }
     Ok(())
 }

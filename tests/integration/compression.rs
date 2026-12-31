@@ -636,3 +636,42 @@ async fn test_range_of_compressed_old_version_reads_that_version() {
         &old[123_456..=234_567]
     );
 }
+
+#[tokio::test]
+async fn compressing_a_checksummed_object_keeps_its_checksum_header() {
+    let (handle, storage) = start_server_with_storage().await;
+    let base_url = handle.to_string();
+    let bucket = "lz4-checksum-header";
+    s3_request("PUT", &format!("{base_url}/{bucket}"), vec![]).await;
+    set_compression(&base_url, bucket, false).await;
+
+    let data = compressible(200_000);
+    let mut hasher =
+        maxio::storage::checksum::ChecksumHasher::new(maxio::storage::ChecksumAlgorithm::SHA256);
+    hasher.update(&data);
+    let checksum = hasher.finalize_base64();
+    let put = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/{bucket}/k"),
+        data.clone(),
+        vec![("x-amz-checksum-sha256", &checksum)],
+    )
+    .await;
+    assert_eq!(put.status(), 200);
+
+    // Read once so the object is cached before the job rewrites it.
+    let before = s3_request("HEAD", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(before.headers()["x-amz-checksum-sha256"], checksum.as_str());
+
+    let outcome = storage.compress_object(bucket, "k").await.unwrap();
+    assert!(matches!(
+        outcome,
+        maxio::storage::compression_job::CompressOutcome::Compressed { .. }
+    ));
+
+    let head = s3_request("HEAD", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(head.headers()["x-amz-checksum-sha256"], checksum.as_str());
+    let get = s3_request("GET", &format!("{base_url}/{bucket}/k"), vec![]).await;
+    assert_eq!(get.headers()["x-amz-checksum-sha256"], checksum.as_str());
+    assert_eq!(get.bytes().await.unwrap().as_ref(), data.as_slice());
+}

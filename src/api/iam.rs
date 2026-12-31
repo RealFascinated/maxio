@@ -127,7 +127,11 @@ async fn get_user(state: &AppState, form: &HashMap<String, String>) -> Result<St
 }
 
 async fn list_users(state: &AppState) -> Result<String, S3Error> {
-    let users = state.user_store.list_users().await;
+    let users = state
+        .user_store
+        .list_users()
+        .await
+        .map_err(S3Error::internal)?;
     Ok(xml::list_users_response(&users))
 }
 
@@ -275,13 +279,18 @@ async fn get_policy(state: &AppState, form: &HashMap<String, String>) -> Result<
         .user_store
         .get_managed_policy(name)
         .await
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::invalid_argument("NoSuchEntity"))?;
     let doc = serde_json::to_string(&policy.document).map_err(S3Error::internal)?;
     Ok(xml::get_policy_response(&policy, &doc))
 }
 
 async fn list_policies(state: &AppState) -> Result<String, S3Error> {
-    let policies = state.user_store.list_managed_policies().await;
+    let policies = state
+        .user_store
+        .list_managed_policies()
+        .await
+        .map_err(S3Error::internal)?;
     Ok(xml::list_policies_response(&policies))
 }
 

@@ -13,16 +13,6 @@ pub fn get_principal(extensions: &http::Extensions) -> Principal {
         .unwrap_or_else(Principal::anonymous)
 }
 
-/// Empty bucket auth for root, which `authorize` allows without consulting policy or ACL.
-fn root_bucket_auth() -> BucketAuthSnapshot {
-    BucketAuthSnapshot {
-        policy: None,
-        acl: None,
-        owner_id: String::new(),
-        owner_display_name: String::new(),
-    }
-}
-
 pub async fn load_bucket_auth(
     state: &AppState,
     bucket: &str,
@@ -67,15 +57,14 @@ pub async fn check_bucket_access(
     principal: &Principal,
     bucket: &str,
     action: &str,
-) -> Result<BucketAuthSnapshot, S3Error> {
+) -> Result<(), S3Error> {
     if principal.is_root {
-        return Ok(root_bucket_auth());
+        return Ok(());
     }
 
     let ctx = load_bucket_auth(state, bucket).await?;
     let resource = crate::iam::authz::bucket_arn(bucket);
-    check_access(state, principal, action, &resource, &ctx, None).await?;
-    Ok(ctx)
+    check_access(state, principal, action, &resource, &ctx, None).await
 }
 
 /// Decides `action` on each key of one bucket with the rules `check_object_access` applies to a
@@ -148,9 +137,9 @@ pub async fn check_object_access(
     bucket: &str,
     key: &str,
     action: &str,
-) -> Result<BucketAuthSnapshot, S3Error> {
+) -> Result<(), S3Error> {
     if principal.is_root {
-        return Ok(root_bucket_auth());
+        return Ok(());
     }
 
     let ctx = load_bucket_auth(state, bucket).await?;
@@ -163,12 +152,11 @@ pub async fn check_object_access(
         .await
         .is_ok()
     {
-        return Ok(ctx);
+        return Ok(());
     }
 
     // Bucket-level check denied — the object ACL may still grant access (e.g. an
     // object with public-read inside a private bucket).
     let object_acl = state.storage.get_object_acl(bucket, key).await.ok();
-    check_access(state, principal, action, &arn, &ctx, object_acl.as_ref()).await?;
-    Ok(ctx)
+    check_access(state, principal, action, &arn, &ctx, object_acl.as_ref()).await
 }

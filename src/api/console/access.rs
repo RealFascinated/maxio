@@ -52,7 +52,6 @@ pub(crate) async fn console_bucket_check(
 ) -> Result<(), ConsoleError> {
     check_bucket_access(state, &session.principal(), bucket, action)
         .await
-        .map(|_| ())
         .map_err(ConsoleError::S3)
 }
 
@@ -103,7 +102,6 @@ pub(crate) async fn console_object_check(
 ) -> Result<(), ConsoleError> {
     check_object_access(state, &session.principal(), bucket, key, action)
         .await
-        .map(|_| ())
         .map_err(ConsoleError::S3)
 }
 

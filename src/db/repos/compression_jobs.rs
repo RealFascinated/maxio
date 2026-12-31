@@ -144,7 +144,7 @@ pub async fn set_object_compressed_size(
 ) -> Result<bool, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket).await?;
-    let updated_row = diesel::update(
+    let updated_rows = diesel::update(
         objects::table
             .filter(objects::bucket_id.eq(bucket_id))
             .filter(objects::key.eq(key))
@@ -152,25 +152,22 @@ pub async fn set_object_compressed_size(
             .filter(objects::compressed_size.is_null()),
     )
     .set(objects::compressed_size.eq(compressed_size as i64))
-    .returning(super::objects::ObjectRow::as_returning())
-    .get_result(&mut conn)
+    .execute(&mut conn)
     .await
-    .optional()
     .map_err(db_err)?;
-    match updated_row {
-        Some(row) => {
-            ctx.object_read_cache()
-                .insert(bucket, key, super::objects::row_into_read_meta(row));
-            Ok(true)
-        }
-        None => Ok(false),
+    if updated_rows == 0 {
+        return Ok(false);
     }
+    // A cached entry built from this update would lack the checksum, so the next read reloads it.
+    ctx.object_read_cache().remove(bucket, key);
+    Ok(true)
 }
 
 /// Version counterpart of [`set_object_compressed_size`]. When the version is the key's current
 /// object, the `objects` row takes the same size, overwriting any other value. Otherwise its reads
 /// would reject the version file that compression is about to publish. The `objects` row is locked
-/// first, the order other key writes use, and the read cache is refreshed from that row.
+/// first, the order other key writes use, and the key's cached entry is dropped, because the row
+/// here carries no checksum.
 pub async fn set_version_compressed_size(
     ctx: &DbContext,
     bucket: &str,
@@ -181,7 +178,7 @@ pub async fn set_version_compressed_size(
 ) -> Result<bool, StorageError> {
     let mut conn = get_conn(ctx.pool()).await?;
     let bucket_id = resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket).await?;
-    let (updated, current_row) = conn
+    let (updated, current_updated) = conn
         .transaction::<_, StorageError, _>(async |conn| {
             let current: Option<ObjectRow> = objects::table
                 .filter(objects::bucket_id.eq(bucket_id))
@@ -205,27 +202,24 @@ pub async fn set_version_compressed_size(
             .await
             .map_err(db_err)?;
             if updated == 0 {
-                return Ok((false, None));
+                return Ok((false, false));
             }
-            let current_row = match current {
+            let current_updated = match current {
                 Some(row) if row.version_id.as_deref() == Some(version_id) && row.etag == etag => {
-                    Some(
-                        diesel::update(objects::table.filter(objects::id.eq(row.id)))
-                            .set(objects::compressed_size.eq(compressed_size as i64))
-                            .returning(ObjectRow::as_returning())
-                            .get_result(conn)
-                            .await
-                            .map_err(db_err)?,
-                    )
+                    diesel::update(objects::table.filter(objects::id.eq(row.id)))
+                        .set(objects::compressed_size.eq(compressed_size as i64))
+                        .execute(conn)
+                        .await
+                        .map_err(db_err)?;
+                    true
                 }
-                _ => None,
+                _ => false,
             };
-            Ok((true, current_row))
+            Ok((true, current_updated))
         })
         .await?;
-    if let Some(row) = current_row {
-        ctx.object_read_cache()
-            .insert(bucket, key, super::objects::row_into_read_meta(row));
+    if current_updated {
+        ctx.object_read_cache().remove(bucket, key);
     }
     Ok(updated)
 }

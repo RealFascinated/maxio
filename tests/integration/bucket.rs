@@ -281,3 +281,50 @@ async fn test_delete_bucket_never_drops_concurrent_put() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_create_bucket_with_invalid_acl_header_creates_nothing() {
+    let base_url = start_server().await;
+    let bucket = "bucket-bad-acl";
+
+    let create = s3_request_with_headers(
+        "PUT",
+        &format!("{base_url}/{bucket}"),
+        vec![],
+        vec![("x-amz-acl", "not-a-canned-acl")],
+    )
+    .await;
+    assert_eq!(create.status(), 400);
+
+    let head = s3_request("HEAD", &format!("{base_url}/{bucket}"), vec![]).await;
+    assert_eq!(head.status(), 404);
+}
+
+#[tokio::test]
+async fn test_concurrent_create_bucket_same_name_has_one_winner() {
+    let base_url = start_server().await;
+    let url = format!("{base_url}/concurrent-bucket");
+
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let url = url.clone();
+            tokio::spawn(async move { s3_request("PUT", &url, vec![]).await.status().as_u16() })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for handle in handles {
+        statuses.push(handle.await.unwrap());
+    }
+
+    assert_eq!(
+        statuses.iter().filter(|status| **status == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert!(
+        statuses
+            .iter()
+            .all(|status| *status == 200 || *status == 409),
+        "{statuses:?}"
+    );
+}

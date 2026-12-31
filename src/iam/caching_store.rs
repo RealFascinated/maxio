@@ -374,7 +374,7 @@ impl IamStore for CachingIamStore {
         &self,
         access_key_id: &str,
         secret_access_key: &str,
-    ) -> Option<IamUser> {
+    ) -> Result<Option<IamUser>, StorageError> {
         self.state
             .inner
             .lookup_by_credentials(access_key_id, secret_access_key)
@@ -385,7 +385,7 @@ impl IamStore for CachingIamStore {
         Ok(self.state.user(username).await?.map(Arc::unwrap_or_clone))
     }
 
-    async fn list_users(&self) -> Vec<IamUser> {
+    async fn list_users(&self) -> Result<Vec<IamUser>, StorageError> {
         self.state.inner.list_users().await
     }
 
@@ -419,11 +419,11 @@ impl IamStore for CachingIamStore {
         Ok(loaded.unwrap_or_default())
     }
 
-    async fn get_managed_policy(&self, name: &str) -> Option<ManagedPolicy> {
+    async fn get_managed_policy(&self, name: &str) -> Result<Option<ManagedPolicy>, StorageError> {
         self.state.inner.get_managed_policy(name).await
     }
 
-    async fn list_managed_policies(&self) -> Vec<ManagedPolicy> {
+    async fn list_managed_policies(&self) -> Result<Vec<ManagedPolicy>, StorageError> {
         self.state.inner.list_managed_policies().await
     }
 

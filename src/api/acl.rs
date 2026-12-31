@@ -37,7 +37,8 @@ pub async fn handle_bucket_put_acl(
     body: Body,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    let ctx = check_bucket_access(&state, &principal, &bucket, "s3:PutBucketAcl").await?;
+    check_bucket_access(&state, &principal, &bucket, "s3:PutBucketAcl").await?;
+    let ctx = load_bucket_auth(&state, &bucket).await?;
     let acl = parse_acl_input(
         &headers,
         body,
@@ -81,7 +82,8 @@ pub async fn handle_object_put_acl(
     body: Body,
     principal: Principal,
 ) -> Result<Response<Body>, S3Error> {
-    let ctx = check_object_access(&state, &principal, &bucket, &key, "s3:PutObjectAcl").await?;
+    check_object_access(&state, &principal, &bucket, &key, "s3:PutObjectAcl").await?;
+    let ctx = load_bucket_auth(&state, &bucket).await?;
     let acl = parse_acl_input(
         &headers,
         body,
@@ -102,7 +104,7 @@ pub async fn handle_object_put_acl(
     Ok(StatusCode::OK.into_response())
 }
 
-fn parse_canned_acl_header(
+pub(crate) fn parse_canned_acl_header(
     headers: &HeaderMap,
     owner_id: &str,
     owner_display_name: &str,
@@ -223,23 +225,6 @@ fn acl_to_response(acl: Acl) -> Result<Response<Body>, S3Error> {
     };
     let xml = to_xml(&xml_acl).map_err(S3Error::internal)?;
     Ok(xml_response(xml))
-}
-
-pub async fn apply_create_bucket_acl(
-    state: &AppState,
-    bucket: &str,
-    headers: &HeaderMap,
-    owner_id: &str,
-    owner_display_name: &str,
-) -> Result<(), S3Error> {
-    if let Some(acl) = parse_canned_acl_header(headers, owner_id, owner_display_name, None, None)? {
-        state
-            .storage
-            .put_bucket_acl(bucket, acl)
-            .await
-            .map_err(S3Error::internal)?;
-    }
-    Ok(())
 }
 
 /// Parses the canned ACL a PUT asks for. The caller stores it with the object's row, so a bad

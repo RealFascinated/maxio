@@ -24,14 +24,13 @@ fn ok_or_bad_request(result: Result<(), String>) -> Response {
 }
 
 pub async fn list_users_api(State(state): State<AppState>) -> impl IntoResponse {
-    let users: Vec<_> = state
-        .user_store
-        .list_users()
-        .await
-        .into_iter()
-        .map(|u| admin_views::user_json(&u))
-        .collect();
-    (StatusCode::OK, Json(serde_json::json!({ "users": users }))).into_response()
+    match state.user_store.list_users().await {
+        Ok(users) => {
+            let users: Vec<_> = users.iter().map(admin_views::user_json).collect();
+            (StatusCode::OK, Json(serde_json::json!({ "users": users }))).into_response()
+        }
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 pub async fn create_user_key_api(
@@ -159,18 +158,20 @@ pub async fn detach_user_policy_api(
 }
 
 pub async fn list_policies_api(State(state): State<AppState>) -> impl IntoResponse {
-    let policies: Vec<_> = state
-        .user_store
-        .list_managed_policies()
-        .await
-        .into_iter()
-        .map(|p| admin_views::policy_summary_json(&p))
-        .collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "policies": policies })),
-    )
-        .into_response()
+    match state.user_store.list_managed_policies().await {
+        Ok(policies) => {
+            let policies: Vec<_> = policies
+                .iter()
+                .map(admin_views::policy_summary_json)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "policies": policies })),
+            )
+                .into_response()
+        }
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -208,8 +209,9 @@ pub async fn get_policy_api(
     Path(name): Path<String>,
 ) -> impl IntoResponse {
     match state.user_store.get_managed_policy(&name).await {
-        Some(p) => (StatusCode::OK, Json(admin_views::policy_detail_json(&p))).into_response(),
-        None => error_response(StatusCode::NOT_FOUND, "Policy not found"),
+        Ok(Some(p)) => (StatusCode::OK, Json(admin_views::policy_detail_json(&p))).into_response(),
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "Policy not found"),
+        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
