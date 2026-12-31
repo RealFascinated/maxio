@@ -991,6 +991,9 @@ impl CacheLayer {
                 m.record_drive_read_op();
             }
             self.state_handle.record_hit(bucket, key, size);
+            // The caller drops the fill's bytes from the in-progress total next. Counting the entry
+            // first keeps the cache from looking emptier than it is and starting another fill.
+            self.state_handle.drain().await;
         }
         Ok(())
     }
@@ -1759,6 +1762,22 @@ mod tests {
                 .len(),
             4096
         );
+    }
+
+    #[tokio::test]
+    async fn finished_fill_is_counted_before_it_leaves_the_in_progress_total() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let data_path = root.path().join("data/bucket/key");
+        write_file(&data_path, b"contents").await;
+        let fill_id = layer.start_fill("bucket", "key", 8, 8).unwrap();
+
+        layer
+            .fill_from_data("bucket", "key", fill_id, &data_path)
+            .await
+            .unwrap();
+
+        assert_eq!(layer.state.total_size(), 8);
     }
 
     #[tokio::test]
