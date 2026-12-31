@@ -1466,8 +1466,15 @@ impl CacheLayer {
         };
         let installed = match copied {
             Ok(()) => {
-                self.install_flushed_copy(bucket, key, &temp_path, &data_path, &cache_meta, pin_sequence)
-                    .await
+                self.install_flushed_copy(
+                    bucket,
+                    key,
+                    &temp_path,
+                    &data_path,
+                    &cache_meta,
+                    pin_sequence,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
