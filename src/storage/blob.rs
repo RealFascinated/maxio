@@ -10,9 +10,10 @@ use base64::Engine;
 use rand::RngExt;
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio_util::task::TaskTracker;
@@ -1377,10 +1378,18 @@ impl BlobStorage {
         Ok(())
     }
 
+    /// Removes crash-leftover temp files older than `TEMP_SWEEP_MIN_AGE`.
     pub async fn housekeeping_temp_sweep(&self) -> u64 {
-        let mut temp_removed = sweep_buckets_dir(&self.buckets_dir).await;
+        self.housekeeping_temp_sweep_before(SystemTime::now() - TEMP_SWEEP_MIN_AGE)
+            .await
+    }
+
+    /// Removes temp files whose last change (the later of mtime and ctime) is before
+    /// `stale_before`. A temp is kept when its times cannot be read or lie in the future.
+    pub async fn housekeeping_temp_sweep_before(&self, stale_before: SystemTime) -> u64 {
+        let mut temp_removed = sweep_buckets_dir(&self.buckets_dir, stale_before).await;
         if let Some(cache) = &self.cache {
-            temp_removed += sweep_buckets_dir(cache.buckets_dir()).await;
+            temp_removed += sweep_buckets_dir(cache.buckets_dir(), stale_before).await;
         }
         temp_removed
     }
@@ -1544,7 +1553,7 @@ async fn remove_emptied_ancestors(leaf_dirs: HashSet<PathBuf>, root: &Path) {
     }
 }
 
-async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
+async fn sweep_buckets_dir(buckets_dir: &Path, stale_before: SystemTime) -> u64 {
     let mut temp_removed = 0u64;
     let mut bucket_entries = match fs::read_dir(buckets_dir).await {
         Ok(e) => e,
@@ -1559,8 +1568,8 @@ async fn sweep_buckets_dir(buckets_dir: &Path) -> u64 {
             continue;
         }
         let bucket_dir = bucket_entry.path();
-        temp_removed += sweep_temp_files(&bucket_dir).await;
-        temp_removed += sweep_temp_files(&bucket_dir.join(".uploads")).await;
+        temp_removed += sweep_temp_files(&bucket_dir, stale_before).await;
+        temp_removed += sweep_temp_files(&bucket_dir.join(".uploads"), stale_before).await;
     }
 
     temp_removed
@@ -1845,7 +1854,8 @@ pub struct StagedPart {
 /// A temp file swapped in over its final path, waiting for its row to be recorded.
 pub struct PublishedFile {
     final_path: PathBuf,
-    /// Hard link to the previous file's bytes; `None` when there was no previous file.
+    /// The previous file's bytes, kept at the temp path after an in-place exchange or at the backup
+    /// path after a fallback; `None` when there was no previous file.
     previous: Option<TempPathGuard>,
     committed: bool,
 }
@@ -1899,12 +1909,15 @@ impl Drop for PublishedFile {
     }
 }
 
-/// Swaps `temp` in over `final_path`, keeping the previous file at `backup_path` until the
-/// returned `PublishedFile` is committed. A new file is hard-linked into place, which leaves the
-/// rename-over path (and its flush cost) to overwrites. An overwrite first moves the previous file
-/// aside (a hard link, or a copy where hard links are unavailable) so an uncommitted `PublishedFile`
-/// can put it back. `backup_path` should be on the same filesystem as `final_path`. Must run under
-/// the key's or upload's lock.
+/// Swaps `temp` in over `final_path` and returns a `PublishedFile` that keeps the previous file
+/// until it is committed. A new file is renamed into place with `RENAME_NOREPLACE`, so the temp's
+/// inode becomes the final file and no temp name is left behind. An overwrite atomically exchanges
+/// the temp with the previous file (`RENAME_EXCHANGE`), so the old bytes sit at the temp path until
+/// commit removes them or an uncommitted drop renames them back. Where the filesystem lacks these
+/// flags, or the exchange is refused, the previous file is moved aside to `backup_path` (a hard
+/// link, or a copy where hard links are unavailable) and the temp is renamed over it.
+/// `backup_path` should be on the same filesystem as `final_path`. Must run under the key's or
+/// upload's lock.
 pub async fn publish_file_over_previous(
     temp: TempPathGuard,
     final_path: PathBuf,
@@ -1918,6 +1931,61 @@ pub async fn publish_file_over_previous(
         .map_err(|error| StorageError::Io(std::io::Error::other(error)))?
 }
 
+/// Renames `from` to `to` unless `to` exists, atomically. Non-Linux targets report `Unsupported`.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Atomically swaps the names `from` and `to`. Non-Linux targets report `Unsupported`.
+#[cfg(target_os = "linux")]
+fn rename_exchange(from: &Path, to: &Path) -> std::io::Result<()> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_exchange(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// True when a rename flag cannot be used here (old kernel, filesystem without support, another
+/// platform, or a cross-device exchange), so the caller falls back to the link and copy path.
+fn is_rename_flag_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    let Some(raw_os_error) = error.raw_os_error() else {
+        return false;
+    };
+    [
+        rustix::io::Errno::INVAL,
+        rustix::io::Errno::NOSYS,
+        rustix::io::Errno::OPNOTSUPP,
+        rustix::io::Errno::XDEV,
+    ]
+    .iter()
+    .any(|errno| errno.raw_os_error() == raw_os_error)
+}
+
 /// Blocking body of `publish_file_over_previous`.
 fn swap_over_previous(
     mut temp: TempPathGuard,
@@ -1925,15 +1993,34 @@ fn swap_over_previous(
     backup_path: PathBuf,
 ) -> Result<PublishedFile, StorageError> {
     let final_dir = final_path.parent().unwrap_or_else(|| Path::new("."));
-    let linked = retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
-        std::fs::hard_link(&temp.path, &final_path)
-    });
-    if linked.is_ok() {
-        return Ok(PublishedFile {
-            final_path,
-            previous: None,
-            committed: false,
+    let no_replace =
+        retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+            rename_no_replace(&temp.path, &final_path)
         });
+    match no_replace {
+        Ok(()) => {
+            temp.disarm();
+            return Ok(PublishedFile {
+                final_path,
+                previous: None,
+                committed: false,
+            });
+        }
+        Err(error) if is_rename_flag_unsupported(&error) => {
+            let linked =
+                retry_after_creating_dir_blocking(final_dir, Some(temp.path.as_path()), || {
+                    std::fs::hard_link(&temp.path, &final_path)
+                });
+            if linked.is_ok() {
+                return Ok(PublishedFile {
+                    final_path,
+                    previous: None,
+                    committed: false,
+                });
+            }
+        }
+        // Anything else (including EEXIST) is decided by the checks below.
+        Err(_) => {}
     }
     let existing = match std::fs::symlink_metadata(&final_path) {
         Ok(metadata) => Some(metadata),
@@ -1964,6 +2051,20 @@ fn swap_over_previous(
             previous: None,
             committed: false,
         });
+    }
+    match rename_exchange(&temp.path, &final_path) {
+        Ok(()) => {
+            return Ok(PublishedFile {
+                final_path,
+                previous: Some(temp),
+                committed: false,
+            });
+        }
+        // A vanished previous file (ENOENT) takes the fallback, which then has nothing to move aside.
+        Err(error)
+            if is_rename_flag_unsupported(&error)
+                || error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::Io(error)),
     }
     let previous = move_previous_aside(&final_path, backup_path)?;
     let published = PublishedFile {
@@ -2000,10 +2101,11 @@ fn remove_empty_directory_tree(directory: &Path) -> bool {
     std::fs::remove_dir(directory).is_ok()
 }
 
-/// Keeps a copy of the current file at `backup_path` so an uncommitted publish can restore it. A
-/// hard link is tried first. Where that fails (no hard links, or a different filesystem) the file
-/// is copied instead, never renamed, so `final_path` keeps its bytes until the new file replaces
-/// them. Returns `None` when the file vanished, since there is nothing to restore.
+/// Fallback for `swap_over_previous` when the in-place exchange is unavailable. Keeps a copy of the
+/// current file at `backup_path` so an uncommitted publish can restore it. A hard link is tried
+/// first. Where that fails (no hard links, or a different filesystem) the file is copied instead,
+/// never renamed, so `final_path` keeps its bytes until the new file replaces them. Returns `None`
+/// when the file vanished, since there is nothing to restore.
 fn move_previous_aside(
     final_path: &Path,
     backup_path: PathBuf,
@@ -2020,20 +2122,7 @@ fn move_previous_aside(
             }
         },
     }
-    let backup = TempPathGuard::new(backup_path);
-    // The temp sweep removes stale temp files by mtime. A hard-linked backup shares the previous
-    // file's inode, whose mtime is old, so stamp it now while the backup is in use. A failure
-    // here must not fail the publish: the previous file is still in place and restorable.
-    if let Err(error) = std::fs::File::open(&backup.path)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
-    {
-        tracing::warn!(
-            "failed to stamp backup {} as recent: {}",
-            backup.path.display(),
-            error
-        );
-    }
-    Ok(Some(backup))
+    Ok(Some(TempPathGuard::new(backup_path)))
 }
 
 /// Copy `reader` into `writer` using a fixed-size buffer (never the whole object).
@@ -2090,20 +2179,30 @@ async fn remove_empty_parents(obj_path: &Path, bucket_dir: &Path) {
     }
 }
 
-/// True when `entry` was last modified at least `TEMP_SWEEP_MIN_AGE` ago. Unreadable or future
-/// timestamps count as fresh, so an unknown temp is kept rather than deleted.
-async fn is_stale_temp(entry: &fs::DirEntry) -> bool {
+/// The later of `metadata`'s mtime and ctime. A file swapped into place keeps its old mtime, but
+/// renames and links always set ctime, so this is when the file last became a temp or was touched.
+/// Returns `None` when either time is unavailable.
+fn last_change_time(metadata: &std::fs::Metadata) -> Option<SystemTime> {
+    let modified = metadata.modified().ok()?;
+    let changed = UNIX_EPOCH
+        + Duration::new(
+            metadata.ctime().max(0) as u64,
+            metadata.ctime_nsec().clamp(0, 999_999_999) as u32,
+        );
+    Some(modified.max(changed))
+}
+
+/// True when `entry`'s last change is before `stale_before`. Unreadable or future timestamps count
+/// as fresh, so an unknown temp is kept rather than deleted.
+async fn is_stale_temp(entry: &fs::DirEntry, stale_before: SystemTime) -> bool {
     let Ok(metadata) = entry.metadata().await else {
         return false;
     };
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age >= TEMP_SWEEP_MIN_AGE)
+    last_change_time(&metadata)
+        .is_some_and(|changed| changed < stale_before && changed <= SystemTime::now())
 }
 
-async fn sweep_temp_files(dir: &Path) -> u64 {
+async fn sweep_temp_files(dir: &Path, stale_before: SystemTime) -> u64 {
     let mut removed = 0u64;
     let mut entries = match fs::read_dir(dir).await {
         Ok(e) => e,
@@ -2111,7 +2210,7 @@ async fn sweep_temp_files(dir: &Path) -> u64 {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(".maxio-tmp-") || !is_stale_temp(&entry).await {
+        if !name.starts_with(".maxio-tmp-") || !is_stale_temp(&entry, stale_before).await {
             continue;
         }
         let path = entry.path();
@@ -2134,4 +2233,29 @@ async fn sweep_temp_files(dir: &Path) -> u64 {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_previous_aside_copies_when_backup_is_on_another_filesystem() {
+        // A backup on another filesystem makes the hard link fail with EXDEV, as it would on a
+        // filesystem without hard links. The previous file must be copied, not renamed away.
+        let root = tempfile::TempDir::new().unwrap();
+        let backup_path =
+            PathBuf::from("/dev/shm").join(format!("maxio-backup-{}", uuid::Uuid::new_v4()));
+        let final_path = root.path().join("obj.txt");
+        std::fs::write(&final_path, b"old").unwrap();
+
+        let backup = move_previous_aside(&final_path, backup_path.clone())
+            .unwrap()
+            .expect("the previous file exists");
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"old");
+        drop(backup);
+        assert!(!backup_path.exists());
+    }
 }
