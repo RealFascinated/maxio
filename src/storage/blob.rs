@@ -793,7 +793,12 @@ impl BlobStorage {
                     let cache_path = cache.object_path(&bucket_name, &key);
                     let _ = remove_file_if_exists(&cache_path).await;
                 }
-                let _ = remove_file_if_exists(&obj_path).await;
+                if let Err(error) = remove_file_if_exists(&obj_path).await {
+                    tracing::warn!(
+                        "Failed to remove deleted object file {}: {error}",
+                        obj_path.display()
+                    );
+                }
             }));
         }
         for handle in handles {

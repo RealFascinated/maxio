@@ -27,16 +27,9 @@ pub async fn upsert_object(
     ctx: &DbContext,
     bucket_name: &str,
     meta: &ObjectMeta,
-    put_ctx: Option<&PutBucketContext>,
+    put_ctx: &PutBucketContext,
 ) -> Result<(), StorageError> {
-    let bucket_id = if let Some(put) = put_ctx {
-        put.bucket_id
-    } else if let Some(entry) = ctx.bucket_cache().get(bucket_name) {
-        entry.id
-    } else {
-        let mut conn = get_conn(ctx.pool()).await?;
-        resolve_bucket_id(ctx.bucket_cache(), &mut conn, bucket_name).await?
-    };
+    let bucket_id = put_ctx.bucket_id;
     let last_modified = parse_ts(&meta.last_modified)?;
     if has_tags_or_acl(meta) {
         let mut conn = get_conn(ctx.pool()).await?;
@@ -84,15 +77,18 @@ pub(super) async fn upsert_object_in_transaction(
     last_modified: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), diesel::result::Error> {
     let object_id = upsert_object_row(conn, bucket_id, meta, last_modified).await?;
-    insert_object_tags(conn, object_id, meta.tags.as_ref()).await?;
-    insert_object_acl(conn, object_id, meta.acl.as_ref()).await?;
-    insert_object_checksum(
-        conn,
-        object_id,
-        meta.checksum_algorithm,
-        meta.checksum_value.as_deref(),
-    )
-    .await
+    if let Some(tags) = meta.tags.as_ref() {
+        insert_object_tags(conn, object_id, tags).await?;
+    }
+    if let Some(acl) = meta.acl.as_ref() {
+        insert_object_acl(conn, object_id, acl).await?;
+    }
+    if let (Some(algorithm), Some(value)) =
+        (meta.checksum_algorithm, meta.checksum_value.as_deref())
+    {
+        insert_object_checksum(conn, object_id, algorithm, value).await?;
+    }
+    Ok(())
 }
 
 /// Upserts the `objects` row without its side rows and returns its id. Replacing an existing row
@@ -521,34 +517,32 @@ async fn replace_object_tags(
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_tags(conn, object_id, Some(tags))
+    insert_object_tags(conn, object_id, tags)
         .await
         .map_err(db_err)
 }
 
-/// Inserts the tag rows of an object whose old tag rows are already gone. `None` or empty inserts nothing.
+/// Inserts the tag rows of an object whose old tag rows are already gone. Empty tags insert nothing.
 async fn insert_object_tags(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    tags: Option<&HashMap<String, String>>,
+    tags: &HashMap<String, String>,
 ) -> Result<(), diesel::result::Error> {
-    if let Some(tags) = tags {
-        if !tags.is_empty() {
-            let rows: Vec<_> = tags
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        object_tags::object_id.eq(object_id),
-                        object_tags::tag_key.eq(k.as_str()),
-                        object_tags::tag_value.eq(v.as_str()),
-                    )
-                })
-                .collect();
-            diesel::insert_into(object_tags::table)
-                .values(rows)
-                .execute(conn)
-                .await?;
-        }
+    if !tags.is_empty() {
+        let rows: Vec<_> = tags
+            .iter()
+            .map(|(k, v)| {
+                (
+                    object_tags::object_id.eq(object_id),
+                    object_tags::tag_key.eq(k.as_str()),
+                    object_tags::tag_value.eq(v.as_str()),
+                )
+            })
+            .collect();
+        diesel::insert_into(object_tags::table)
+            .values(rows)
+            .execute(conn)
+            .await?;
     }
     Ok(())
 }
@@ -562,60 +556,56 @@ async fn replace_object_acl(
         .execute(conn)
         .await
         .map_err(db_err)?;
-    insert_object_acl(conn, object_id, Some(acl))
+    insert_object_acl(conn, object_id, acl)
         .await
         .map_err(db_err)
 }
 
-/// Inserts the ACL grant rows of an object whose old grant rows are already gone. `None` or no grants inserts nothing.
+/// Inserts the ACL grant rows of an object whose old grant rows are already gone. An ACL with no grants inserts nothing.
 async fn insert_object_acl(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    acl: Option<&Acl>,
+    acl: &Acl,
 ) -> Result<(), diesel::result::Error> {
-    if let Some(acl) = acl {
-        if !acl.grants.is_empty() {
-            let rows: Vec<_> = acl
-                .grants
-                .iter()
-                .map(|grant| {
-                    let (gt, gid, guri, gdn) = encode_grantee(&grant.grantee);
-                    (
-                        object_acl_grants::id.eq(Uuid::new_v4()),
-                        object_acl_grants::object_id.eq(object_id),
-                        object_acl_grants::grantee_type.eq(gt),
-                        object_acl_grants::grantee_id.eq(gid),
-                        object_acl_grants::grantee_uri.eq(guri),
-                        object_acl_grants::grantee_display_name.eq(gdn),
-                        object_acl_grants::permission.eq(permission_to_db(grant.permission)),
-                    )
-                })
-                .collect();
-            diesel::insert_into(object_acl_grants::table)
-                .values(rows)
-                .execute(conn)
-                .await?;
-        }
+    if !acl.grants.is_empty() {
+        let rows: Vec<_> = acl
+            .grants
+            .iter()
+            .map(|grant| {
+                let (gt, gid, guri, gdn) = encode_grantee(&grant.grantee);
+                (
+                    object_acl_grants::id.eq(Uuid::new_v4()),
+                    object_acl_grants::object_id.eq(object_id),
+                    object_acl_grants::grantee_type.eq(gt),
+                    object_acl_grants::grantee_id.eq(gid),
+                    object_acl_grants::grantee_uri.eq(guri),
+                    object_acl_grants::grantee_display_name.eq(gdn),
+                    object_acl_grants::permission.eq(permission_to_db(grant.permission)),
+                )
+            })
+            .collect();
+        diesel::insert_into(object_acl_grants::table)
+            .values(rows)
+            .execute(conn)
+            .await?;
     }
     Ok(())
 }
 
-/// Inserts the checksum row of an object whose old checksum row is already gone. Needs both algorithm and value.
+/// Inserts the checksum row of an object whose old checksum row is already gone.
 async fn insert_object_checksum(
     conn: &mut diesel_async::AsyncPgConnection,
     object_id: Uuid,
-    algorithm: Option<crate::storage::ChecksumAlgorithm>,
-    value: Option<&str>,
+    algorithm: ChecksumAlgorithm,
+    value: &str,
 ) -> Result<(), diesel::result::Error> {
-    if let (Some(algo), Some(val)) = (algorithm, value) {
-        diesel::insert_into(object_checksums::table)
-            .values((
-                object_checksums::object_id.eq(object_id),
-                object_checksums::algorithm.eq(algo.db_name()),
-                object_checksums::value.eq(val),
-            ))
-            .execute(conn)
-            .await?;
-    }
+    diesel::insert_into(object_checksums::table)
+        .values((
+            object_checksums::object_id.eq(object_id),
+            object_checksums::algorithm.eq(algorithm.db_name()),
+            object_checksums::value.eq(value),
+        ))
+        .execute(conn)
+        .await?;
     Ok(())
 }

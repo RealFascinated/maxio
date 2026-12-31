@@ -40,11 +40,9 @@ const LOST_REPLY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Keys per lock hold when a versioned bucket's lifecycle page is rechecked and deleted.
 const LIFECYCLE_VERSIONED_CHUNK: usize = 16;
-/// Keys per lock hold when a DeleteObjects batch deletes explicit version ids.
-const DELETE_OBJECTS_KEY_CHUNK: usize = 16;
-/// Keys per lock hold when a DeleteObjects batch writes delete markers. Each hold costs one
-/// marker commit for the whole chunk, so it is larger than the version-id chunk.
-const DELETE_MARKERS_KEY_CHUNK: usize = 256;
+/// Keys per lock hold when a DeleteObjects batch deletes explicit version ids or writes delete
+/// markers. Each hold costs a fixed number of statements for the whole chunk, not one per key.
+const DELETE_OBJECTS_KEY_CHUNK: usize = 256;
 use crate::metrics::MetricsRegistry;
 
 /// Serializes writers of the same object: PUT/delete/version changes and the compression
@@ -465,7 +463,7 @@ impl ObjectStorage {
                 }
                 let commit_result = match versioning {
                     VersioningState::Unversioned => {
-                        meta.upsert_object(&bucket_owned, &object_meta, Some(&put_ctx))
+                        meta.upsert_object(&bucket_owned, &object_meta, &put_ctx)
                             .await
                     }
                     VersioningState::Enabled => meta
@@ -656,7 +654,7 @@ impl ObjectStorage {
                 compressed_size: None,
             };
             let version_id = if prep.versioning == VersioningState::Unversioned {
-                self.meta.upsert_object(bucket, &meta, Some(&prep)).await?;
+                self.meta.upsert_object(bucket, &meta, &prep).await?;
                 None
             } else {
                 // Under the key lock, so the row replaces the key's current entry without a
@@ -912,7 +910,7 @@ impl ObjectStorage {
             .collect();
         marker_keys.sort_unstable();
         marker_keys.dedup();
-        for key_chunk in marker_keys.chunks(DELETE_MARKERS_KEY_CHUNK) {
+        for key_chunk in marker_keys.chunks(DELETE_OBJECTS_KEY_CHUNK) {
             let key_guards = self
                 .key_locks
                 .lock_many(bucket, key_chunk.iter().map(String::as_str))
@@ -1352,19 +1350,23 @@ impl ObjectStorage {
         bucket: &str,
         pairs: &[(String, String)],
     ) -> Result<Vec<DeletedVersion>, StorageError> {
-        let mut null_file_ids: HashMap<String, String> = HashMap::new();
-        for (key, version_id) in pairs {
-            if version_id != "null" {
-                continue;
-            }
-            match self.meta.get_object_version_meta(bucket, key, "null").await {
-                Ok(meta) => {
-                    null_file_ids.insert(key.clone(), meta.version_file_id());
-                }
-                Err(StorageError::VersionNotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        let mut null_keys: Vec<String> = pairs
+            .iter()
+            .filter(|(_, version_id)| version_id == "null")
+            .map(|(key, _)| key.clone())
+            .collect();
+        null_keys.sort_unstable();
+        null_keys.dedup();
+        let null_file_ids: HashMap<String, String> = if null_keys.is_empty() {
+            HashMap::new()
+        } else {
+            self.meta
+                .get_replaced_entries_batch(bucket, &null_keys)
+                .await?
+                .into_iter()
+                .filter_map(|(key, entries)| entries.null.map(|null| (key, null.version_file_id())))
+                .collect()
+        };
 
         let deleted = self
             .meta
@@ -1393,8 +1395,66 @@ impl ObjectStorage {
             .unlink_version_blobs_batch(bucket, &unlink_pairs, DELETE_BLOB_CONCURRENCY)
             .await?;
 
-        for deleted_version in deleted.iter().filter(|version| version.current_changed) {
-            self.sync_current_blobs_after_version_change(bucket, &deleted_version.key)
+        let mut changed_keys: Vec<&str> = deleted
+            .iter()
+            .filter(|version| version.current_changed)
+            .map(|version| version.key.as_str())
+            .collect();
+        changed_keys.sort_unstable();
+        changed_keys.dedup();
+        let shadowed_keys = self
+            .keys_shadowed_by_canonical(bucket, changed_keys.iter().copied())
+            .await?;
+        let (canonical_keys, non_canonical_keys): (Vec<&str>, Vec<&str>) = changed_keys
+            .into_iter()
+            .filter(|key| !shadowed_keys.contains(*key))
+            .partition(|key| is_canonical_key(key));
+
+        // Canonical keys are read in one batch. Each one's current file is restored or unlinked as
+        // `sync_current_blobs_after_version_change` does for a single key.
+        let mut current_entries = if canonical_keys.is_empty() {
+            HashMap::new()
+        } else {
+            let owned_keys: Vec<String> =
+                canonical_keys.iter().map(|key| key.to_string()).collect();
+            self.meta
+                .get_replaced_entries_batch(bucket, &owned_keys)
+                .await?
+        };
+        let mut restores: Vec<(String, String)> = Vec::new();
+        let mut unlink_keys: Vec<String> = Vec::new();
+        for key in &canonical_keys {
+            match current_entries
+                .remove(*key)
+                .and_then(|entries| entries.current)
+            {
+                Some(meta) if !meta.is_delete_marker => {
+                    restores.push((key.to_string(), meta.version_file_id()));
+                }
+                _ => unlink_keys.push(key.to_string()),
+            }
+        }
+        // Every restore is awaited before the first error is returned, so none is left in flight.
+        let restore_results: Vec<Result<(), StorageError>> = futures::stream::iter(restores)
+            .map(|(key, file_id)| async move {
+                self.blobs
+                    .restore_current_from_version(bucket, &key, &file_id)
+                    .await
+            })
+            .buffer_unordered(DELETE_BLOB_CONCURRENCY)
+            .collect()
+            .await;
+        let unlink_result = self
+            .blobs
+            .unlink_objects_batch(bucket, &unlink_keys, DELETE_BLOB_CONCURRENCY)
+            .await;
+        restore_results
+            .into_iter()
+            .collect::<Result<(), StorageError>>()?;
+        unlink_result?;
+
+        for key in &non_canonical_keys {
+            self.sync_current_blobs_after_version_change(bucket, key)
                 .await?;
         }
         Ok(deleted)

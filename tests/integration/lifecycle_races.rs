@@ -533,7 +533,7 @@ impl MetadataStore for RacingMetadataStore {
         &self,
         bucket: &str,
         meta: &ObjectMeta,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: &PutBucketContext,
     ) -> Result<(), StorageError> {
         self.inner.upsert_object(bucket, meta, put_ctx).await
     }
@@ -1634,8 +1634,9 @@ async fn delete_objects_version_batch_releases_chunk_locks_before_next_chunk() {
     let harness = Harness::new().await;
     harness.create_bucket("race-version-chunks", true).await;
     let mut entries = Vec::new();
-    for index in 0..40 {
-        let key = format!("k-{index:02}");
+    // 300 keys make two chunks of 256; the first chunk holds k-000..k-255.
+    for index in 0..300 {
+        let key = format!("k-{index:03}");
         let version_id = harness
             .put("race-version-chunks", &key, b"old")
             .await
@@ -1646,8 +1647,11 @@ async fn delete_objects_version_batch_releases_chunk_locks_before_next_chunk() {
         });
     }
 
-    // Fires after the first chunk's version deletes. The last key sits in a later chunk, so an
-    // overwrite of it should finish while the first chunk still holds its locks.
+    // Fires after the first chunk's version deletes. `k-297` sits in the second chunk. Key stripes
+    // come from a fixed hash, and the first chunk holds 170 of the 256 stripes; `k-297` is on a
+    // stripe it does not hold, so its overwrite can finish while the first chunk still holds its
+    // locks. If the stripe hash changes, pick another second-chunk key that avoids the first chunk's
+    // stripes.
     // Same instance as the sweep, so the writer shares its in-process key locks.
     let writer = harness.storage.clone();
     let writer_done = Arc::new(AtomicBool::new(false));
@@ -1663,7 +1667,7 @@ async fn delete_objects_version_batch_releases_chunk_locks_before_next_chunk() {
                 writer
                     .put_object(
                         "race-version-chunks",
-                        "k-39",
+                        "k-297",
                         "text/plain",
                         Box::pin(std::io::Cursor::new(b"fresh overwrite")),
                         None,

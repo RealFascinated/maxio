@@ -183,7 +183,7 @@ impl MetadataStore for FaultyMetadataStore {
         &self,
         bucket: &str,
         meta: &ObjectMeta,
-        put_ctx: Option<&PutBucketContext>,
+        put_ctx: &PutBucketContext,
     ) -> Result<(), StorageError> {
         let fault = self.plan.object_upsert.lock().unwrap().take();
         let target = if matches!(fault, Some(WriteFault::LoseReply)) {
