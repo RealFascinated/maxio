@@ -268,6 +268,8 @@ impl Shard {
 
 pub struct DiskCacheState {
     shards: Vec<Mutex<Shard>>,
+    /// Global access clock shared with the shards; each use takes the next value.
+    clock: Arc<AtomicU64>,
     total_size: AtomicU64,
     entry_count: AtomicUsize,
     dirty_count: AtomicUsize,
@@ -290,6 +292,7 @@ impl DiskCacheState {
             .collect();
         Self {
             shards,
+            clock,
             total_size: AtomicU64::new(0),
             entry_count: AtomicUsize::new(0),
             dirty_count: AtomicUsize::new(0),
@@ -452,6 +455,21 @@ impl DiskCacheState {
             return self.pop_clean_lru_inner();
         }
         None
+    }
+
+    /// Current value of the LRU clock. An entry used after this call is stamped with a value at
+    /// or above the returned one, so `oldest_clean_used` below tells earlier uses from later ones.
+    pub fn clock_now(&self) -> u64 {
+        self.clock.load(Ordering::Relaxed)
+    }
+
+    /// Use stamp of the least recently used clean entry across all shards, or `None` when no
+    /// clean entry exists. Locks one shard at a time.
+    pub fn oldest_clean_used(&self) -> Option<u64> {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.lock().unwrap().clean_tail_used())
+            .min()
     }
 
     /// Pops the globally least recently used clean entry: each shard keeps its own LRU list,

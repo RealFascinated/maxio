@@ -875,9 +875,9 @@ async fn read_blob_range(
     stream.read_to_end(&mut buf).await.unwrap();
 }
 
-/// Two ranges that each cover half of a 1000-byte object: the first alone must not fill the
-/// cache, the second completes the object's size and fills it.
-async fn assert_range_misses_fill_once_ranges_total_object_size(versioned: bool) {
+/// One range covering half of a 1000-byte object fills the cache at once: a range miss adds a
+/// seek's worth of credit, which covers a quarter of a small object, and the cache has room.
+async fn assert_range_miss_fills_small_object_at_once(versioned: bool) {
     let data_root = TempDir::new().unwrap();
     let cache_root = TempDir::new().unwrap();
     let data_buckets = data_root.path().join("buckets");
@@ -895,24 +895,17 @@ async fn assert_range_misses_fill_once_ranges_total_object_size(versioned: bool)
     let cache_path = cache_root.path().join("buckets/bucket-a/obj.txt");
 
     read_blob_range(&blobs, "obj.txt", &meta, 0, 500, versioned).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        !tokio::fs::try_exists(&cache_path).await.unwrap(),
-        "a range covering part of the object must not fill the cache"
-    );
-
-    read_blob_range(&blobs, "obj.txt", &meta, 500, 500, versioned).await;
     wait_for_cache_file(&cache_path, &payload).await;
 }
 
 #[tokio::test]
-async fn blob_range_misses_fill_once_ranges_total_object_size() {
-    assert_range_misses_fill_once_ranges_total_object_size(false).await;
+async fn blob_range_miss_fills_small_object_at_once() {
+    assert_range_miss_fills_small_object_at_once(false).await;
 }
 
 #[tokio::test]
-async fn blob_versioned_range_misses_fill_once_ranges_total_object_size() {
-    assert_range_misses_fill_once_ranges_total_object_size(true).await;
+async fn blob_versioned_range_miss_fills_small_object_at_once() {
+    assert_range_miss_fills_small_object_at_once(true).await;
 }
 
 #[tokio::test]
