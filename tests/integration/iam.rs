@@ -1,4 +1,6 @@
 use crate::common::*;
+use diesel::QueryableByName;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use maxio::db::repos::IamRepo;
 use maxio::iam::types::{PolicyDocumentRaw, StatementRaw, managed_policy_arn};
 
@@ -218,4 +220,187 @@ async fn test_list_users_matches_get_user_for_each_user() {
             serde_json::to_value(&loaded).unwrap()
         );
     }
+}
+
+/// Makes inserts of `Deny` statement rows fail, so a policy's later statement write can fail.
+async fn reject_deny_statement_rows(database_url: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    connection
+        .batch_execute(
+            "CREATE FUNCTION reject_deny_statement() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.effect = 'Deny' THEN
+                 RAISE EXCEPTION 'injected statement failure';
+               END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER reject_deny_statement BEFORE INSERT ON iam_managed_policy_statements
+             FOR EACH ROW EXECUTE FUNCTION reject_deny_statement();",
+        )
+        .await
+        .unwrap();
+}
+
+/// Removes the trigger installed by [`reject_deny_statement_rows`].
+async fn allow_deny_statement_rows(database_url: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    connection
+        .batch_execute(
+            "DROP TRIGGER reject_deny_statement ON iam_managed_policy_statements;
+             DROP FUNCTION reject_deny_statement();",
+        )
+        .await
+        .unwrap();
+}
+
+/// Makes inserts of access keys whose id starts with `AKIAFAIL` fail.
+async fn reject_failing_access_key_rows(database_url: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    connection
+        .batch_execute(
+            "CREATE FUNCTION reject_failing_access_key() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.access_key_id LIKE 'AKIAFAIL%' THEN
+                 RAISE EXCEPTION 'injected access key failure';
+               END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER reject_failing_access_key BEFORE INSERT ON iam_access_keys
+             FOR EACH ROW EXECUTE FUNCTION reject_failing_access_key();",
+        )
+        .await
+        .unwrap();
+}
+
+/// Removes the trigger installed by [`reject_failing_access_key_rows`].
+async fn allow_failing_access_key_rows(database_url: &str) {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    connection
+        .batch_execute(
+            "DROP TRIGGER reject_failing_access_key ON iam_access_keys;
+             DROP FUNCTION reject_failing_access_key();",
+        )
+        .await
+        .unwrap();
+}
+
+#[derive(QueryableByName)]
+struct RowCount {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    rows: i64,
+}
+
+/// Counts the rows `sql` selects for `username`, through a fresh connection that sees committed state.
+async fn count_rows(database_url: &str, sql: &str, username: &str) -> i64 {
+    let mut connection = AsyncPgConnection::establish(database_url).await.unwrap();
+    diesel::sql_query(sql)
+        .bind::<diesel::sql_types::Text, _>(username)
+        .get_result::<RowCount>(&mut connection)
+        .await
+        .unwrap()
+        .rows
+}
+
+#[tokio::test]
+async fn test_create_managed_policy_is_all_or_nothing() {
+    let database_url = start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
+        .await
+        .unwrap();
+    let repo = IamRepo::new(pool);
+    let document = PolicyDocumentRaw {
+        version: "2012-10-17".into(),
+        statement: ["Allow", "Deny"]
+            .into_iter()
+            .map(|effect| StatementRaw {
+                sid: None,
+                effect: effect.into(),
+                action: vec!["s3:GetObject".into()],
+                resource: vec!["*".into()],
+                principal: None,
+                condition: None,
+            })
+            .collect(),
+    };
+
+    reject_deny_statement_rows(&database_url).await;
+    let error = repo
+        .create_managed_policy("split-policy", document.clone())
+        .await
+        .unwrap_err();
+    assert!(error.contains("injected statement failure"), "{error}");
+    assert_eq!(
+        count_rows(
+            &database_url,
+            "SELECT COUNT(*) AS rows FROM iam_managed_policies WHERE policy_name = $1",
+            "split-policy",
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count_rows(
+            &database_url,
+            "SELECT COUNT(*) AS rows FROM iam_managed_policy_statements WHERE policy_name = $1",
+            "split-policy",
+        )
+        .await,
+        0
+    );
+
+    allow_deny_statement_rows(&database_url).await;
+    repo.create_managed_policy("split-policy", document)
+        .await
+        .unwrap();
+    assert_eq!(
+        count_rows(
+            &database_url,
+            "SELECT COUNT(*) AS rows FROM iam_managed_policy_statements WHERE policy_name = $1",
+            "split-policy",
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn test_add_user_with_keys_is_all_or_nothing() {
+    let database_url = start_postgres().await;
+    let pool = maxio::db::create_pool(&database_url, crate::postgres::TEST_POOL_SETTINGS)
+        .await
+        .unwrap();
+    let repo = IamRepo::new(pool);
+
+    reject_failing_access_key_rows(&database_url).await;
+    let error = repo
+        .add_user_with_keys("doomed-user", "AKIAFAIL00000000001", "secret-doomed")
+        .await
+        .unwrap_err();
+    assert!(error.contains("injected access key failure"), "{error}");
+    assert_eq!(
+        count_rows(
+            &database_url,
+            "SELECT COUNT(*) AS rows FROM iam_users WHERE username = $1",
+            "doomed-user",
+        )
+        .await,
+        0
+    );
+
+    allow_failing_access_key_rows(&database_url).await;
+    let user = repo
+        .add_user_with_keys("doomed-user", "AKIAFAIL00000000001", "secret-doomed")
+        .await
+        .unwrap();
+    assert_eq!(user.username, "doomed-user");
+    assert_eq!(user.access_keys.len(), 1);
+    assert_eq!(
+        count_rows(
+            &database_url,
+            "SELECT COUNT(*) AS rows FROM iam_access_keys WHERE user_username = $1",
+            "doomed-user",
+        )
+        .await,
+        1
+    );
 }

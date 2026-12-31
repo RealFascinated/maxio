@@ -9,13 +9,13 @@ use crate::iam::types::{
     generate_access_key_id, generate_policy_id, generate_secret_access_key, generate_user_id,
     managed_policy_arn,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::{db_err, format_ts, get_conn, parse_ts};
+use super::{db_err, format_ts, get_conn};
 use crate::storage::StorageError;
 
 type ManagedPolicyStatementRow = (
@@ -218,37 +218,10 @@ impl IamRepo {
     }
 
     pub async fn create_user(&self, username: &str) -> Result<IamUser, String> {
-        if username.is_empty() || username == crate::iam::principal::ROOT_USERNAME {
-            return Err("invalid username".into());
-        }
-
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = user_exists(&mut conn, username).await?;
-
-        if exists {
-            return Err(format!("user already exists: {username}"));
-        }
-
-        let now = Utc::now();
-        let user_id = generate_user_id();
-        diesel::insert_into(iam_users::table)
-            .values((
-                iam_users::username.eq(username),
-                iam_users::user_id.eq(&user_id),
-                iam_users::created_at.eq(now),
-            ))
-            .execute(&mut conn)
+        insert_user(&mut conn, username)
             .await
-            .map_err(|e| e.to_string())?;
-
-        Ok(IamUser {
-            user_id,
-            username: username.to_string(),
-            created_at: format_ts(now),
-            access_keys: vec![],
-            inline_policies: vec![],
-            attached_policies: vec![],
-        })
+            .map_err(|e| e.to_string())?
     }
 
     pub async fn delete_user(&self, username: &str) -> Result<(), String> {
@@ -265,21 +238,32 @@ impl IamRepo {
     }
 
     pub async fn create_access_key(&self, username: &str) -> Result<AccessKey, String> {
+        let now = Utc::now();
         let key = AccessKey {
             access_key_id: generate_access_key_id(),
             secret_access_key: generate_secret_access_key(),
             status: KeyStatus::Active,
-            created_at: format_ts(Utc::now()),
+            created_at: format_ts(now),
         };
 
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = user_exists(&mut conn, username).await?;
+        let exists = user_exists(&mut conn, username)
+            .await
+            .map_err(|e| e.to_string())?;
 
         if !exists {
             return Err(format!("user not found: {username}"));
         }
 
-        insert_access_key(&mut conn, username, &key).await?;
+        insert_access_key(
+            &mut conn,
+            username,
+            &key.access_key_id,
+            &key.secret_access_key,
+            now,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
 
         Ok(key)
     }
@@ -340,7 +324,9 @@ impl IamRepo {
         document: PolicyDocumentRaw,
     ) -> Result<(), String> {
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = user_exists(&mut conn, username).await?;
+        let exists = user_exists(&mut conn, username)
+            .await
+            .map_err(|e| e.to_string())?;
 
         if !exists {
             return Err(format!("user not found: {username}"));
@@ -400,7 +386,10 @@ impl IamRepo {
 
         let policy_name = policy_name.ok_or_else(|| format!("policy not found: {policy_arn}"))?;
 
-        if !user_exists(&mut conn, username).await? {
+        if !user_exists(&mut conn, username)
+            .await
+            .map_err(|e| e.to_string())?
+        {
             return Err(format!("user not found: {username}"));
         }
 
@@ -454,39 +443,43 @@ impl IamRepo {
         document: PolicyDocumentRaw,
     ) -> Result<ManagedPolicy, String> {
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        let exists = diesel::select(diesel::dsl::exists(
-            iam_managed_policies::table.filter(iam_managed_policies::policy_name.eq(name)),
-        ))
-        .get_result::<bool>(&mut conn)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        if exists {
-            return Err(format!("policy already exists: {name}"));
-        }
-
-        let now = Utc::now();
-        let policy = ManagedPolicy {
-            policy_id: generate_policy_id(),
-            policy_name: name.to_string(),
-            arn: managed_policy_arn(name),
-            created_at: format_ts(now),
-            document: document.clone(),
-        };
-
-        diesel::insert_into(iam_managed_policies::table)
-            .values((
-                iam_managed_policies::policy_name.eq(name),
-                iam_managed_policies::policy_id.eq(&policy.policy_id),
-                iam_managed_policies::arn.eq(&policy.arn),
-                iam_managed_policies::created_at.eq(now),
+        // The policy row and its statement rows commit together, so a failed statement write
+        // cannot leave a policy with only some of its statements.
+        conn.transaction::<Result<ManagedPolicy, String>, diesel::result::Error, _>(async |conn| {
+            let exists = diesel::select(diesel::dsl::exists(
+                iam_managed_policies::table.filter(iam_managed_policies::policy_name.eq(name)),
             ))
-            .execute(&mut conn)
-            .await
-            .map_err(|e| e.to_string())?;
+            .get_result::<bool>(conn)
+            .await?;
 
-        store_managed_policy_statements(&mut conn, name, &document).await?;
-        Ok(policy)
+            if exists {
+                return Ok(Err(format!("policy already exists: {name}")));
+            }
+
+            let now = Utc::now();
+            let policy = ManagedPolicy {
+                policy_id: generate_policy_id(),
+                policy_name: name.to_string(),
+                arn: managed_policy_arn(name),
+                created_at: format_ts(now),
+                document: document.clone(),
+            };
+
+            diesel::insert_into(iam_managed_policies::table)
+                .values((
+                    iam_managed_policies::policy_name.eq(name),
+                    iam_managed_policies::policy_id.eq(&policy.policy_id),
+                    iam_managed_policies::arn.eq(&policy.arn),
+                    iam_managed_policies::created_at.eq(now),
+                ))
+                .execute(conn)
+                .await?;
+
+            store_managed_policy_statements(conn, name, &document).await?;
+            Ok(Ok(policy))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub async fn delete_managed_policy(&self, name: &str) -> Result<(), String> {
@@ -510,21 +503,35 @@ impl IamRepo {
         access_key_id: &str,
         secret_access_key: &str,
     ) -> Result<IamUser, String> {
-        self.create_user(username).await?;
+        let now = Utc::now();
         let key = AccessKey {
             access_key_id: access_key_id.to_string(),
             secret_access_key: secret_access_key.to_string(),
             status: KeyStatus::Active,
-            created_at: format_ts(Utc::now()),
+            created_at: format_ts(now),
         };
 
         let mut conn = get_conn(&self.pool).await.map_err(|e| e.to_string())?;
-        insert_access_key(&mut conn, username, &key).await?;
-
-        self.get_user(username)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "user not found".into())
+        // The user and its key commit together. `insert_user` returns its domain errors before
+        // writing anything, so committing that outcome changes nothing.
+        conn.transaction::<Result<IamUser, String>, diesel::result::Error, _>(async |conn| {
+            let mut user = match insert_user(conn, username).await? {
+                Ok(user) => user,
+                Err(message) => return Ok(Err(message)),
+            };
+            insert_access_key(
+                conn,
+                username,
+                &key.access_key_id,
+                &key.secret_access_key,
+                now,
+            )
+            .await?;
+            user.access_keys.push(key);
+            Ok(Ok(user))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -532,32 +539,66 @@ impl IamRepo {
 async fn user_exists(
     conn: &mut diesel_async::AsyncPgConnection,
     username: &str,
-) -> Result<bool, String> {
+) -> diesel::QueryResult<bool> {
     diesel::select(diesel::dsl::exists(
         iam_users::table.filter(iam_users::username.eq(username)),
     ))
     .get_result::<bool>(conn)
     .await
-    .map_err(|e| e.to_string())
+}
+
+/// Inserts an IAM user with no keys or policies. An invalid or taken name is returned as the inner
+/// error without writing. Runs on the caller's connection so it can share a transaction.
+async fn insert_user(
+    conn: &mut diesel_async::AsyncPgConnection,
+    username: &str,
+) -> diesel::QueryResult<Result<IamUser, String>> {
+    if username.is_empty() || username == crate::iam::principal::ROOT_USERNAME {
+        return Ok(Err("invalid username".into()));
+    }
+    if user_exists(conn, username).await? {
+        return Ok(Err(format!("user already exists: {username}")));
+    }
+
+    let now = Utc::now();
+    let user_id = generate_user_id();
+    diesel::insert_into(iam_users::table)
+        .values((
+            iam_users::username.eq(username),
+            iam_users::user_id.eq(&user_id),
+            iam_users::created_at.eq(now),
+        ))
+        .execute(conn)
+        .await?;
+
+    Ok(Ok(IamUser {
+        user_id,
+        username: username.to_string(),
+        created_at: format_ts(now),
+        access_keys: vec![],
+        inline_policies: vec![],
+        attached_policies: vec![],
+    }))
 }
 
 /// Inserts an active access key owned by `username`.
 async fn insert_access_key(
     conn: &mut diesel_async::AsyncPgConnection,
     username: &str,
-    key: &AccessKey,
-) -> Result<(), String> {
+    access_key_id: &str,
+    secret_access_key: &str,
+    created_at: DateTime<Utc>,
+) -> diesel::QueryResult<()> {
     diesel::insert_into(iam_access_keys::table)
         .values((
-            iam_access_keys::access_key_id.eq(&key.access_key_id),
+            iam_access_keys::access_key_id.eq(access_key_id),
             iam_access_keys::user_username.eq(username),
-            iam_access_keys::secret_access_key.eq(&key.secret_access_key),
+            iam_access_keys::secret_access_key.eq(secret_access_key),
             iam_access_keys::status.eq("Active"),
-            iam_access_keys::created_at.eq(parse_ts(&key.created_at).map_err(|e| e.to_string())?),
+            iam_access_keys::created_at.eq(created_at),
         ))
         .execute(conn)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(())
 }
 
@@ -757,11 +798,13 @@ async fn load_managed_policy_statements(
     Ok(statements_by_policy)
 }
 
+/// Inserts one row per statement of `document`. A principal that fails to serialize aborts the
+/// write instead of being stored as no principal.
 async fn store_managed_policy_statements(
     conn: &mut diesel_async::AsyncPgConnection,
     policy_name: &str,
     document: &PolicyDocumentRaw,
-) -> Result<(), String> {
+) -> diesel::QueryResult<()> {
     for stmt in &document.statement {
         diesel::insert_into(iam_managed_policy_statements::table)
             .values((
@@ -774,12 +817,13 @@ async fn store_managed_policy_statements(
                 iam_managed_policy_statements::principal.eq(stmt
                     .principal
                     .as_ref()
-                    .and_then(|p| serde_json::to_value(p).ok())),
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| diesel::result::Error::SerializationError(Box::new(e)))?),
                 iam_managed_policy_statements::condition.eq(&stmt.condition),
             ))
             .execute(conn)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await?;
     }
     Ok(())
 }
