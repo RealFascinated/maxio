@@ -68,6 +68,10 @@ const RANGE_CREDIT_MAX_KEYS: usize = 10_000;
 /// large objects then cannot overshoot the cache, while small objects still fill in parallel.
 const READ_FILL_SHARE_DIVISOR: u64 = 4;
 
+/// Times over that range reads must cover an object before its fill may evict others. Without it,
+/// a working set larger than the cache keeps swapping equally popular objects in and out.
+const EVICTING_FILL_READS: u64 = 4;
+
 /// Index contents plus the time the index was saved.
 type LoadedIndex = (Vec<(String, String, u64)>, HashSet<ObjectKey>, SystemTime);
 
@@ -126,7 +130,7 @@ struct WriteTracker {
     active_fills: HashMap<ObjectKey, u64>,
     next_fill_id: u64,
     /// Range bytes requested per key since its last fill started. A range miss fills only once
-    /// these reach the object's size, so a few small ranges do not copy the whole object.
+    /// these cover the object, so a few small ranges do not copy the whole object.
     range_credit: HashMap<ObjectKey, u64>,
     /// Size of each read fill still copying, by fill id. An entry stays until its fill task ends,
     /// even if the fill was cancelled, since the copy keeps using disk until then.
@@ -144,12 +148,8 @@ impl WriteTracker {
             .retain(|key, _| dirty.contains(key) || publishing.contains(key));
     }
 
-    /// Adds `requested` range bytes to the key's credit and reports whether the credit now covers
-    /// `size`. A read of the whole object always does, so it never needs a credit entry.
-    fn range_credit_reached(&mut self, object_key: &ObjectKey, requested: u64, size: u64) -> bool {
-        if requested >= size {
-            return true;
-        }
+    /// Adds `requested` range bytes to the key's credit and returns the new total.
+    fn add_range_credit(&mut self, object_key: &ObjectKey, requested: u64) -> u64 {
         if !self.range_credit.contains_key(object_key)
             && self.range_credit.len() >= RANGE_CREDIT_MAX_KEYS
         {
@@ -157,7 +157,7 @@ impl WriteTracker {
         }
         let credit = self.range_credit.entry(object_key.clone()).or_insert(0);
         *credit = credit.saturating_add(requested);
-        *credit >= size
+        *credit
     }
 }
 
@@ -803,7 +803,8 @@ impl CacheLayer {
     /// Registers a read-miss fill for the key of `size` bytes and returns its id. Returns `None`
     /// when the fill is skipped: the key is being published or already has a fill, so concurrent
     /// misses don't copy the same file twice; the range reads since the last fill do not yet cover
-    /// `size`; or another fill is running and this one would take the bytes being filled past
+    /// `size`, or `EVICTING_FILL_READS` times `size` when the cache has no room left; or another fill
+    /// is running and this one would take the bytes being filled past
     /// `max_size / READ_FILL_SHARE_DIVISOR`. The checks and the insert share one lock, so two misses
     /// cannot both start a fill.
     fn start_fill(&self, bucket: &str, key: &str, requested: u64, size: u64) -> Option<u64> {
@@ -814,8 +815,17 @@ impl CacheLayer {
         {
             return None;
         }
-        if !tracker.range_credit_reached(&object_key, requested, size) {
-            return None;
+        // A read of the whole object fills at once, so only partial reads need credit.
+        if requested < size {
+            let must_evict = self.state.total_size() + tracker.filling_bytes + size > self.max_size;
+            let needed = if must_evict {
+                size.saturating_mul(EVICTING_FILL_READS)
+            } else {
+                size
+            };
+            if tracker.add_range_credit(&object_key, requested) < needed {
+                return None;
+            }
         }
         let fill_share = self.max_size / READ_FILL_SHARE_DIVISOR;
         if !tracker.filling.is_empty() && tracker.filling_bytes + size > fill_share {
@@ -1770,6 +1780,22 @@ mod tests {
         let fill_id = layer.start_fill("bucket", "key", 1000, 1000);
 
         assert!(fill_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn range_reads_need_more_credit_when_fill_must_evict() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        layer
+            .state
+            .mark_clean_sync("bucket", "cached", layer.max_size);
+
+        for _ in 0..(10 * EVICTING_FILL_READS - 1) {
+            assert!(layer.start_fill("bucket", "key", 100, 1000).is_none());
+        }
+        assert!(layer.start_fill("bucket", "key", 100, 1000).is_some());
+
+        assert!(layer.start_fill("bucket", "whole", 1000, 1000).is_some());
     }
 
     #[tokio::test]
