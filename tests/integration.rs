@@ -107,5 +107,11 @@ mod write_faults;
 #[path = "integration/key_canonical.rs"]
 mod key_canonical;
 
+#[path = "integration/delete_batch_support.rs"]
+mod delete_batch_support;
+
 #[path = "integration/versioned_delete_batch.rs"]
 mod versioned_delete_batch;
+
+#[path = "integration/version_id_delete_batch.rs"]
+mod version_id_delete_batch;
