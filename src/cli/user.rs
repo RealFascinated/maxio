@@ -2,18 +2,15 @@ use clap::Subcommand;
 
 use crate::cli::{load_iam_store, print_iam_cache_notice};
 use crate::iam::policy::parse_writable_policy;
-use crate::iam::types::{generate_access_key_id, generate_secret_access_key};
 
 #[derive(Subcommand, Debug)]
 pub enum UserCmd {
     Add {
         #[arg(long)]
         username: String,
-        /// Set together with `--secret-key`; omit both to generate a key pair.
-        #[arg(long, requires = "secret_key")]
+        #[arg(long)]
         access_key: Option<String>,
-        /// Set together with `--access-key`; omit both to generate a key pair.
-        #[arg(long, requires = "access_key")]
+        #[arg(long)]
         secret_key: Option<String>,
         #[arg(long, env = "MAXIO_DATABASE_URL")]
         database_url: String,
@@ -71,26 +68,24 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
             database_url,
         } => {
             let store = load_iam_store(&database_url).await?;
-            match (access_key, secret_key) {
-                (Some(access_key), Some(secret_key)) => {
-                    store
-                        .add_user_with_keys(&username, &access_key, &secret_key)
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error))?;
-                    println!("✓ user {username} created");
-                }
-                _ => {
-                    let access_key_id = generate_access_key_id();
-                    let secret_access_key = generate_secret_access_key();
-                    store
-                        .add_user_with_keys(&username, &access_key_id, &secret_access_key)
-                        .await
-                        .map_err(|error| anyhow::anyhow!(error))?;
-                    println!("✓ user {username} created");
-                    println!("access_key_id={access_key_id}");
-                    println!("secret_access_key={secret_access_key}");
-                }
+            if let (Some(access_key), Some(secret_key)) =
+                (access_key.as_deref(), secret_key.as_deref())
+            {
+                store
+                    .add_user_with_keys(&username, access_key, secret_key)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            } else {
+                store
+                    .create_user(&username)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                let _ = store
+                    .create_access_key(&username)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error))?;
             }
+            println!("✓ user {username} created");
         }
         UserCmd::List { database_url } => {
             let store = load_iam_store(&database_url).await?;
@@ -170,55 +165,4 @@ pub async fn run(cmd: UserCmd) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::*;
-
-    #[derive(Parser, Debug)]
-    struct UserTestCli {
-        #[command(subcommand)]
-        command: UserCmd,
-    }
-
-    #[test]
-    fn test_user_add_rejects_access_key_without_secret_key() {
-        let error = UserTestCli::try_parse_from([
-            "maxio",
-            "add",
-            "--username",
-            "alice",
-            "--access-key",
-            "AKIAONLYACCESSKEY01",
-            "--database-url",
-            "postgres://localhost/maxio",
-        ])
-        .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
-
-    #[test]
-    fn test_user_add_rejects_secret_key_without_access_key() {
-        let error = UserTestCli::try_parse_from([
-            "maxio",
-            "add",
-            "--username",
-            "alice",
-            "--secret-key",
-            "onlysecretkey",
-            "--database-url",
-            "postgres://localhost/maxio",
-        ])
-        .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
 }
