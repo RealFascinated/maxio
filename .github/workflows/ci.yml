@@ -69,7 +69,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run unit tests
-        run: cargo test --test unit -- --skip console_objects
+        run: cargo test --test unit
 
       - name: Run integration tests
         run: cargo test --test integration
