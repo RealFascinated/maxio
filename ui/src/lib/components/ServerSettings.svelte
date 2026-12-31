@@ -37,6 +37,7 @@
     mutationFn: () => startJob({ kind: 'orphanMetaRepair' }),
     onSuccess: () => {
       repairStarted = true
+      showRepairConfirm = false
       toast.success('Orphan metadata repair started')
       queryClient.invalidateQueries({ queryKey: jobKeys.all })
     },
@@ -130,8 +131,5 @@
   confirmLabel="Repair"
   confirmVariant="destructive"
   loading={repairMutation.isPending}
-  onConfirm={async () => {
-    await repairMutation.mutateAsync()
-    showRepairConfirm = false
-  }}
+  onConfirm={() => repairMutation.mutate()}
 />
