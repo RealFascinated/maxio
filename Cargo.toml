@@ -70,7 +70,7 @@ lz4_flex = "1.0.1"
 
 [target.'cfg(unix)'.dependencies]
 # Raises RLIMIT_NOFILE at startup (src/fd_limit.rs)
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13", features = ["json", "gzip", "brotli"] }
