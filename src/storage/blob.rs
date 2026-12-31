@@ -238,10 +238,11 @@ impl BlobStorage {
 
     /// Pins the key's cache entry for a publish, when a cache is configured. Hold the guard until
     /// the row is written and any version archive has read the payload.
-    pub fn pin_cached_object(&self, bucket: &str, key: &str) -> Option<PublishPin> {
-        self.cache
-            .as_ref()
-            .map(|cache| cache.pin_publishing(bucket, key))
+    pub async fn pin_cached_object(&self, bucket: &str, key: &str) -> Option<PublishPin> {
+        match &self.cache {
+            Some(cache) => Some(cache.pin_publishing(bucket, key).await),
+            None => None,
+        }
     }
 
     /// Drops the key's cached copy before a write-through publish, so a GET during the write
@@ -1404,7 +1405,7 @@ impl BlobStorage {
             return self.write_folder_marker(bucket, key).await;
         }
         // Held until the cached copy is repopulated, so a publish cannot race the relink.
-        let _pin = self.pin_cached_object(bucket, key);
+        let _pin = self.pin_cached_object(bucket, key).await;
         if let Some(cache) = &self.cache {
             cache.discard_entry(bucket, key).await;
         }

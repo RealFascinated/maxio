@@ -77,6 +77,10 @@ const RANGE_CREDIT_SIZE_DIVISOR: u64 = 4;
 /// flush the cache, while the largest copy in flight does not block small reads.
 const READ_FILL_SHARE_DIVISOR: u64 = 4;
 
+/// Dirty keys a flush copies at once. Keys go in (bucket, key) order, so a few neighbours share a
+/// folder; more than a few in flight would seek a spinning data disk between many folders.
+const FLUSH_CONCURRENCY: usize = 4;
+
 const CACHE_FULL_MESSAGE: &str = "cache full and no clean entries to evict";
 
 /// Index contents plus the time the index was saved.
@@ -118,6 +122,11 @@ pub struct CacheLayer {
     /// Set once at startup, before the scan can flush. Unset in unit tests, where the flush
     /// then trusts the cache file as it always has.
     payload_rows: OnceLock<Arc<dyn PayloadRows>>,
+    /// Notified when a flush install leaves `WriteTracker::installing`. Waiters re-check the set.
+    install_ended: Notify,
+    /// Test seam: each install waits for a permit from this semaphore before its rename.
+    #[cfg(test)]
+    install_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// Publish pins and flush bookkeeping, behind one lock so a flush's "unchanged since the copy"
@@ -144,6 +153,9 @@ struct WriteTracker {
     filling: HashMap<u64, u64>,
     /// Sum of the sizes in `filling`.
     filling_bytes: u64,
+    /// Data-disk paths a flush install is renaming onto, from its claim until its clean mark. Keyed
+    /// by path, so keys that name the same file wait on each other. See `install_flushed_copy`.
+    installing: HashSet<PathBuf>,
 }
 
 /// Range-miss credit of one key. `since` is the LRU clock when the credit started, so an entry
@@ -228,6 +240,36 @@ impl Drop for FillGuard {
     }
 }
 
+/// Releases a flush install's data path when dropped, then wakes the waiters. The install's
+/// blocking task owns it, so the claim ends however that task does: success, error, panic, or the
+/// flush future being dropped first.
+struct InstallGuard {
+    layer: Arc<CacheLayer>,
+    data_path: PathBuf,
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        self.layer
+            .write_tracker
+            .lock()
+            .unwrap()
+            .installing
+            .remove(&self.data_path);
+        self.layer.install_ended.notify_waiters();
+    }
+}
+
+/// What a flush did with one dirty key.
+enum FlushOutcome {
+    /// Copied to the data disk, `size` bytes.
+    Copied { size: u64 },
+    /// Left dirty on purpose: pinned, superseded, or already gone.
+    Skipped,
+    /// Left dirty after an error, which makes the flush fail.
+    Failed,
+}
+
 impl CacheLayer {
     pub async fn new(
         cache_dir: &str,
@@ -265,6 +307,9 @@ impl CacheLayer {
             write_tracker: std::sync::Mutex::new(WriteTracker::default()),
             flush_lock: tokio::sync::Mutex::new(()),
             payload_rows: OnceLock::new(),
+            install_ended: Notify::new(),
+            #[cfg(test)]
+            install_gate: None,
         };
         if let Some((entries, dirty, saved_at)) = layer.load_index().await? {
             // Trust the on-disk index for eviction sizing and dirty writeback state;
@@ -528,13 +573,52 @@ impl CacheLayer {
         self.merge_scan_complete.load(Ordering::Acquire)
     }
 
+    /// Drops the bucket's entries. Waits first for installs of its files, so an install cannot
+    /// finish after the purge and mark an entry clean again.
     pub async fn purge_bucket(&self, bucket: &str) {
+        let bucket_data_dir = self.data_buckets_dir.join(bucket);
+        drop(
+            self.lock_when_idle(|tracker| {
+                tracker
+                    .installing
+                    .iter()
+                    .any(|path| path.starts_with(&bucket_data_dir))
+            })
+            .await,
+        );
         self.state_handle.drain().await;
         self.state.purge_bucket_sync(bucket);
     }
 
     pub fn object_path(&self, bucket: &str, key: &str) -> PathBuf {
         super::blob::object_path_in(&self.buckets_dir, bucket, key)
+    }
+
+    /// The data-disk file a flush installs `key` to. Keys that name the same file, such as `a//b`
+    /// and `a/b`, get the same path.
+    fn data_path(&self, bucket: &str, key: &str) -> PathBuf {
+        super::blob::object_path_in(&self.data_buckets_dir, bucket, key)
+    }
+
+    /// Takes the tracker lock once `is_busy` reports no install it cares about. The wakeup is
+    /// created and enabled before the check, so an install that ends between the check and the
+    /// wait still wakes this caller.
+    async fn lock_when_idle(
+        &self,
+        is_busy: impl Fn(&WriteTracker) -> bool,
+    ) -> MutexGuard<'_, WriteTracker> {
+        loop {
+            let install_ended = self.install_ended.notified();
+            tokio::pin!(install_ended);
+            install_ended.as_mut().enable();
+            {
+                let tracker = self.write_tracker.lock().unwrap();
+                if !is_busy(&tracker) {
+                    return tracker;
+                }
+            }
+            install_ended.await;
+        }
     }
 
     async fn scan_lru_entries(&self) -> Result<Vec<ScannedFile>, anyhow::Error> {
@@ -631,10 +715,15 @@ impl CacheLayer {
         self.state_handle.record_hit(bucket, key, size);
     }
 
-    /// Pins the key for a publish. Hold the returned guard across the file swap and the row write.
-    pub fn pin_publishing(self: &Arc<Self>, bucket: &str, key: &str) -> PublishPin {
+    /// Pins the key for a publish. Waits first while an install of the key's data file runs, so the
+    /// install cannot rename over the file this publish is about to write. Hold the returned guard
+    /// across the file swap and the row write.
+    pub async fn pin_publishing(self: &Arc<Self>, bucket: &str, key: &str) -> PublishPin {
         let object_key = (bucket.to_string(), key.to_string());
-        let mut tracker = self.write_tracker.lock().unwrap();
+        let data_path = self.data_path(bucket, key);
+        let mut tracker = self
+            .lock_when_idle(|tracker| tracker.installing.contains(&data_path))
+            .await;
         if self.writeback {
             tracker.next_pin_sequence += 1;
             let sequence = tracker.next_pin_sequence;
@@ -671,6 +760,13 @@ impl CacheLayer {
     /// of their bytes and publishing entries may hold uncommitted bytes, so both are kept and the
     /// caller reads the data path instead. Returns whether the entry was dropped.
     pub async fn discard_stale_entry(&self, bucket: &str, key: &str) -> bool {
+        // Only an alias spelling of the key can be installing this file: the key's own install
+        // would have left it dirty, and a dirty key is never dropped here.
+        let data_path = self.data_path(bucket, key);
+        drop(
+            self.lock_when_idle(|tracker| tracker.installing.contains(&data_path))
+                .await,
+        );
         self.state_handle.drain().await;
         {
             // The lock is held across the check and the delete so a publish cannot pin the key
@@ -713,7 +809,8 @@ impl CacheLayer {
     }
 
     /// Drops the key's entry for an object delete. Also cancels a read-miss fill still copying the
-    /// key, so its install cannot bring the deleted bytes back into the cache.
+    /// key, so its install cannot bring the deleted bytes back into the cache. Then waits for a
+    /// flush install of the key's data file to end, so the caller's data-file unlink runs after it.
     pub async fn remove_entry(&self, bucket: &str, key: &str) {
         self.write_tracker
             .lock()
@@ -721,15 +818,26 @@ impl CacheLayer {
             .active_fills
             .remove(&(bucket.to_string(), key.to_string()));
         self.state_handle.remove(bucket, key).await;
+        let data_path = self.data_path(bucket, key);
+        drop(
+            self.lock_when_idle(|tracker| tracker.installing.contains(&data_path))
+                .await,
+        );
     }
 
     /// Marks the entry dirty before returning. Callers do this while still pinned, so a
     /// discard that runs right after the pin is released sees the dirty mark.
     pub async fn mark_dirty(&self, bucket: &str, key: &str, size: u64) {
         self.state_handle.drain().await;
+        // Waits out an install of the file: its clean mark runs after its rename and would undo
+        // this dirty mark. Callers such as the compression job do not hold a pin, so nothing else
+        // stops that install.
+        let data_path = self.data_path(bucket, key);
         // Under the tracker lock, so an eviction that is restoring a held pinned entry cannot
         // re-mark it clean after this dirty mark.
-        let _tracker = self.write_tracker.lock().unwrap();
+        let _tracker = self
+            .lock_when_idle(|tracker| tracker.installing.contains(&data_path))
+            .await;
         self.state.mark_dirty_sync(bucket, key, size);
     }
 
@@ -749,7 +857,7 @@ impl CacheLayer {
     /// plus the other bytes being filled do: eviction cannot free those fill bytes, so evicting
     /// first would only empty the cache for nothing.
     pub async fn reserve_space(
-        &self,
+        self: &Arc<Self>,
         needed: u64,
         own_fill_id: Option<u64>,
     ) -> Result<Vec<PathBuf>, StorageError> {
@@ -792,7 +900,7 @@ impl CacheLayer {
     /// Copies `data_path` into the cache. An object larger than the cache is left on the data
     /// drive only, so the rest of the cache is untouched.
     pub async fn populate_from_data(
-        &self,
+        self: &Arc<Self>,
         bucket: &str,
         key: &str,
         data_path: &Path,
@@ -1033,7 +1141,7 @@ impl CacheLayer {
     /// overwritten with stale bytes. The size is taken from the stat of the copied source, so the
     /// recorded entry matches what was copied. A source that changed during the copy is discarded.
     async fn fill_from_data(
-        &self,
+        self: &Arc<Self>,
         bucket: &str,
         key: &str,
         fill_id: u64,
@@ -1089,12 +1197,15 @@ impl CacheLayer {
         Some(tracker.pin_sequence.get(&object_key).copied())
     }
 
-    /// Renames a copied temp file over the data path and marks the entry clean, under the tracker
-    /// lock. A pinned key is skipped: its cache file may hold uncommitted bytes, and the publish
-    /// that pinned it marks the key dirty again. Returns `false` when skipped. `cache_meta` is the
-    /// stat taken before the copy; the copy takes its mtime so a later scan sees it as flushed.
-    fn install_flushed_copy(
-        &self,
+    /// Renames a copied temp file over the data path and marks the key clean. Three steps: the
+    /// checks and the claim on the data path under the tracker lock; the rename on the data disk in
+    /// `spawn_blocking`, with the lock released; and the clean mark under the lock again, in that
+    /// same blocking task. `InstallGuard` releases the claim however that task ends, so a flush
+    /// future dropped mid-install leaves no claim behind. A pinned key is skipped: its cache file
+    /// may hold uncommitted bytes, and the publish that pinned it marks the key dirty again.
+    /// Returns `false` when skipped.
+    async fn install_flushed_copy(
+        self: &Arc<Self>,
         bucket: &str,
         key: &str,
         temp_path: &Path,
@@ -1102,34 +1213,75 @@ impl CacheLayer {
         cache_meta: &std::fs::Metadata,
         pin_sequence: Option<u64>,
     ) -> io::Result<bool> {
+        let size = cache_meta.len();
+        let object_key = (bucket.to_string(), key.to_string());
+        {
+            let mut tracker = self
+                .lock_when_idle(|tracker| tracker.installing.contains(data_path))
+                .await;
+            // The dirty check stops a copy after a delete removed the entry: the delete must not
+            // have its data file rewritten, and the entry must not come back clean.
+            if tracker.publishing.contains(&object_key)
+                || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+                || !self.state.is_dirty_sync(bucket, key)
+            {
+                return Ok(false);
+            }
+            // The copy must still be of the current cache file. A delete removes that file before
+            // the data file, so installing after it would bring the deleted bytes back. The
+            // compression job replaces it without a pin, so installing the older copy would mark
+            // the newer bytes clean without ever writing them to the data disk.
+            let current = ignore_deleted(std::fs::metadata(self.object_path(bucket, key)))?;
+            if !current.is_some_and(|current| is_same_file(&current, cache_meta)) {
+                return Ok(false);
+            }
+            tracker.installing.insert(data_path.to_path_buf());
+        }
+
+        let install_guard = InstallGuard {
+            layer: Arc::clone(self),
+            data_path: data_path.to_path_buf(),
+        };
+        let temp_path = temp_path.to_path_buf();
+        let data_path = data_path.to_path_buf();
+        let bucket = bucket.to_string();
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(gate) = &install_guard.layer.install_gate {
+                tokio::runtime::Handle::current().block_on(async {
+                    let _ = gate.acquire().await;
+                });
+            }
+            let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
+            super::blob::retry_after_creating_dir_blocking(data_dir, Some(&temp_path), || {
+                std::fs::rename(&temp_path, &data_path)
+            })?;
+            install_guard
+                .layer
+                .record_flushed_copy(&bucket, &key, size)?;
+            Ok(true)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Marks a flushed key clean once its copy is on the data disk. An entry larger than the cache
+    /// is removed with its cache file instead. Runs under the tracker lock. The clean mark is
+    /// skipped when the key was removed during the install, so the removal is not undone.
+    fn record_flushed_copy(&self, bucket: &str, key: &str, size: u64) -> io::Result<()> {
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
-        if tracker.publishing.contains(&object_key)
-            || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
-        {
-            return Ok(false);
-        }
-        // A delete removes the cache file before the data file, so installing the copy after that
-        // would bring the deleted object's bytes back.
-        if !self.object_path(bucket, key).try_exists()? {
-            return Ok(false);
-        }
-        stamp_mtime(temp_path, cache_meta.modified()?)?;
-        let size = cache_meta.len();
-        let data_dir = data_path.parent().unwrap_or_else(|| Path::new("."));
-        super::blob::retry_after_creating_dir_blocking(data_dir, Some(temp_path), || {
-            std::fs::rename(temp_path, data_path)
-        })?;
         tracker.pin_sequence.remove(&object_key);
         if self.exceeds_cache(size) {
             // Kept as a clean entry it would sit over the limit and make every trim evict the
             // rest of the cache, so it is dropped once its bytes are on the data drive.
             ignore_deleted(std::fs::remove_file(self.object_path(bucket, key)))?;
             self.state.remove_sync(bucket, key);
-        } else {
+        } else if self.state.is_dirty_sync(bucket, key) {
             self.state.mark_clean_sync(bucket, key, size);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Whether the committed row accepts the data-disk copy but not this cache file, so the cache
@@ -1159,8 +1311,8 @@ impl CacheLayer {
     }
 
     /// Deletes a superseded cache file and its entry under the tracker lock, with the same
-    /// publish/pin check as `install_flushed_copy`. A pinned key is left alone; its publish marks
-    /// it dirty again.
+    /// publish/pin check as `install_flushed_copy`. A pinned key, or one whose data path is being
+    /// installed, is left alone: its publish marks it dirty again, and the running install ends it.
     fn discard_superseded_cache_file(
         &self,
         bucket: &str,
@@ -1169,9 +1321,11 @@ impl CacheLayer {
         pin_sequence: Option<u64>,
     ) -> io::Result<()> {
         let object_key = (bucket.to_string(), key.to_string());
+        let data_path = self.data_path(bucket, key);
         let mut tracker = self.write_tracker.lock().unwrap();
         if tracker.publishing.contains(&object_key)
             || tracker.pin_sequence.get(&object_key).copied() != pin_sequence
+            || tracker.installing.contains(&data_path)
         {
             return Ok(());
         }
@@ -1181,7 +1335,10 @@ impl CacheLayer {
         Ok(())
     }
 
-    pub async fn flush_dirty(&self) -> Result<(), StorageError> {
+    /// Copies every dirty key to the data disk and marks each one clean. Keys are taken in
+    /// (bucket, key) order so one folder's files are copied together, `FLUSH_CONCURRENCY` at a
+    /// time. A key that fails stays dirty and makes the flush return an error.
+    pub async fn flush_dirty(self: &Arc<Self>) -> Result<(), StorageError> {
         if !self.writeback {
             return Ok(());
         }
@@ -1202,90 +1359,23 @@ impl CacheLayer {
             return Ok(());
         }
 
+        let mut ordered_keys: Vec<ObjectKey> = dirty_keys.into_iter().collect();
+        ordered_keys.sort_unstable();
+        let mut outcomes = stream::iter(ordered_keys)
+            .map(|(bucket, key)| async move { self.flush_key(&bucket, &key).await })
+            .buffer_unordered(FLUSH_CONCURRENCY);
+
         let mut had_failure = false;
         let mut flushed_bytes = 0u64;
         let mut flushed_objects = 0u64;
-        for (bucket, key) in dirty_keys {
-            // A publishing key's cache file may be uncommitted; its commit marks it dirty again.
-            let Some(pin_sequence) = self.flush_pin_sequence(&bucket, &key) else {
-                continue;
-            };
-            let cache_path = self.object_path(&bucket, &key);
-            let data_path = super::blob::object_path_in(&self.data_buckets_dir, &bucket, &key);
-            let cache_meta = match fs::metadata(&cache_path).await {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.state.remove_sync(&bucket, &key);
-                    continue;
-                }
-                Err(e) => return Err(StorageError::Io(e)),
-            };
-            let size = cache_meta.len();
-            if ctime_of(&cache_meta) <= self.started_at {
-                match self
-                    .is_superseded_by_data_file(&bucket, &key, size, &data_path)
-                    .await
-                {
-                    Ok(true) => {
-                        if let Err(e) = self.discard_superseded_cache_file(
-                            &bucket,
-                            &key,
-                            &cache_path,
-                            pin_sequence,
-                        ) {
-                            tracing::error!(bucket, key, error = %e, "writeback flush: failed to drop uncommitted cache file");
-                            had_failure = true;
-                        }
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(bucket, key, error = %e, "writeback flush: could not read committed row, key stays dirty");
-                        had_failure = true;
-                        continue;
-                    }
-                }
-            }
-            // Copy into a temp file on the data disk first, so a crash never leaves a partial
-            // object at the final path. The rename is done under the tracker lock.
-            let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, &bucket);
-            let installed =
-                match super::blob::retry_after_creating_uploads_dir(&temp_path, |path| {
-                    fs::copy(&cache_path, path)
-                })
-                .await
-                {
-                    Ok(_) => self.install_flushed_copy(
-                        &bucket,
-                        &key,
-                        &temp_path,
-                        &data_path,
-                        &cache_meta,
-                        pin_sequence,
-                    ),
-                    Err(error) => Err(error),
-                };
-            if !matches!(installed, Ok(true)) {
-                let _ = fs::remove_file(&temp_path).await;
-            }
-            match installed {
-                Ok(true) => {
+        while let Some(outcome) = outcomes.next().await {
+            match outcome {
+                FlushOutcome::Copied { size } => {
                     flushed_bytes += size;
                     flushed_objects += 1;
-                    if let Some(m) = &self.metrics {
-                        m.record_drive_write_op();
-                    }
                 }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::error!(
-                        bucket,
-                        key,
-                        error = %e,
-                        "writeback flush: failed to copy object to data dir"
-                    );
-                    had_failure = true;
-                }
+                FlushOutcome::Skipped => {}
+                FlushOutcome::Failed => had_failure = true,
             }
         }
 
@@ -1314,6 +1404,115 @@ impl CacheLayer {
             "cache: writeback flush complete"
         );
         Ok(())
+    }
+
+    /// Copies one dirty key to the data disk. The key's data path is waited on first, so a flush
+    /// never acts on a key that an earlier install of the same file is still finishing.
+    async fn flush_key(self: &Arc<Self>, bucket: &str, key: &str) -> FlushOutcome {
+        let cache_path = self.object_path(bucket, key);
+        let data_path = self.data_path(bucket, key);
+        drop(
+            self.lock_when_idle(|tracker| tracker.installing.contains(&data_path))
+                .await,
+        );
+        // A publishing key's cache file may be uncommitted; its commit marks it dirty again.
+        let Some(pin_sequence) = self.flush_pin_sequence(bucket, key) else {
+            return FlushOutcome::Skipped;
+        };
+        let cache_meta = match fs::metadata(&cache_path).await {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.state.remove_sync(bucket, key);
+                return FlushOutcome::Skipped;
+            }
+            Err(e) => {
+                tracing::error!(bucket, key, error = %e, "writeback flush: could not stat cache file");
+                return FlushOutcome::Failed;
+            }
+        };
+        let size = cache_meta.len();
+        if ctime_of(&cache_meta) <= self.started_at {
+            match self
+                .is_superseded_by_data_file(bucket, key, size, &data_path)
+                .await
+            {
+                Ok(true) => {
+                    return match self.discard_superseded_cache_file(
+                        bucket,
+                        key,
+                        &cache_path,
+                        pin_sequence,
+                    ) {
+                        Ok(()) => FlushOutcome::Skipped,
+                        Err(e) => {
+                            tracing::error!(bucket, key, error = %e, "writeback flush: failed to drop uncommitted cache file");
+                            FlushOutcome::Failed
+                        }
+                    };
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(bucket, key, error = %e, "writeback flush: could not read committed row, key stays dirty");
+                    return FlushOutcome::Failed;
+                }
+            }
+        }
+        // Copy into a temp file on the data disk first, so a crash never leaves a partial object
+        // at the final path.
+        let temp_path = super::blob::temp_payload_path(&self.data_buckets_dir, bucket);
+        let copied = match cache_meta.modified() {
+            Ok(modified) => Self::copy_to_temp_with_mtime(&cache_path, &temp_path, modified).await,
+            Err(error) => Err(error),
+        };
+        let installed = match copied {
+            Ok(()) => {
+                self.install_flushed_copy(bucket, key, &temp_path, &data_path, &cache_meta, pin_sequence)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if !matches!(installed, Ok(true)) {
+            let _ = fs::remove_file(&temp_path).await;
+        }
+        match installed {
+            Ok(true) => {
+                if let Some(m) = &self.metrics {
+                    m.record_drive_write_op();
+                }
+                FlushOutcome::Copied { size }
+            }
+            Ok(false) => FlushOutcome::Skipped,
+            Err(e) => {
+                tracing::error!(
+                    bucket,
+                    key,
+                    error = %e,
+                    "writeback flush: failed to copy object to data dir"
+                );
+                FlushOutcome::Failed
+            }
+        }
+    }
+
+    /// Copies `cache_path` to `temp_path` and gives the copy `modified` as its mtime, creating the
+    /// temp directory first if it is missing. The copy runs on the blocking pool.
+    async fn copy_to_temp_with_mtime(
+        cache_path: &Path,
+        temp_path: &Path,
+        modified: SystemTime,
+    ) -> io::Result<()> {
+        let source = cache_path.to_path_buf();
+        super::blob::retry_after_creating_uploads_dir(temp_path, move |destination| {
+            let source = source.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    copy_with_mtime(&source, &destination, modified)
+                })
+                .await
+                .map_err(io::Error::other)?
+            }
+        })
+        .await
     }
 
     /// Publishes cache gauge metrics on a fixed interval so hot paths never scan state.
@@ -1376,7 +1575,7 @@ impl CacheLayer {
 
     /// Evict clean LRU entries until `total_size <= max_size`. Flushes dirty entries
     /// once when writeback is enabled and no clean victims remain.
-    async fn trim_to_limit(&self) -> Result<u64, StorageError> {
+    async fn trim_to_limit(self: &Arc<Self>) -> Result<u64, StorageError> {
         self.state_handle.drain().await;
         let mut evicted = 0u64;
         let mut flushed = false;
@@ -1511,6 +1710,15 @@ struct ScannedFile {
     ctime: SystemTime,
 }
 
+/// Copies `source` to `destination` and sets the copy's mtime on the open file, so a flush makes
+/// one pass over the copy's inode. Blocking: callers run it in `spawn_blocking`.
+fn copy_with_mtime(source: &Path, destination: &Path, modified: SystemTime) -> io::Result<()> {
+    let mut reader = std::fs::File::open(source)?;
+    let mut writer = std::fs::File::create(destination)?;
+    io::copy(&mut reader, &mut writer)?;
+    writer.set_modified(modified)
+}
+
 /// Sets a file's mtime. Copies take their source's mtime so `matches_data_file` can tell a copy
 /// from a later write.
 pub(super) fn stamp_mtime(path: &Path, modified: SystemTime) -> io::Result<()> {
@@ -1536,6 +1744,14 @@ pub(super) fn is_copy(cache_meta: &std::fs::Metadata, data_meta: &std::fs::Metad
         0,
     ]
     .contains(&data_meta.mtime_nsec())
+}
+
+/// Whether two stats of one path are of the same file with the same contents.
+fn is_same_file(first: &std::fs::Metadata, second: &std::fs::Metadata) -> bool {
+    first.ino() == second.ino()
+        && first.len() == second.len()
+        && first.mtime() == second.mtime()
+        && first.mtime_nsec() == second.mtime_nsec()
 }
 
 /// The inode change time. A process cannot set it, so it shows when a file last changed on disk.
@@ -1790,7 +2006,7 @@ mod tests {
         let temp_path = layer.buckets_dir().join("bucket/.uploads/staged");
         write_file(&temp_path, b"old bytes").await;
 
-        drop(layer.pin_publishing("bucket", "key"));
+        drop(layer.pin_publishing("bucket", "key").await);
         let cache_path = layer.object_path("bucket", "key");
         let installed = layer
             .install_fill("bucket", "key", fill_id, &temp_path, &cache_path)
@@ -1818,32 +2034,271 @@ mod tests {
         write_file(&cache_path, b"new bytes").await;
         layer.mark_dirty("bucket", "key", 9).await;
         let pin_sequence = layer.flush_pin_sequence("bucket", "key").unwrap();
-        let cache_meta = std::fs::metadata(&cache_path).unwrap();
         let temp_path = layer.buckets_dir().join("bucket/.uploads/flushed");
         write_file(&temp_path, b"new bytes").await;
 
         fs::remove_file(&cache_path).await.unwrap();
         let data_path = root.path().join("data/bucket/key");
         let installed = layer
-            .install_flushed_copy(
-                "bucket",
-                "key",
-                &temp_path,
-                &data_path,
-                &cache_meta,
-                pin_sequence,
-            )
+            .install_flushed_copy("bucket", "key", &temp_path, &data_path, 9, pin_sequence)
+            .await
             .unwrap();
 
         assert!(!installed);
         assert!(!data_path.exists());
     }
 
+    /// Builds a write-back layer whose flush installs wait on the returned semaphore, after their
+    /// checks and before their rename. Each permit lets one install through, so a test can hold an
+    /// install in progress for as long as it needs.
+    async fn gated_writeback_layer(root: &Path) -> (Arc<CacheLayer>, Arc<tokio::sync::Semaphore>) {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut layer = CacheLayer::new(
+            root.join("cache").to_str().unwrap(),
+            root.join("data"),
+            1 << 20,
+            true,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        layer.install_gate = Some(Arc::clone(&gate));
+        (Arc::new(layer), gate)
+    }
+
+    /// Writes `contents` as the cache file of `key` and marks it dirty, as a write-back PUT does.
+    async fn write_dirty(layer: &CacheLayer, key: &str, contents: &[u8]) {
+        write_file(&layer.object_path("bucket", key), contents).await;
+        layer.mark_dirty("bucket", key, contents.len() as u64).await;
+    }
+
+    fn installing_count(layer: &CacheLayer) -> usize {
+        layer.write_tracker.lock().unwrap().installing.len()
+    }
+
+    /// Waits until exactly `count` installs are in progress, failing the test if that never happens.
+    async fn wait_for_installing(layer: &CacheLayer, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while installing_count(layer) != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("installs did not reach the expected count");
+    }
+
+    #[tokio::test]
+    async fn install_of_one_key_does_not_block_other_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "held", b"held bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+        wait_for_installing(&layer, 1).await;
+
+        let other_key_requests = async {
+            assert!(!layer.is_publishing("bucket", "other"));
+            let pin = layer.pin_publishing("bucket", "other").await;
+            layer.mark_dirty("bucket", "other", 1).await;
+            drop(pin);
+        };
+        tokio::time::timeout(Duration::from_secs(2), other_key_requests)
+            .await
+            .expect("a different key waited on an install");
+
+        gate.add_permits(1);
+        flush.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pin_of_installing_key_waits_for_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "held", b"held bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+        wait_for_installing(&layer, 1).await;
+        let pin_task = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.pin_publishing("bucket", "held").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !pin_task.is_finished(),
+            "pin finished while the install was held"
+        );
+
+        gate.add_permits(1);
+        flush.await.unwrap().unwrap();
+        let pin = pin_task.await.unwrap();
+
+        assert_eq!(installing_count(&layer), 0);
+        assert!(!layer.state.is_dirty_sync("bucket", "held"));
+        // A publish under the pin marks the key dirty again, so the flushed copy is not left as the clean state.
+        write_file(&layer.object_path("bucket", "held"), b"newer bytes").await;
+        layer.mark_dirty("bucket", "held", 11).await;
+        drop(pin);
+        assert!(layer.state.is_dirty_sync("bucket", "held"));
+        assert_eq!(
+            fs::read(root.path().join("data/bucket/held"))
+                .await
+                .unwrap(),
+            b"held bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_mark_during_install_survives_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "held", b"old bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+        wait_for_installing(&layer, 1).await;
+        // A compression publish writes newer bytes and marks them dirty without a pin.
+        write_file(&layer.object_path("bucket", "held"), b"newer bytes").await;
+        let mark = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.mark_dirty("bucket", "held", 11).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !mark.is_finished(),
+            "dirty mark finished while the install was held"
+        );
+
+        gate.add_permits(1);
+        flush.await.unwrap().unwrap();
+        mark.await.unwrap();
+
+        assert!(layer.state.is_dirty_sync("bucket", "held"));
+    }
+
+    #[tokio::test]
+    async fn copy_of_a_replaced_cache_file_is_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        gate.add_permits(1);
+        write_dirty(&layer, "key", b"old bytes").await;
+        let cache_path = layer.object_path("bucket", "key");
+        let copied_meta = fs::metadata(&cache_path).await.unwrap();
+        let temp_path = root.path().join("data/bucket/copy.tmp");
+        write_file(&temp_path, b"old bytes").await;
+        // The compression job swaps in newer bytes and marks them dirty, without a pin.
+        let swapped = root.path().join("swapped");
+        write_file(&swapped, b"new bytes").await;
+        fs::rename(&swapped, &cache_path).await.unwrap();
+        layer.mark_dirty("bucket", "key", 9).await;
+
+        let data_path = layer.data_path("bucket", "key");
+        let installed = layer
+            .install_flushed_copy("bucket", "key", &temp_path, &data_path, &copied_meta, None)
+            .await
+            .unwrap();
+
+        assert!(!installed);
+        assert!(!data_path.exists());
+        assert!(layer.state.is_dirty_sync("bucket", "key"));
+    }
+
+    #[tokio::test]
+    async fn remove_entry_waits_for_install_of_same_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "held", b"held bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+        wait_for_installing(&layer, 1).await;
+        let remove = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.remove_entry("bucket", "held").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !remove.is_finished(),
+            "remove_entry finished while the install was held"
+        );
+
+        gate.add_permits(1);
+        remove.await.unwrap();
+        flush.await.unwrap().unwrap();
+
+        assert_eq!(installing_count(&layer), 0);
+        assert!(
+            !layer
+                .state
+                .contains_key(&("bucket".to_string(), "held".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_flush_still_releases_its_install() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "held", b"held bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+        wait_for_installing(&layer, 1).await;
+
+        flush.abort();
+        let _ = flush.await;
+        assert_eq!(
+            installing_count(&layer),
+            1,
+            "the blocking install should still hold its key"
+        );
+
+        gate.add_permits(1);
+        wait_for_installing(&layer, 0).await;
+        assert_eq!(
+            fs::read(root.path().join("data/bucket/held"))
+                .await
+                .unwrap(),
+            b"held bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_copies_dirty_keys_concurrently() {
+        let root = tempfile::tempdir().unwrap();
+        let (layer, gate) = gated_writeback_layer(root.path()).await;
+        write_dirty(&layer, "one", b"one bytes").await;
+        write_dirty(&layer, "two", b"two bytes").await;
+        let flush = tokio::spawn({
+            let layer = Arc::clone(&layer);
+            async move { layer.flush_dirty().await }
+        });
+
+        // Both installs must be held at once: a flush that copies one key at a time never gets there.
+        wait_for_installing(&layer, 2).await;
+        gate.add_permits(2);
+        flush.await.unwrap().unwrap();
+
+        assert_eq!(
+            fs::read(root.path().join("data/bucket/one")).await.unwrap(),
+            b"one bytes"
+        );
+        assert_eq!(
+            fs::read(root.path().join("data/bucket/two")).await.unwrap(),
+            b"two bytes"
+        );
+    }
+
     #[tokio::test]
     async fn fill_cannot_start_while_key_is_pinned() {
         let root = tempfile::tempdir().unwrap();
         let layer = test_layer(root.path()).await;
-        let pin = layer.pin_publishing("bucket", "key");
+        let pin = layer.pin_publishing("bucket", "key").await;
 
         assert!(layer.start_fill("bucket", "key", 0, 0).is_none());
         drop(pin);
@@ -1854,7 +2309,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layer = test_layer(root.path()).await;
         let cancelled_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
-        drop(layer.pin_publishing("bucket", "key"));
+        drop(layer.pin_publishing("bucket", "key").await);
         let newer_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
 
         layer.finish_fill("bucket", "key", cancelled_id);
@@ -2148,7 +2603,7 @@ mod tests {
         let layer = test_layer(root.path()).await;
         let fill_id = layer.start_fill("bucket", "key", 100, 100).unwrap();
 
-        drop(layer.pin_publishing("bucket", "key"));
+        drop(layer.pin_publishing("bucket", "key").await);
         layer.finish_fill("bucket", "key", fill_id);
 
         assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, 0);

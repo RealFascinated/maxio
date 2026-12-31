@@ -2130,7 +2130,7 @@ async fn publishing_pin_blocks_eviction_of_cache_file() {
     // Flushing makes the entry clean, so only the publishing pin keeps it from eviction.
     layer.flush_dirty().await.unwrap();
 
-    let _pin = layer.pin_publishing("bucket-a", "obj.txt");
+    let _pin = layer.pin_publishing("bucket-a", "obj.txt").await;
     let result = layer.reserve_space(60, None).await;
 
     assert!(result.is_err(), "a publishing key must not be evicted");
@@ -2175,7 +2175,7 @@ async fn flush_skips_publishing_key_until_unpinned() {
     layer.mark_dirty("bucket-a", "obj.txt", 4).await;
     let data_path = data_root.path().join("buckets/bucket-a/obj.txt");
 
-    let pin = layer.pin_publishing("bucket-a", "obj.txt");
+    let pin = layer.pin_publishing("bucket-a", "obj.txt").await;
     layer.flush_dirty().await.unwrap();
     assert!(!tokio::fs::try_exists(&data_path).await.unwrap());
 
@@ -2239,7 +2239,7 @@ async fn publish_stamps_backup_mtime_so_temp_sweep_keeps_it() {
 
 /// Replaces the cache file the way a writeback publish does (pin, swap, mark dirty, unpin).
 async fn publish_round(layer: &Arc<CacheLayer>, round: u64) {
-    let pin = layer.pin_publishing("bucket-a", "obj");
+    let pin = layer.pin_publishing("bucket-a", "obj").await;
     let path = layer.object_path("bucket-a", "obj");
     tokio::fs::create_dir_all(path.parent().unwrap())
         .await

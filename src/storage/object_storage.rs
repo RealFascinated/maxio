@@ -425,7 +425,7 @@ impl ObjectStorage {
                 let _key_guard = key_locks.lock(&bucket_owned, &key_owned).await;
                 // Pinned until the end of this task: the cache file must survive the row write and
                 // the preserved-payload copy, which both read it.
-                let _pin = blobs.pin_cached_object(&bucket_owned, &key_owned);
+                let _pin = blobs.pin_cached_object(&bucket_owned, &key_owned).await;
                 // Removes the temp payload on any early return.
                 let payload = TempPathGuard::new(written.tmp_path);
                 let versioning = meta.get_versioning_state(&bucket_owned).await?;
