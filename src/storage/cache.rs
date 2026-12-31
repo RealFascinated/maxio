@@ -60,6 +60,14 @@ const INDEX_VERSION: u8 = 1;
 /// possibly unsaved, since ctime and the snapshot time are read separately.
 const INDEX_SAVE_SLACK: Duration = Duration::from_secs(2);
 
+/// Keys whose range reads are tracked for admission. Past this many, the map is cleared, so a
+/// scan over many keys cannot grow it without bound.
+const RANGE_CREDIT_MAX_KEYS: usize = 10_000;
+
+/// A read fill waits while the bytes being filled would pass `max_size / this`. Parallel misses on
+/// large objects then cannot overshoot the cache, while small objects still fill in parallel.
+const READ_FILL_SHARE_DIVISOR: u64 = 4;
+
 /// Index contents plus the time the index was saved.
 type LoadedIndex = (Vec<(String, String, u64)>, HashSet<ObjectKey>, SystemTime);
 
@@ -117,6 +125,14 @@ struct WriteTracker {
     /// matching id. Concurrent misses cannot both start a fill for the same key.
     active_fills: HashMap<ObjectKey, u64>,
     next_fill_id: u64,
+    /// Range bytes requested per key since its last fill started. A range miss fills only once
+    /// these reach the object's size, so a few small ranges do not copy the whole object.
+    range_credit: HashMap<ObjectKey, u64>,
+    /// Size of each read fill still copying, by fill id. An entry stays until its fill task ends,
+    /// even if the fill was cancelled, since the copy keeps using disk until then.
+    filling: HashMap<u64, u64>,
+    /// Sum of the sizes in `filling`.
+    filling_bytes: u64,
 }
 
 impl WriteTracker {
@@ -126,6 +142,22 @@ impl WriteTracker {
         let publishing = &self.publishing;
         self.pin_sequence
             .retain(|key, _| dirty.contains(key) || publishing.contains(key));
+    }
+
+    /// Adds `requested` range bytes to the key's credit and reports whether the credit now covers
+    /// `size`. A read of the whole object always does, so it never needs a credit entry.
+    fn range_credit_reached(&mut self, object_key: &ObjectKey, requested: u64, size: u64) -> bool {
+        if requested >= size {
+            return true;
+        }
+        if !self.range_credit.contains_key(object_key)
+            && self.range_credit.len() >= RANGE_CREDIT_MAX_KEYS
+        {
+            self.range_credit.clear();
+        }
+        let credit = self.range_credit.entry(object_key.clone()).or_insert(0);
+        *credit = credit.saturating_add(requested);
+        *credit >= size
     }
 }
 
@@ -662,9 +694,15 @@ impl CacheLayer {
         size > self.max_size
     }
 
-    /// Evicts clean LRU entries to make room for `needed` bytes. Fails without touching the
-    /// cache when `needed` alone exceeds the cache size, since no eviction can make room for it.
-    pub async fn reserve_space(&self, needed: u64) -> Result<Vec<PathBuf>, StorageError> {
+    /// Evicts clean LRU entries to make room for `needed` bytes, counting the bytes that fills
+    /// still copying will add. `own_fill_id` is the caller's fill, whose bytes are already in
+    /// `needed`. Fails without touching the cache when `needed` alone exceeds the cache size, since
+    /// no eviction can make room for it.
+    pub async fn reserve_space(
+        &self,
+        needed: u64,
+        own_fill_id: Option<u64>,
+    ) -> Result<Vec<PathBuf>, StorageError> {
         if self.exceeds_cache(needed) {
             return Err(StorageError::InvalidKey("object larger than cache".into()));
         }
@@ -678,7 +716,9 @@ impl CacheLayer {
         let mut evicted = Vec::new();
         let mut flushed = false;
         loop {
-            if self.state.total_size() + needed <= self.max_size {
+            if self.state.total_size() + self.bytes_being_filled(own_fill_id) + needed
+                <= self.max_size
+            {
                 break;
             }
             let Some(path) = self.remove_victim()? else {
@@ -714,7 +754,7 @@ impl CacheLayer {
             self.discard_stale_entry(bucket, key).await;
             return Ok(());
         }
-        self.reserve_space(size).await?;
+        self.reserve_space(size, None).await?;
         let modified = fs::metadata(data_path).await?.modified()?;
         let cache_path = self.object_path(bucket, key);
         let cache_dir = cache_path.parent().unwrap_or_else(|| Path::new("."));
@@ -733,9 +773,18 @@ impl CacheLayer {
     }
 
     /// Fills the cache after a read miss without delaying the response: the caller streams
-    /// straight from `data_path` while this copies it into the cache in the background.
-    pub fn fill_in_background(self: &Arc<Self>, bucket: &str, key: &str, data_path: PathBuf) {
-        let Some(fill_id) = self.start_fill(bucket, key) else {
+    /// straight from `data_path` while this copies it into the cache in the background. `requested`
+    /// is the number of bytes the read asked for and `size` the object's size; the fill may be
+    /// skipped until the requested bytes since the last fill reach `size`.
+    pub fn fill_in_background(
+        self: &Arc<Self>,
+        bucket: &str,
+        key: &str,
+        data_path: PathBuf,
+        requested: u64,
+        size: u64,
+    ) {
+        let Some(fill_id) = self.start_fill(bucket, key, requested, size) else {
             return;
         };
         let object_key = (bucket.to_string(), key.to_string());
@@ -751,10 +800,13 @@ impl CacheLayer {
         });
     }
 
-    /// Registers a read-miss fill for the key and returns its id. Returns `None` when the key is
-    /// being published or already has a fill, so concurrent misses don't copy the same file twice.
-    /// The check and the insert share one lock, so two misses cannot both start a fill.
-    fn start_fill(&self, bucket: &str, key: &str) -> Option<u64> {
+    /// Registers a read-miss fill for the key of `size` bytes and returns its id. Returns `None`
+    /// when the fill is skipped: the key is being published or already has a fill, so concurrent
+    /// misses don't copy the same file twice; the range reads since the last fill do not yet cover
+    /// `size`; or another fill is running and this one would take the bytes being filled past
+    /// `max_size / READ_FILL_SHARE_DIVISOR`. The checks and the insert share one lock, so two misses
+    /// cannot both start a fill.
+    fn start_fill(&self, bucket: &str, key: &str, requested: u64, size: u64) -> Option<u64> {
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
         if tracker.publishing.contains(&object_key)
@@ -762,20 +814,45 @@ impl CacheLayer {
         {
             return None;
         }
+        if !tracker.range_credit_reached(&object_key, requested, size) {
+            return None;
+        }
+        let fill_share = self.max_size / READ_FILL_SHARE_DIVISOR;
+        if !tracker.filling.is_empty() && tracker.filling_bytes + size > fill_share {
+            return None;
+        }
+        tracker.range_credit.remove(&object_key);
         tracker.next_fill_id += 1;
         let fill_id = tracker.next_fill_id;
         tracker.active_fills.insert(object_key, fill_id);
+        tracker.filling.insert(fill_id, size);
+        tracker.filling_bytes += size;
         Some(fill_id)
     }
 
-    /// Removes the key's fill entry once the fill ends, on success and error alike. The entry is
+    /// Ends the fill once its task finishes, on success and error alike. The key's entry is
     /// removed only if it still holds this fill's id, so a cancelled fill cannot remove a newer one.
+    /// The fill's bytes leave the in-progress total either way.
     fn finish_fill(&self, bucket: &str, key: &str, fill_id: u64) {
         let object_key = (bucket.to_string(), key.to_string());
         let mut tracker = self.write_tracker.lock().unwrap();
         if tracker.active_fills.get(&object_key) == Some(&fill_id) {
             tracker.active_fills.remove(&object_key);
         }
+        if let Some(size) = tracker.filling.remove(&fill_id) {
+            tracker.filling_bytes -= size;
+        }
+    }
+
+    /// Bytes that fills still copying will add to the cache, not counting the caller's own
+    /// reservation when it is itself a fill.
+    fn bytes_being_filled(&self, own_fill_id: Option<u64>) -> u64 {
+        let tracker = self.write_tracker.lock().unwrap();
+        let own_size = own_fill_id
+            .and_then(|fill_id| tracker.filling.get(&fill_id))
+            .copied()
+            .unwrap_or(0);
+        tracker.filling_bytes - own_size
     }
 
     /// Links the copied temp file into the cache path, but only while this fill is still the key's
@@ -826,7 +903,7 @@ impl CacheLayer {
         if self.exceeds_cache(size) {
             return Ok(());
         }
-        self.reserve_space(size).await?;
+        self.reserve_space(size, Some(fill_id)).await?;
         let cache_path = self.object_path(bucket, key);
         let temp_path = super::blob::temp_payload_path(self.buckets_dir(), bucket);
         let outcome = async {
@@ -1552,7 +1629,7 @@ mod tests {
     async fn pin_and_unpin_before_install_leaves_no_cache_file() {
         let root = tempfile::tempdir().unwrap();
         let layer = test_layer(root.path()).await;
-        let fill_id = layer.start_fill("bucket", "key").unwrap();
+        let fill_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
         let temp_path = layer.buckets_dir().join("bucket/.uploads/staged");
         write_file(&temp_path, b"old bytes").await;
 
@@ -1572,7 +1649,7 @@ mod tests {
         let layer = test_layer(root.path()).await;
         let pin = layer.pin_publishing("bucket", "key");
 
-        assert!(layer.start_fill("bucket", "key").is_none());
+        assert!(layer.start_fill("bucket", "key", 0, 0).is_none());
         drop(pin);
     }
 
@@ -1580,13 +1657,13 @@ mod tests {
     async fn cancelled_fill_does_not_remove_newer_fill_entry() {
         let root = tempfile::tempdir().unwrap();
         let layer = test_layer(root.path()).await;
-        let cancelled_id = layer.start_fill("bucket", "key").unwrap();
+        let cancelled_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
         drop(layer.pin_publishing("bucket", "key"));
-        let newer_id = layer.start_fill("bucket", "key").unwrap();
+        let newer_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
 
         layer.finish_fill("bucket", "key", cancelled_id);
 
-        assert!(layer.start_fill("bucket", "key").is_none());
+        assert!(layer.start_fill("bucket", "key", 0, 0).is_none());
         layer.finish_fill("bucket", "key", newer_id);
     }
 
@@ -1596,7 +1673,7 @@ mod tests {
         let layer = test_layer(root.path()).await;
         let data_path = root.path().join("data/bucket/key");
         write_file(&data_path, &[7u8; 4096]).await;
-        let fill_id = layer.start_fill("bucket", "key").unwrap();
+        let fill_id = layer.start_fill("bucket", "key", 0, 0).unwrap();
 
         layer
             .fill_from_data("bucket", "key", fill_id, &data_path)
@@ -1670,5 +1747,136 @@ mod tests {
         layer.save_index().await.unwrap();
 
         assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn range_reads_start_fill_once_they_total_object_size() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+
+        for _ in 0..9 {
+            assert!(layer.start_fill("bucket", "key", 100, 1000).is_none());
+        }
+        let fill_id = layer.start_fill("bucket", "key", 100, 1000).unwrap();
+
+        layer.finish_fill("bucket", "key", fill_id);
+    }
+
+    #[tokio::test]
+    async fn full_length_read_starts_fill_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+
+        let fill_id = layer.start_fill("bucket", "key", 1000, 1000);
+
+        assert!(fill_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn range_credit_resets_when_fill_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        for _ in 0..9 {
+            layer.start_fill("bucket", "key", 100, 1000);
+        }
+        let fill_id = layer.start_fill("bucket", "key", 100, 1000).unwrap();
+        layer.finish_fill("bucket", "key", fill_id);
+
+        assert!(layer.start_fill("bucket", "key", 100, 1000).is_none());
+    }
+
+    #[tokio::test]
+    async fn range_credit_map_clears_when_it_reaches_key_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        for index in 0..RANGE_CREDIT_MAX_KEYS {
+            layer.start_fill("bucket", &format!("key-{index}"), 1, 2);
+        }
+        assert_eq!(
+            layer.write_tracker.lock().unwrap().range_credit.len(),
+            RANGE_CREDIT_MAX_KEYS
+        );
+
+        layer.start_fill("bucket", "new-key", 1, 2);
+
+        assert_eq!(layer.write_tracker.lock().unwrap().range_credit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_fill_is_skipped_when_bytes_being_filled_pass_share_of_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let share = layer.max_size / READ_FILL_SHARE_DIVISOR;
+        let first_id = layer.start_fill("bucket", "a", share, share).unwrap();
+
+        assert!(layer.start_fill("bucket", "b", 1, 1).is_none());
+        assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, share);
+
+        layer.finish_fill("bucket", "a", first_id);
+        assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn small_read_fills_run_in_parallel() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+
+        for index in 0..50 {
+            assert!(
+                layer
+                    .start_fill("bucket", &format!("key-{index}"), 4096, 4096)
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_fill_leaves_in_progress_total_at_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let fill_id = layer.start_fill("bucket", "key", 100, 100).unwrap();
+
+        drop(layer.pin_publishing("bucket", "key"));
+        layer.finish_fill("bucket", "key", fill_id);
+
+        assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_fill_leaves_in_progress_total_at_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let fill_id = layer.start_fill("bucket", "key", 100, 100).unwrap();
+        let missing_path = root.path().join("data/bucket/missing");
+
+        assert!(
+            layer
+                .fill_from_data("bucket", "key", fill_id, &missing_path)
+                .await
+                .is_err()
+        );
+        layer.finish_fill("bucket", "key", fill_id);
+
+        assert_eq!(layer.write_tracker.lock().unwrap().filling_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn reserve_space_counts_bytes_being_filled_except_own_fill() {
+        let root = tempfile::tempdir().unwrap();
+        let layer = test_layer(root.path()).await;
+        let object_size = 1000 * 1000;
+        let fill_id = layer
+            .start_fill("bucket", "key", object_size, object_size)
+            .unwrap();
+
+        assert!(layer.reserve_space(100_000, None).await.is_err());
+        assert!(
+            layer
+                .reserve_space(object_size, Some(fill_id))
+                .await
+                .is_ok()
+        );
+
+        layer.finish_fill("bucket", "key", fill_id);
     }
 }

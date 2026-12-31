@@ -251,19 +251,21 @@ impl BlobStorage {
     /// open handle, so it always describes the bytes that will be read. In a versioned bucket
     /// the object's version file wins over the cache and the flat file: it is never rewritten,
     /// while a crash can leave the flat file holding bytes from a write that never committed.
+    /// `requested` is the number of bytes the read asks for, which decides whether a miss fills.
     async fn resolve_read_path(
         &self,
         bucket: &str,
         key: &str,
         meta: &ObjectMeta,
         versioned: bool,
+        requested: u64,
     ) -> Result<(fs::File, u64), StorageError> {
         if versioned && !key.ends_with('/') {
             let version_path = self.version_data_path(bucket, key, &meta.version_file_id());
             if let Some((file, m)) = open_file_if_present(&version_path).await? {
                 if meta.accepts_stored_len(m.len()) {
                     return Ok(self
-                        .resolve_version_read_path(bucket, key, meta, file, &m)
+                        .resolve_version_read_path(bucket, key, meta, file, &m, requested)
                         .await);
                 }
             }
@@ -297,7 +299,7 @@ impl BlobStorage {
         };
 
         if let Some(cache) = &self.cache {
-            cache.fill_in_background(bucket, key, data_path);
+            cache.fill_in_background(bucket, key, data_path, requested, meta.size);
         }
 
         Ok((file, len))
@@ -317,6 +319,7 @@ impl BlobStorage {
         meta: &ObjectMeta,
         version_file: fs::File,
         version_meta: &std::fs::Metadata,
+        requested: u64,
     ) -> (fs::File, u64) {
         let version_len = version_meta.len();
         let Some(cache) = &self.cache else {
@@ -340,7 +343,7 @@ impl BlobStorage {
                     .await
                     .is_ok_and(|object_meta| is_copy(&object_meta, version_meta));
                 if is_current && cache.discard_stale_entry(bucket, key).await {
-                    cache.fill_in_background(bucket, key, object_path);
+                    cache.fill_in_background(bucket, key, object_path, requested, meta.size);
                 }
             }
         }
@@ -673,7 +676,9 @@ impl BlobStorage {
         meta: &ObjectMeta,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        let (file, len) = self
+            .resolve_read_path(bucket, key, meta, versioned, meta.size)
+            .await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(file, len, meta.size, 0, meta.size).await;
@@ -704,7 +709,9 @@ impl BlobStorage {
         length: u64,
         versioned: bool,
     ) -> Result<ByteStream, StorageError> {
-        let (mut file, len) = self.resolve_read_path(bucket, key, meta, versioned).await?;
+        let (mut file, len) = self
+            .resolve_read_path(bucket, key, meta, versioned, length)
+            .await?;
         self.record_drive_read();
         if meta.is_compressed_len(len) {
             return compression::open_range(file, len, meta.size, offset, length).await;

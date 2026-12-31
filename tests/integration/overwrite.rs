@@ -412,7 +412,7 @@ async fn overwrite_survives_eviction_during_slow_row_write() {
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
     // Eviction runs while the overwrite is still waiting on its row write.
-    let _ = cache.reserve_space(4).await;
+    let _ = cache.reserve_space(4, None).await;
 
     put_task.await.unwrap().unwrap();
     lock_task.await.unwrap();
