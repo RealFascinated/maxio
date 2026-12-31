@@ -283,14 +283,24 @@ impl CacheLayer {
     }
 
     async fn wait_until_scan_complete(&self) {
-        while !self.scan_complete.load(Ordering::Acquire) {
-            self.scan_ready.notified().await;
+        loop {
+            // Created before the flag check: notify_waiters only wakes futures that already exist.
+            let notified = self.scan_ready.notified();
+            if self.scan_complete.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
     async fn wait_until_dirty_scan_complete(&self) {
-        while !self.dirty_scan_complete.load(Ordering::Acquire) {
-            self.dirty_scan_ready.notified().await;
+        loop {
+            // Created before the flag check: notify_waiters only wakes futures that already exist.
+            let notified = self.dirty_scan_ready.notified();
+            if self.dirty_scan_complete.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
