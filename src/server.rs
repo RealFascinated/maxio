@@ -161,15 +161,32 @@ async fn metrics_handler(
         .into_response()
 }
 
+/// Counts one in-flight S3 request. Ending it in `Drop` keeps the count right when the client
+/// disconnects and the request future is dropped before it completes.
+struct ActiveS3RequestGuard<'a> {
+    metrics: &'a MetricsRegistry,
+}
+
+impl<'a> ActiveS3RequestGuard<'a> {
+    fn begin(metrics: &'a MetricsRegistry) -> Self {
+        metrics.begin_s3_request();
+        Self { metrics }
+    }
+}
+
+impl Drop for ActiveS3RequestGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.end_s3_request();
+    }
+}
+
 async fn active_s3_clients_middleware(
     State(state): State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    state.metrics.begin_s3_request();
-    let response = next.run(req).await;
-    state.metrics.end_s3_request();
-    response
+    let _active_request = ActiveS3RequestGuard::begin(&state.metrics);
+    next.run(req).await
 }
 
 async fn http_metrics_middleware(
@@ -204,8 +221,12 @@ async fn request_id_middleware(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let request_id = uuid::Uuid::new_v4().to_string();
     let mut response = next.run(request).await;
+    // S3 error responses already set the id that their XML body reports; keep that one.
+    if response.headers().contains_key("x-amz-request-id") {
+        return response;
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
     if let Ok(value) = request_id.parse() {
         response.headers_mut().insert("x-amz-request-id", value);
     }
@@ -236,4 +257,18 @@ async fn security_headers_middleware(
             "camera=(), microphone=(), geolocation=()",
         ));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_request_guard_ends_request_when_dropped_early() {
+        let metrics = MetricsRegistry::new().unwrap();
+        let guard = ActiveS3RequestGuard::begin(&metrics);
+        assert_eq!(metrics.active_clients(), 1);
+        drop(guard);
+        assert_eq!(metrics.active_clients(), 0);
+    }
 }

@@ -728,3 +728,49 @@ async fn test_multipart_create_rejects_invalid_tagging_and_acl_headers() {
     .await;
     assert_eq!(bad_acl_status, 400);
 }
+
+#[tokio::test]
+async fn test_multipart_get_part_number_conditional_headers() {
+    let base_url = start_server().await;
+    s3_request("PUT", &format!("{}/mybucket", base_url), vec![]).await;
+    let upload_id = create_upload(&base_url, "cond-parts.bin").await;
+
+    let e1 = upload_part(
+        &base_url,
+        "cond-parts.bin",
+        &upload_id,
+        1,
+        vec![b'a'; 5 * 1024 * 1024],
+    )
+    .await;
+    let e2 = upload_part(&base_url, "cond-parts.bin", &upload_id, 2, b"tail".to_vec()).await;
+    let complete = complete_upload(&base_url, "cond-parts.bin", &upload_id, &[e1, e2]).await;
+    assert_eq!(complete.status(), 200);
+
+    let url = format!("{}/mybucket/cond-parts.bin?partNumber=1", base_url);
+    let ok = s3_request("GET", &url, vec![]).await;
+    assert_eq!(ok.status(), 206);
+    let etag = ok
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let not_modified =
+        s3_request_with_headers("GET", &url, vec![], vec![("if-none-match", &etag)]).await;
+    assert_eq!(not_modified.status(), 304);
+
+    let precondition_failed = s3_request_with_headers(
+        "GET",
+        &url,
+        vec![],
+        vec![("if-match", "\"wrongetag000000000000000000000000\"")],
+    )
+    .await;
+    assert_eq!(precondition_failed.status(), 412);
+
+    let matched = s3_request_with_headers("GET", &url, vec![], vec![("if-match", &etag)]).await;
+    assert_eq!(matched.status(), 206);
+}

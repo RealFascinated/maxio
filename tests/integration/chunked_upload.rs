@@ -23,7 +23,12 @@ async fn test_chunked_upload_interrupted_then_retry() {
     for (name, value) in streaming_auth_headers(&url, 1000) {
         request = request.header(name.as_str(), value.as_str());
     }
-    let _ = request.send().await;
+    let interrupted = request.send().await.unwrap();
+    assert!(
+        !interrupted.status().is_success(),
+        "a chunk shorter than declared must fail the upload, got {}",
+        interrupted.status()
+    );
 
     // Now do a proper chunked upload to the same key — this MUST succeed
     let good_data = b"hello after interrupted upload";
