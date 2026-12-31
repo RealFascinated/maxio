@@ -840,11 +840,14 @@ async fn blob_writeback_unlink_clears_cache_immediately() {
         !tokio::fs::try_exists(&cache_path).await.unwrap(),
         "cache file should be removed before returning"
     );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !tokio::fs::try_exists(&data_path).await.unwrap(),
-        "data file should be removed in background"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while tokio::fs::try_exists(&data_path).await.unwrap() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "data file should be removed in background"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]

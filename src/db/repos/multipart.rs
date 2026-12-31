@@ -151,14 +151,12 @@ pub async fn load_multipart_session(
     ctx: &DbContext,
     upload_id: &str,
 ) -> Result<(MultipartUploadMeta, Vec<PartMeta>), StorageError> {
-    if let (Some(meta), Some(parts)) = (
-        ctx.multipart_cache().get_upload(upload_id),
-        ctx.multipart_cache().list_parts(upload_id),
-    ) {
+    if let Some(meta) = ctx.multipart_cache().get_upload(upload_id)
+        && let Some(parts) = ctx.multipart_cache().list_parts(upload_id)
+    {
         return Ok((meta, parts));
     }
 
-    ctx.multipart_cache().record_miss();
     ctx.multipart_cache().record_miss();
     let mut conn = get_conn(ctx.pool()).await?;
     let row = load_multipart_upload_row(&mut conn, upload_id).await?;

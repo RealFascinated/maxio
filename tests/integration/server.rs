@@ -65,3 +65,24 @@ async fn test_ui_deep_link_uses_spa_fallback() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("MaxIO"));
 }
+
+#[tokio::test]
+async fn test_error_request_id_header_matches_xml_request_id() {
+    let base_url = start_server().await;
+    let resp = s3_request(
+        "GET",
+        &format!("{}/missing-request-id-bucket/key", base_url),
+        vec![],
+    )
+    .await;
+    assert_eq!(resp.status(), 404);
+    let header_id = resp
+        .headers()
+        .get("x-amz-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body = resp.text().await.unwrap();
+    assert_eq!(extract_xml_tag(&body, "RequestId").unwrap(), header_id);
+}

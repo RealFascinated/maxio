@@ -132,6 +132,12 @@ pub async fn get_object(
             .parse()
             .map_err(|_| S3Error::invalid_argument("invalid partNumber"))?;
         let meta = head_requested_object(&state, &bucket, &key, version_id).await?;
+        if let Some(result) = check_conditions(&headers, &meta) {
+            return match result {
+                ConditionalResult::NotModified => Ok(not_modified_response(&meta)),
+                ConditionalResult::PreconditionFailed => Err(S3Error::precondition_failed()),
+            };
+        }
         let (offset, length, total_parts) = part_range(&meta, part_num)?;
 
         let reader =

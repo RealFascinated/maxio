@@ -328,7 +328,9 @@ pub async fn open_range(
     let lengths = parse_table(&table, count);
 
     let first_block = (offset / BLOCK_SIZE as u64) as usize;
-    let file_offset: u64 = lengths[..first_block]
+    let file_offset: u64 = lengths
+        .get(..first_block)
+        .ok_or_else(|| corrupt("missing block"))?
         .iter()
         .map(|&l| (l & !RAW_FLAG) as u64)
         .sum();
@@ -479,6 +481,28 @@ mod tests {
             reader.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, data[offset as usize..(offset + length) as usize]);
         }
+    }
+
+    #[tokio::test]
+    async fn range_rejects_footer_with_too_few_blocks() {
+        let data = sample(BLOCK_SIZE * 3 + 12345);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obj");
+        let mut stored = encode(&data, 100_000);
+        let count_start = stored.len() - FOOTER_SIZE as usize;
+        stored[count_start..count_start + 4].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&path, &stored).await.unwrap();
+
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let result = open_range(
+            file,
+            stored.len() as u64,
+            data.len() as u64,
+            BLOCK_SIZE as u64,
+            10,
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[test]
